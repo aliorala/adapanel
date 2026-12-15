@@ -11,8 +11,26 @@ namespace AdaPanel.Infrastructure.Database;
 /// </summary>
 internal sealed partial class RemoteFirewall(Func<string, CancellationToken, Task<CommandResult>>? runner = null)
 {
-    private readonly Func<string, CancellationToken, Task<CommandResult>> run =
+    private readonly Func<string, CancellationToken, Task<CommandResult>> runner =
         runner ?? ((script, token) => ProcessRunner.RunPowerShellAsync(script, token));
+
+    /// <summary>A wall call must not hang the request (and the wall lock) for the 10 minute process default.</summary>
+    internal TimeSpan CallTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    private async Task<CommandResult> run(string script, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(CallTimeout);
+        try
+        {
+            return await runner(script, limit.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new AppException("database.remote_firewall_failed", 504, 504,
+                $"The firewall command did not finish within {CallTimeout.TotalSeconds:0} seconds; the rule may be unchanged.");
+        }
+    }
 
     /// <summary>
     /// Rule name contains the port so every engine has its own rule. The 3306 name equals the one the
@@ -49,11 +67,15 @@ internal sealed partial class RemoteFirewall(Func<string, CancellationToken, Tas
                 return;
             }
 
+            // An existing rule is updated IN PLACE: if the write fails the old rule (and the user's connections) stays.
+            var list = string.Join(",", addresses);
             var script =
                 $"$ErrorActionPreference = 'Stop'; " +
-                $"Remove-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue | Out-Null; " +
+                $"if (Get-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue) {{ " +
+                $"Set-NetFirewallRule -DisplayName '{RuleName(port)}' -Direction Inbound -Action Allow -Protocol TCP " +
+                $"-LocalPort {port} -RemoteAddress {list} -Profile Any -Enabled True | Out-Null }} else {{ " +
                 $"New-NetFirewallRule -DisplayName '{RuleName(port)}' -Direction Inbound -Action Allow -Protocol TCP " +
-                $"-LocalPort {port} -RemoteAddress {string.Join(",", addresses)} -Profile Any | Out-Null";
+                $"-LocalPort {port} -RemoteAddress {list} -Profile Any | Out-Null }}";
 
             var result = await run(script, cancellationToken);
             if (!result.Success)

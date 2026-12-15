@@ -104,7 +104,7 @@ public sealed class DatabaseUserRemoteAccessCleanupTests : IDisposable
         firewall.Scripts.Clear();
         await service.DeleteUserAsync(engine, "other", "198.51.100.7");
         Assert.Null(firewall.Rule);
-        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule"));
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Set-NetFirewallRule"));
         Assert.False((await State()).Users.ContainsKey($"{engine}|other"));
     }
 
@@ -160,7 +160,7 @@ public sealed class DatabaseUserRemoteAccessCleanupTests : IDisposable
         await service.DeleteUserAsync(engine, "gone", "198.51.100.7");
 
         Assert.Null(firewall.Rule);
-        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule"));
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Set-NetFirewallRule"));
         Assert.True((await State()).Users.ContainsKey($"{engine}|rsmc")); // other users' records untouched
     }
 
@@ -250,7 +250,7 @@ public sealed class DatabaseUserRemoteAccessCleanupTests : IDisposable
         await service.DeleteUserAsync(engine, "unrelated", "localhost");
 
         await AssertLiveIntact(engine, "rsmc_alarmm", "iptvhub");
-        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Set-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
     }
 
     [Fact]
@@ -283,7 +283,7 @@ public sealed class DatabaseUserRemoteAccessCleanupTests : IDisposable
         await service.DeleteUserAsync(engine, deleted, "%");
 
         await AssertLiveIntactExcept(engine, deleted, survivor);
-        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Set-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
     }
 
     private async Task AssertLiveIntactExcept(string engine, string deleted, string survivor)

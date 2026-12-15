@@ -206,10 +206,17 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
             if (Garbage) return new CommandResult { ExitCode = 0, StandardOutput = "???" };
             if (script.Contains("ADAPANEL-KURAL"))
                 return new CommandResult { StandardOutput = Rule is null ? "ADAPANEL-KURAL-YOK" : "ADAPANEL-KURAL=" + string.Join(";", Rule) };
-            if (FailWrites && (script.Contains("New-NetFirewallRule") || script.Contains("Remove-NetFirewallRule")))
+            // A script that deletes the rule first and only then fails writing has already lost the rule.
+            if (FailWrites && script.Contains("Remove-NetFirewallRule") && !script.Contains("Set-NetFirewallRule")
+                && script.IndexOf("Remove-NetFirewallRule", StringComparison.Ordinal) < script.IndexOf("New-NetFirewallRule", StringComparison.Ordinal))
+                Rule = null;
+            if (FailWrites && (script.Contains("New-NetFirewallRule") || script.Contains("Set-NetFirewallRule") || script.Contains("Remove-NetFirewallRule")))
                 return new CommandResult { ExitCode = 1, StandardError = "access denied" };
-            if (script.Contains("New-NetFirewallRule"))
+            if (script.Contains("New-NetFirewallRule") || script.Contains("Set-NetFirewallRule"))
+            {
+                // "if exists Set else New": a script that removes the rule first loses it even if the write then fails.
                 Rule = [.. Regex.Match(script, @"-RemoteAddress (\S+)").Groups[1].Value.Split(',')];
+            }
             else if (script.Contains("Remove-NetFirewallRule"))
                 Rule = null;
             return new CommandResult();
