@@ -1560,13 +1560,14 @@ async function loadDashboardData() {
    */
   if (customer || reseller) {
     await subscriptionStore.fetchMine();
-    // Askı kalkınca/gelince ekran sayfa yenilenmeden yetişsin (60 sn + sekme odağı).
-    subscriptionStore.startAutoRefresh();
   } else {
     subscriptionStore.reset();
   }
 
   if (!current()) return false;
+  // Zamanlayıcı YALNIZ oturum hâlâ geçerliyse başlar: çıkış sırasında biten bir yükleme onu yeniden başlatmasın.
+  // Askı kalkınca/gelince ekran sayfa yenilenmeden yetişsin (60 sn + sekme odağı).
+  if (customer || reseller) subscriptionStore.startAutoRefresh();
 
   // Each count is measured independently. A failed server overview must not turn
   // readable tenant data into zero, or prevent those scoped requests from running.
