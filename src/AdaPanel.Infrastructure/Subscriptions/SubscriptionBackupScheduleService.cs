@@ -213,6 +213,15 @@ public sealed class SubscriptionBackupScheduleService(
                 continue;
             }
 
+            // SAHİBİ SİLİNMİŞ PROGRAM (eski sürümler kullanıcıyı silerken programı silmiyordu): çalıştırılmaz,
+            // başarısızlık yeniden denemesi ve bildirim üretmez. Kayıt silinmez (karar yöneticinin);
+            // ekranda kullanıcı adı boş görünür.
+            if (!KullaniciVarMi(userId))
+            {
+                logger.LogDebug("Abonelik yedek programi atlandi: sahibi silinmis ({UserId})", userId);
+                continue;
+            }
+
             // BAŞARISIZ ÇALIŞMANIN YENİDEN DENEME PENCERESİ: son çalışma başarısız oldu ve bekleme süresi
             // dolmadı; her dakika yeniden denenmez (sunucuyu ve bildirimi boğmaz).
             if (kayit.NextRetryUtc is { } sonrakiDeneme && simdi < sonrakiDeneme)
@@ -763,6 +772,25 @@ public sealed class SubscriptionBackupScheduleService(
             MaxBackupsPerDay = maxGunluk,
             ThrottledByQuota = kota.Throttled
         };
+    }
+
+    /// <summary>Kullanıcı satırı var mı? Bağlam yoksa ya da okunamıyorsa "var" sayılır (ölçülemeyen şey silinmiş sayılmaz).</summary>
+    private bool KullaniciVarMi(Guid userId)
+    {
+        if (dbContext is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            return dbContext.Users.Any(item => item.Id == userId);
+        }
+        catch (Exception exception)
+        {
+            logger.LogDebug(exception, "Kullanici varligi okunamadi: {UserId}", userId);
+            return true;
+        }
     }
 
     private string KullaniciAdi(Guid userId)

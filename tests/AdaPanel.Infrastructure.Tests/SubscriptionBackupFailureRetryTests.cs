@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using AdaPanel.Core.Dtos.Backup;
@@ -155,6 +156,29 @@ public sealed class SubscriptionBackupFailureRetryTests : IDisposable
 
         Assert.Equal(2, produced);
         Assert.Equal("completed", (await schedules.GetScheduleAsync(user, lifetime.Token)).LastStatus);
+    }
+
+    [Fact]
+    public async Task AScheduleWhoseOwnerWasDeletedIsNeitherRunNorAlerted()
+    {
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Filename=:memory:");
+        connection.Open();
+        var options = new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<AdaPanel.Data.Persistence.AdaPanelDbContext>().UseSqlite(connection).Options;
+        using var db = new AdaPanel.Data.Persistence.AdaPanelDbContext(options);
+        db.Database.EnsureCreated();
+        var scope = DispatchProxy.Create<ICustomerScopeService, Proxy>();
+        ((Proxy)(object)scope).Callback = (method, _) => Task.FromResult(new CustomerScope([], 0, 0, 0, 0, 0));
+        var backups = DispatchProxy.Create<IBackupService, Proxy>();
+        ((Proxy)(object)backups).Callback = (method, _) => method.Name == "BackupSubscriptionAsync" ? Produce() : Task.FromResult(new BackupPruneResultDto());
+        var orphanSchedules = new SubscriptionBackupScheduleService(store, backups, scope, null!, new Identity(), new ConcurrencyLock(),
+            new RunningJobService(store, NullLogger<RunningJobService>.Instance),
+            NullLogger<SubscriptionBackupScheduleService>.Instance, db, notifier);
+        await SetupAsync();
+
+        await orphanSchedules.RunDueAsync(lifetime.Token);
+
+        Assert.Equal(0, produced);
+        Assert.Empty(notifier.Emails);
     }
 
     public void Dispose()
