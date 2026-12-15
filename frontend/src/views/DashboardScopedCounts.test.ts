@@ -44,8 +44,8 @@ beforeEach(() => {
   vi.useFakeTimers(); shared.epoch = 0; shared.route.value = { query: { section: "home" } };
   ftpRows = [ftp("first"), ftp("second"), ftp("third")]; ownedRows = owned;
   vi.stubGlobal("window", { location: { pathname: "/panel", protocol: "https:", hostname: "panel.example.test", port: "", search: "" },
-    matchMedia: () => ({ matches: false }), scrollTo: vi.fn(), setInterval, clearInterval, setTimeout, clearTimeout });
-  vi.stubGlobal("document", { hidden: false, title: "", querySelector: () => null,
+    matchMedia: () => ({ matches: false }), scrollTo: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), setInterval, clearInterval, setTimeout, clearTimeout });
+  vi.stubGlobal("document", { hidden: false, title: "", querySelector: () => null, addEventListener: vi.fn(), removeEventListener: vi.fn(),
     documentElement: { dataset: { theme: "dark" }, style: { setProperty: vi.fn(), removeProperty: vi.fn() } } });
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   vi.mocked(apiClient.get).mockImplementation(async url => {
