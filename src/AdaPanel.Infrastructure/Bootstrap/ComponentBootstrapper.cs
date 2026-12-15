@@ -644,6 +644,10 @@ public sealed class ComponentBootstrapper(
             ?? ResolveInstallDirectory(manifestComponent?.InstallDir ?? string.Empty);
         var serviceName = installedComponent?.ServiceName ?? manifestComponent?.ServiceName ?? string.Empty;
 
+        // Bekleyen yarım güncelleme/kaldırma varken ikinci bir yıkıcı işlem başlamaz (önce açılışta toparlanır).
+        if (HasPendingRecovery(componentId))
+            throw new AppException("software.update_pending_recovery", 409, 409, $"Component={componentId}");
+
         // VERİ KURALI: kaldırma varsayılan olarak veriyi KORUR. Silme AYRI bir istektir ve bileşen adı
         // sunucuda doğrulanır; hiçbir yıkıcı adımdan ÖNCE reddedilir.
         var holdsData = ComponentDataPolicy.UserDataPaths(componentId).Count > 0;
@@ -710,7 +714,7 @@ public sealed class ComponentBootstrapper(
             await StopRuntimeOnceAsync();
             try
             {
-                preserved = ComponentStatePreservation.Capture(installDirectory, ComponentDataPolicy.UserDataPaths(componentId));
+                preserved = ComponentStatePreservation.Capture(installDirectory, ComponentDataPolicy.UserDataPaths(componentId), NewPreservationJournalPath(componentId));
             }
             catch (Exception exception)
             {
@@ -928,6 +932,8 @@ public sealed class ComponentBootstrapper(
         var recordPassword = previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson);
         var preservedState = string.IsNullOrWhiteSpace(recordPassword) ? ReadPreservedState(component.Id) : null;
         EnsurePreservedDataUsable(component, preservedState);
+        if (HasPendingRecovery(component.Id))
+            throw new AppException("software.update_pending_recovery", 409, 409, $"Component={component.Id}");
         EnsureNoUnrestoredPreservedData(component.Id, installDirectory, preservedState, previous is null);
         var generatedPassword = ResolveInstallPassword(
             silentArgs.Contains("__GENERATED__", StringComparison.Ordinal),
@@ -5488,10 +5494,26 @@ public sealed class ComponentBootstrapper(
             _ => []
         };
 
-    private static ComponentStatePreservation PreserveDataDirectories(
+    private ComponentStatePreservation PreserveDataDirectories(
         ComponentManifestItemDto component, string installDirectory)
         => ComponentStatePreservation.Capture(installDirectory,
-            DataDirectoriesToPreserve(component.Id).Concat(ConfigurationFilesToPreserve(component.Id)));
+            DataDirectoriesToPreserve(component.Id).Concat(ConfigurationFilesToPreserve(component.Id)),
+            NewPreservationJournalPath(component.Id));
+
+    internal string PreservationJournalRoot()
+        => Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "config", "component-removals");
+
+    private string NewPreservationJournalPath(string componentId)
+        => Path.Combine(PreservationJournalRoot(), $"{componentId.Trim().ToLowerInvariant()}-{Guid.NewGuid():N}.json");
+
+    /// <summary>Bu bileşen için bekleyen (yarım kalmış) bir güncelleme ya da kaldırma günlüğü var mı.</summary>
+    private bool HasPendingRecovery(string componentId)
+    {
+        var id = componentId.Trim().ToLowerInvariant();
+        return File.Exists(ComponentSwap.JournalPathFor(SwapJournalRoot(), id)) ||
+            (Directory.Exists(PreservationJournalRoot()) &&
+             Directory.EnumerateFiles(PreservationJournalRoot(), id + "-*.json").Any());
+    }
 
     internal static string ResolveInstallPassword(bool required, string existingPassword, bool hasExistingData, Func<string> generate)
     {
@@ -5571,64 +5593,8 @@ public sealed class ComponentBootstrapper(
         if (!result.Success) throw new AppException("mail.provider_migration_required", 409, 409);
     }
 
-    internal async Task StopManagedRuntimeAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
-    {
-        if (!string.IsNullOrWhiteSpace(serviceName))
-        {
-            // Let database services flush their data before files are moved. A stop
-            // failure must abort the update, not fall through to killing the process.
-            var stopped = await ProcessRunner.RunPowerShellAsync($$"""
-                $ErrorActionPreference = 'Stop'
-                $service = Get-Service -Name '{{PowerShellQuoting.Escape(serviceName)}}' -ErrorAction SilentlyContinue
-                if ($null -ne $service -and $service.Status -ne 'Stopped') {
-                    $service.Stop()
-                    $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
-                }
-                # A task-based component has no Windows service. Get-Service's suppressed
-                # not-found result must not become powershell.exe's final exit status.
-                exit 0
-                """, cancellationToken);
-            if (stopped.ExitCode != 0)
-                throw new AppException("software.process_failed", 500, 500, "Could not stop component service before replacing its files: " + serviceName);
-
-            // Zamanlanmis gorev (Stalwart gibi) varsa durdur ve sil; yoksa sessizce gecer.
-            await ProcessRunner.RunAsync("schtasks.exe", $"/End /TN \"{serviceName}\"", cancellationToken: cancellationToken);
-            await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{serviceName}\" /F", cancellationToken: cancellationToken);
-        }
-
-        TryKillProcessesUnder(installDirectory);
-    }
-
-    private void TryKillProcessesUnder(string directory)
-    {
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
-        {
-            return;
-        }
-
-        var prefix = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        foreach (var process in Process.GetProcesses())
-        {
-            try
-            {
-                var path = process.MainModule?.FileName;
-                if (!string.IsNullOrEmpty(path) && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(5000);
-                    logger.LogInformation("Stopped process {ProcessName} ({Path}) locking the component directory.", process.ProcessName, path);
-                }
-            }
-            catch
-            {
-                // Sistem surecleri / erisim reddi / zaten cikmis surecler atlanir.
-            }
-            finally
-            {
-                process.Dispose();
-            }
-        }
-    }
+    internal Task StopManagedRuntimeAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
+        => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken);
 
     private async Task TryRemoveServiceAsync(string serviceName, CancellationToken cancellationToken)
     {
