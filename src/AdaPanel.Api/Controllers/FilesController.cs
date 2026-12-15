@@ -733,12 +733,23 @@ public sealed class FilesController(
     /// </remarks>
     private async Task WriteAuditAsync(string action, string? path, string details, CancellationToken cancellationToken)
     {
+        // Sahip BELİRSİZSE (site iki ilgisiz kapsamda) kayıt yine yazılır, yalnız kiracı bağı boş kalır:
+        // eylem zaten gerçekleşti; kaydı atmak ya da başarılı işlemi hata saymak daha kötü olurdu.
+        Guid? sahip = null;
+        try
+        {
+            sahip = await ResolveSiteOwnerAsync(path, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
+        {
+        }
+
         await auditService.AuditAsync(
             HttpContext,
             action,
             path ?? string.Empty,
             details,
-            await ResolveSiteOwnerAsync(path, cancellationToken));
+            sahip);
     }
 
     /// <summary>

@@ -718,16 +718,38 @@ public sealed class CustomerScopeService(
         }
 
         var state = await LoadAsync(cancellationToken);
-        foreach (var (key, entry) in state)
+        var adaylar = state
+            .Where(pair => pair.Value.Sites.Any(site => string.Equals(site, name, StringComparison.OrdinalIgnoreCase))
+                && Guid.TryParse(pair.Key, out _))
+            .ToList();
+
+        if (adaylar.Count == 0)
         {
-            if (entry.Sites.Any(site => string.Equals(site, name, StringComparison.OrdinalIgnoreCase))
-                && Guid.TryParse(key, out var userId))
-            {
-                return userId;
-            }
+            return null;
         }
 
-        return null;
+        // SİTE BİRDEN ÇOK KAPSAMDA olabilir: bayi siteyi kendi açıp müşterisine atadığında hem bayinin
+        // hem müşterinin kaydında durur. Eskiden sözlükte İLK görülen dönüyordu; sıra dosya sırasıydı,
+        // yani kota (disk, FTP, posta) bazen müşteriye bazen bayiye yazılıyordu.
+        //
+        // Kural: bir aday, listedeki başka bir adayın SAHİBİ (bayisi) ise o aday sahip DEĞİLDİR; site
+        // bayi → müşteri hiyerarşisinde en alttaki (müşteri) kayıttadır. Geriye tek aday kalırsa o sahiptir.
+        var yapraklar = adaylar
+            .Where(aday => !adaylar.Any(diger =>
+                !string.Equals(diger.Key, aday.Key, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(diger.Value.OwnerId, aday.Key, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        if (yapraklar.Count == 1)
+        {
+            return Guid.Parse(yapraklar[0].Key);
+        }
+
+        // BELİRSİZ (iki ilgisiz müşteri / iki bayinin müşterisi aynı siteyi taşıyor): tahmin EDİLMEZ.
+        // Sahipsiz (yönetici sitesi) saymak kota ve yalıtım denetimlerini ATLATIRDI; yanlış kiracıyı
+        // seçmek başkasının kotasını harcatırdı. Erişimi KAPATAN taraf seçilir: çağıran hata alır
+        // (409, görünür) ve yönetici siteyi tek kapsama indirir.
+        throw new AppException("sites.owner_ambiguous", 409, 409, name);
     }
 
     // --- Abonelik iş modeli ---
