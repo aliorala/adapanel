@@ -217,6 +217,7 @@ public sealed class AuditCoverageTests
         ["SslCsrController.cs#\"ssl.csr.downloaded\"#$\"ssl-csr:{csr.Id}\""] = "Bekleyen CSR'nin indirilmesi; CSR bir siteye bağlı değil, sunucudaki yönetici deposuna aittir (özel anahtar yanıta girmez).",
         ["SslCsrController.cs#\"ssl.csr.deleted\"#$\"ssl-csr:{id}\""] = "Bekleyen CSR ve korunan anahtarı sunucu deposundan silinir; hiçbir siteye bağlanmamış, kiracı kaynağı değil.",
         ["ClusterController.cs#action#\"cluster\""] = "Küme düğümleri sunucu/kurulum düzeyindedir, aboneliğe ait değil.",
+        ["DatabaseRestoreLocksController.cs#\"database.restore_lock.released\"#string.IsNullOrEmpty(released.DatabaseName) ? released.Engine : released.DatabaseName"] = "Yarım kalmış SQL aktarımı kilidi MOTOR düzeyinde yönetici işlemidir (yalnız yönetici); kilit kaydı bir aboneliğe değil aktarım denemesine aittir, kaldıran ve neyin kaldırıldığı kayda yazılır.",
         ["DatabasesController.cs#action#target"] = "Bu sarmalayıcı MOTOR ve veritabanı KULLANICISI hedefli kayıtlar içindir (kimlik kaydı, sertleştirme, uzak erişim); veritabanı hedefli olanlar WriteDatabaseAuditAsync ile sahibine bağlanır.",
         ["DiskQuotaController.cs#\"quota.fsrm.installed\"#\"server\""] = "FSRM bir WINDOWS ROLÜDÜR; kurulum sunucu genelidir, tetikleyen site yalnız bağlamdır.",
         ["DockerController.cs#\"docker.container.started\"#$\"docker-container:{id}\""] = "Docker uçları admin-only; panelde konteyner↔abonelik sahipliği KAYDI YOK — sahibi ölçülemez, tahmin edilmez.",
