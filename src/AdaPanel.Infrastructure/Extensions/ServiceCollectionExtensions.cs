@@ -174,6 +174,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISiteMigrationService, Migration.SiteMigrationService>();
         services.AddFullMigration(configuration);
         services.AddScoped<IAppStoreService, AppStore.AppStoreService>();
+        services.AddHostedService<AppStore.AppInstallRecoveryWorker>();
         services.AddScoped<IWordPressToolkitService, AppStore.WordPressToolkitService>();
         services.AddScoped<ISelfUpdateService, SelfUpdate.SelfUpdateService>();
         // Paket indirme HTTP isteğinin dışında, tek iş olarak çalışır (bkz. UpdateDownloadCoordinator).

@@ -81,7 +81,53 @@ public static class DataRootHardeningService
     /// </para>
     /// </remarks>
     internal static readonly string[] SensitiveDirectories =
-        ["data", "keys", "certs", "config", "backups", "mail-certs", "updates", "downloads", "components", "logs", "temp", "git"];
+        ["data", "keys", "certs", "config", "backups", "mail-certs", "updates", "downloads", "components", "logs", "temp", "git",
+         "app-install-previous", "app-install-backups", "app-install-journal"];
+
+    /*
+     * app-install-previous / app-install-backups / app-install-journal: "üstüne kur" öncesi müşterinin sitesinden
+     * alınan kopyalar (içinde wp-config.php, .env, veritabanı parolaları olabilir) ve taşıma kaydı. Veri kökü
+     * altında miras ACL ile Users:RX alıyordu: başka bir kiracı okuyabilirdi. Üçü de sertleştirilir ve ayrıca
+     * ilk oluşturulurken içine yazmadan ÖNCE kapalı ACL ile yaratılır (<see cref="EnsureSecureDirectory"/>).
+     */
+
+    /// <summary>
+    /// Klasörü SYSTEM/Administrators/servis hesabı dışına kapalı (miras kapalı) ACL ile oluşturur; varsa ACL'ini aynı şekilde kurar.
+    /// İçine yazmadan ÖNCE çağrılır: "önce yarat, sonra kapat" arasında kiracı okuyabilirdi.
+    /// </summary>
+    public static void EnsureSecureDirectoryIfMissing(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            EnsureSecureDirectory(path);
+        }
+    }
+
+    public static void EnsureSecureDirectory(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
+        }
+
+        var full = Path.GetFullPath(path);
+        var info = new DirectoryInfo(full);
+        if (!info.Exists)
+        {
+            var parent = info.Parent;
+            if (parent is not null && !parent.Exists)
+            {
+                Directory.CreateDirectory(parent.FullName);
+            }
+
+            info.Create(BuildSensitiveDirectorySecurity());
+        }
+        else
+        {
+            info.SetAccessControl(BuildSensitiveDirectorySecurity());
+        }
+    }
 
     /*
      * "components" ve "logs" SONRADAN EKLENDI -- ikisi de ayni denetim turunda OLCULDU

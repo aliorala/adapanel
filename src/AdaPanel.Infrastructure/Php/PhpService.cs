@@ -500,6 +500,25 @@ public sealed partial class PhpService(
         }
     }
 
+    public Task<bool?> SiteHasEffectivePhpHandlerAsync(string siteName, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            // GetWebConfiguration(site) BİRLEŞİK (efektif) yapılandırmayı verir: sitenin web.config'i + applicationHost'tan miras.
+            using var serverManager = SiteAssignmentManagerFactory();
+            var snapshots = IisAccess.SnapshotHandlers(IisAccess.GetHandlersCollection(serverManager, siteName));
+            return Task.FromResult<bool?>(HasPhpPathHandler(snapshots));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Etkin PHP işleyicisi ölçülemedi: {Site}", siteName);
+            return Task.FromResult<bool?>(null);
+        }
+    }
+
+    internal static bool HasPhpPathHandler(IEnumerable<HandlerSnapshot> snapshots)
+        => snapshots.Any(item => string.Equals((item.Path ?? string.Empty).Trim(), "*.php", StringComparison.OrdinalIgnoreCase));
+
     public async Task<SitePhpSettingsDto> GetSitePhpSettingsAsync(string siteName, CancellationToken cancellationToken = default)
     {
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
@@ -709,6 +728,7 @@ public sealed partial class PhpService(
         UpdateSitePhpSettingsRequest request,
         CancellationToken cancellationToken = default)
     {
+        EnsurePostMaxSizeFitsIis(request.PostMaxSize);
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
 
         // KİRACI: max_execution_time, sunucunun MEVCUT FastCGI zaman aşımının altında kalmak zorunda.
@@ -853,6 +873,7 @@ public sealed partial class PhpService(
         UpdateSitePhpSettingsRequest request,
         CancellationToken cancellationToken = default)
     {
+        EnsurePostMaxSizeFitsIis(request.PostMaxSize);
         var component = await GetLatestInstalledPhpAsync(cancellationToken)
             ?? throw new AppException("php.version_not_installed", 404, 404);
         var iniPath = Path.Combine(component.InstallDir, "php.ini");
@@ -1117,6 +1138,21 @@ public sealed partial class PhpService(
     }
 
     // "256M" / "1G" / "512K" / "12345" → byte. IIS maxAllowedContentLength için PHP boyut değerini çevirir.
+    // IIS maxAllowedContentLength bir uint'tir: 4294967295'in üstü web.config'i geçersiz kılar ve site 500.19 verir.
+    internal const long IisMaxAllowedContentLength = 4_294_967_295;
+
+    /// <summary>
+    /// post_max_size IIS'e de yazılacağı için IIS'in tavanını (4095M) aşamaz. Sığmayan değer YAZILMADAN reddedilir
+    /// (kırpmak PHP ve IIS değerlerini çelişkili bırakırdı); ayrıntı en büyük değeri söyler.
+    /// </summary>
+    internal static void EnsurePostMaxSizeFitsIis(string? value)
+    {
+        if (ParsePhpSize(value) > IisMaxAllowedContentLength)
+        {
+            throw new AppException("php.post_max_size_too_large", 400, 400, "4095M");
+        }
+    }
+
     private static long ParsePhpSize(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -1133,13 +1169,9 @@ public sealed partial class PhpService(
             return 0;
         }
 
-        return unit switch
-        {
-            'K' => number * 1024L,
-            'M' => number * 1024L * 1024,
-            'G' => number * 1024L * 1024 * 1024,
-            _ => number
-        };
+        var factor = unit switch { 'K' => 1024L, 'M' => 1024L * 1024, 'G' => 1024L * 1024 * 1024, _ => 1L };
+        // Taşma sessizce negatif/küçük sayı üretmesin: tavanı aşan her şey long.MaxValue sayılır (üst katman reddeder).
+        return number > long.MaxValue / factor ? long.MaxValue : number * factor;
     }
 
     private static Dictionary<string, string> ParseUserIni(IEnumerable<string> lines)

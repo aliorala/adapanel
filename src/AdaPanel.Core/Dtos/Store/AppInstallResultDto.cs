@@ -18,4 +18,22 @@ public sealed class AppInstallResultDto
 
     /// <summary>Oluşturulan WordPress yönetici parolası (kaydedin — tekrar gösterilmez).</summary>
     public string AdminPassword { get; set; } = string.Empty;
+
+    /// <summary>"Üstüne kur" ile yedeklenen/taşınan mevcut girdi sayısı (0 = hedef zaten boştu).</summary>
+    public int PreviousEntryCount { get; set; }
+
+    /// <summary>Kurulum öncesi alınan site yedeğinin kimliği (yedek hizmeti); yoksa boş.</summary>
+    public string BackupId { get; set; } = string.Empty;
+
+    /// <summary>Site yedeğinin yeri (yedek hizmetinin kaydındaki yol ya da uzak adres).</summary>
+    public string BackupPath { get; set; } = string.Empty;
+
+    /// <summary>Müşterinin eski web.config'inden yeni uygulamaya TAŞINMAYAN (yönlendirme/yeniden yazma) kuralların adları.</summary>
+    public string[] SkippedRules { get; set; } = [];
+
+    /// <summary>PHP şablonu kuruldu ama sitede (miras dahil) ".php" işleyicisi bulunamadı: dosyalar açılmayabilir; ekran uyarır.</summary>
+    public bool PhpNotEnabled { get; set; }
+
+    /// <summary>Eski içeriğin taşındığı kardeş klasör.</summary>
+    public string PreservedFolder { get; set; } = string.Empty;
 }

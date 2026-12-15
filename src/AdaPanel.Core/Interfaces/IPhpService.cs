@@ -35,6 +35,13 @@ public interface IPhpService
     Task<SitePhpSettingsDto> GetSitePhpSettingsAsync(string siteName, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Sitede ".php" için EFEKTİF (sunucu geneli applicationHost'tan miras dahil) bir işleyici var mı. Ölçülemezse null:
+    /// çağıran "yok" iddiasında bulunamaz.
+    /// </summary>
+    Task<bool?> SiteHasEffectivePhpHandlerAsync(string siteName, CancellationToken cancellationToken = default)
+        => Task.FromResult<bool?>(null);
+
+    /// <summary>
     /// Site başına PHP kiracı izolasyonunu (open_basedir + site-içi yükleme/oturum/temp) paylaşılan
     /// php.ini'nin <c>[PATH=...]</c> bölümüne yazar ya da kaldırır. YENİ SİTELERDE VARSAYILAN AÇIK.
     /// </summary>

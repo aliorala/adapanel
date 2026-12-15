@@ -39,4 +39,7 @@ public sealed class UpdateSiteHostingSettingsRequest
     public bool HstsIncludeSubDomains { get; set; }
 
     public bool HstsPreload { get; set; }
+
+    /// <summary>Ekranın yüklediği web.config sürümü; null ise denetim yapılmaz (eski istemciler).</summary>
+    public string? ExpectedWebConfigVersion { get; set; }
 }

@@ -123,6 +123,7 @@
               <button class="secondary compact" v-bind="writeGate(!!wpBusy)" @click="wpAutoUpdate(false)">{{ wpBusy === 'autoOff' ? t("panel.wpkit.working") : t("panel.wpkit.autoUpdatesOff") }}</button>
             </div>
             <small class="hint">{{ t("panel.wpkit.autoUpdatesHint") }}</small>
+            <small class="hint" data-testid="wp-auto-status">{{ wpAutoStatusText }}</small>
           </div>
 
           <div class="wp-form">
@@ -331,6 +332,9 @@ import {
   runComposerCommand,
   runNodeCommand,
   runWpCliCommand,
+  getWpAutoUpdates,
+  setWpAutoUpdates,
+  type WpAutoUpdateStatus,
   startLaravelScheduler,
   startQueueWorker,
   stopLaravelScheduler,
@@ -410,6 +414,7 @@ async function loadWp() {
     wp.value = await getWordPress(siteName.value);
     wpLoaded.value = true;
     wpLoad.clear();
+    void loadWpAutoStatus();
   } catch (error) {
     // "Okunamadı" BOŞ durumdan ayrı: hata yalnız geçici şeritte kalınca sekme bomboş görünüyor
     // ve kullanıcı sitede WordPress olmadığını sanıyordu.
@@ -555,32 +560,47 @@ async function wpDoClone() {
   }
 }
 
-// panel "Otomatik güncellemeler": WP-native ayarlar (çekirdek sabiti + eklenti/tema auto-updates). Harici görev yok.
+// Ekrandaki durum GERÇEK ayarı okur (sunucuda sabit, salt okunur komutlar). Ölçülemeyen parça "kapalı" diye gösterilmez.
+const wpAutoStatus = ref<WpAutoUpdateStatus | null>(null);
+const wpAutoStatusFailed = ref(false);
+const wpAutoStatusText = computed(() => {
+  const unknown = t("panel.wpkit.autoUpdateStatusUnknown");
+  const status = wpAutoStatus.value;
+  if (!status) return wpAutoStatusFailed.value ? t("panel.wpkit.autoUpdateStatus", { core: unknown, plugins: unknown, themes: unknown }) : "";
+  const core = !status.coreMeasured ? unknown : status.coreValue === "default" ? t("panel.wpkit.autoUpdateCoreDefault") : status.coreValue;
+  const plugins = status.pluginsMeasured ? `${status.pluginsOn}/${status.pluginsTotal}` : unknown;
+  const themes = status.themesMeasured ? `${status.themesOn}/${status.themesTotal}` : unknown;
+  return t("panel.wpkit.autoUpdateStatus", { core, plugins, themes });
+});
+
+async function loadWpAutoStatus() {
+  if (!siteName.value) return;
+  try {
+    wpAutoStatus.value = await getWpAutoUpdates(siteName.value);
+    wpAutoStatusFailed.value = false;
+  } catch {
+    wpAutoStatus.value = null;
+    wpAutoStatusFailed.value = true;
+  }
+}
+
+// panel "Otomatik güncellemeler": sunucudaki ayrı, sabit komutlu uç (genel WP-CLI ekranında "config" yasak kalır).
+// Üç adımın sonucu AYRI gösterilir; kısmi başarı başarı gibi görünmez.
 async function wpAutoUpdate(enable: boolean) {
   wpBusy.value = enable ? "autoOn" : "autoOff";
   wpNotice.value = "";
   wpOutput.value = "";
   try {
-    const verb = enable ? "enable" : "disable";
-    const commands = [
-      `config set WP_AUTO_UPDATE_CORE ${enable ? "true" : "false"} --raw`,
-      `plugin auto-updates ${verb} --all`,
-      `theme auto-updates ${verb} --all`,
-    ];
-    let combined = "";
-    let ok = true;
-    for (const command of commands) {
-      const result = await runWpCliCommand(siteName.value, command);
-      combined += `$ wp ${command}\n${result.output || ""}${result.error ? "\n" + result.error : ""}\n\n`;
-      if (result.exitCode !== 0) {
-        ok = false;
-      }
-    }
-    wpOutput.value = combined.trim();
+    const result = await setWpAutoUpdates(siteName.value, enable);
+    wpOutput.value = result.steps
+      .map(step => `[${step.name}] ${step.succeeded ? t("panel.wpkit.autoUpdateStepOk") : t("panel.wpkit.autoUpdateStepFailed")} (exit ${step.exitCode})\n${step.output || ""}${step.error ? "\n" + step.error : ""}`.trim())
+      .join("\n\n");
     showWpNotice(
-      ok ? t(enable ? "panel.wpkit.autoUpdatesEnabled" : "panel.wpkit.autoUpdatesDisabled") : t("panel.wpkit.failed"),
-      !ok
+      result.succeeded ? t(enable ? "panel.wpkit.autoUpdatesEnabled" : "panel.wpkit.autoUpdatesDisabled")
+        : result.partiallyApplied ? t("panel.wpkit.autoUpdatePartial") : t("panel.wpkit.failed"),
+      !result.succeeded
     );
+    await loadWpAutoStatus();
   } catch (error) {
     showWpNotice(resolveApiMessage(error), true);
   } finally {

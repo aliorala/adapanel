@@ -56,4 +56,22 @@ public sealed class SiteHostingSettingsDto
     /// yapilmamistir ve gecmis bir olcumu bugunun gercegi gibi gostermek yalan olurdu.
     /// </summary>
     public WebConfigWriteMeasurement WebConfigWrite { get; set; } = WebConfigWriteMeasurement.Olculemedi();
+
+    /// <summary>
+    /// Sitenin mevcut web.config'i OKUNAMADI ya da bozuk XML (H1-13). Bu durumda ekran varsayilanlari gosterir
+    /// ama KAYIT REDDEDILIR: panel kullanicinin dosyasinin ustune yazmaz. Okuma yolunda doldurulur, saklanmaz.
+    /// </summary>
+    public bool WebConfigReadFailed { get; set; }
+
+    /// <summary>Okunamama nedeni (ekranda gosterilir); sorun yoksa bos.</summary>
+    public string WebConfigReadDetail { get; set; } = string.Empty;
+
+    /// <summary>web.config ipSecurity izin listesi kipinde (allowUnlisted="false"): listelenmeyen herkes engelli. Salt okunur bilgi.</summary>
+    public bool IpAllowListMode { get; set; }
+
+    /// <summary>İzin listesindeki (allowed="true") adresler. Panel bunları DEĞİŞTİRMEZ; yalnız gösterir.</summary>
+    public string[] AllowedIpAddresses { get; set; } = [];
+
+    /// <summary>web.config sürümü (SHA-256). Kayıt isteği bunu geri gönderir; arada dosya değiştiyse kayıt 409 ile durur.</summary>
+    public string WebConfigVersion { get; set; } = string.Empty;
 }

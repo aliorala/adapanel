@@ -130,3 +130,13 @@ it("clears a completed installation notice when changing its credential target",
 it("clears credentials when the post-install discovery no longer contains the original site", async () => {
   const { state, store } = await mount(); vi.mocked(store.fetchSites).mockImplementationOnce(async () => { store.sites = [sites()[1]]; return store.sites; }); await state.install("wordpress"); expect(state.wpAdmin.adminPassword).toBe(""); expect(state.notice).toBe("");
 });
+it("shows the existing file count in the confirmation and the backup location after a clean install", async () => {
+  const { state } = await mount();
+  vi.mocked(installAppTemplate).mockRejectedValueOnce({ response: { data: { message: "store.site_has_content", details: "Existing file count: 7\r\nExisting entries: a.php" } } });
+  shared.confirm.mockResolvedValueOnce(true);
+  vi.mocked(installAppTemplate).mockResolvedValueOnce({ ...result(), previousEntryCount: 7, backupId: "b1", backupPath: "D:/backups/b1.zip", preservedFolder: "C:/sites/a_yedek_1" });
+  await state.install("wordpress");
+  expect(JSON.stringify(shared.confirm.mock.calls[0][0].impact)).toContain("panel.appStore.existingContentCount");
+  expect(state.notice).toContain("panel.appStore.backupTaken");
+});
+

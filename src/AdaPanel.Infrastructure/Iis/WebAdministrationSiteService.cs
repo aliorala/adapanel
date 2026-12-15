@@ -281,9 +281,13 @@ public sealed partial class WebAdministrationSiteService(
         await RemoveFirewallRulesAsync(siteName, kuralPortlari, cancellationToken);
     }
 
-    public Task<SiteDto> StartSiteAsync(string siteName, CancellationToken cancellationToken = default)
+    // H1-11: IIS'te "Start"/"Stop" yalnız çalışma anındaki durumu değiştirir; sunucu yeniden başlayınca
+    // serverAutoStart=true olan durdurulmuş site (ödemeyen müşterinin askıdaki sitesi dahil) yeniden açılırdı.
+    // Bu yüzden önce kalıcı ayar yazılır (yazılamazsa hata verir, başlat/durdur denenmez), sonra çalışma durumu değişir.
+    public async Task<SiteDto> StartSiteAsync(string siteName, CancellationToken cancellationToken = default)
     {
-        return ExecuteWriteAsync(serverManager =>
+        await SetSiteAutoStartAsync(siteName, true, cancellationToken);
+        return await ExecuteWriteAsync(serverManager =>
         {
             var site = FindSite(GetSitesCollection(serverManager), siteName);
             InvokeMethod(site, "Start");
@@ -301,14 +305,27 @@ public sealed partial class WebAdministrationSiteService(
         }, "sites.write_failed", cancellationToken);
     }
 
-    public Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default)
+    public async Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default)
     {
-        return ExecuteWriteAsync(serverManager =>
+        var previousAutoStart = (await ExecuteReadAsync(manager => MapSite(FindSite(GetSitesCollection(manager), siteName)),
+            "sites.read_failed", cancellationToken)).AutoStart;
+        await SetSiteAutoStartAsync(siteName, false, cancellationToken);
+        try
         {
-            var site = FindSite(GetSitesCollection(serverManager), siteName);
-            InvokeMethod(site, "Stop");
-            return MapSite(site);
-        }, "sites.write_failed", cancellationToken);
+            return await ExecuteWriteAsync(serverManager =>
+            {
+                var site = FindSite(GetSitesCollection(serverManager), siteName);
+                InvokeMethod(site, "Stop");
+                return MapSite(site);
+            }, "sites.write_failed", cancellationToken);
+        }
+        catch
+        {
+            // Durdurma düştü: site hâlâ çalışıyor; kalıcı ayar "kapalı" kalırsa yeniden başlatmada sessizce kapanırdı.
+            try { await SetSiteAutoStartAsync(siteName, previousAutoStart, CancellationToken.None); }
+            catch (Exception restoreFailure) { logger.LogError(restoreFailure, "Stop failed and previous serverAutoStart could not be restored for {Site}.", siteName); }
+            throw;
+        }
     }
 
     public Task<SiteDto> AddBindingAsync(string siteName, SiteBindingRequest request, CancellationToken cancellationToken = default)
