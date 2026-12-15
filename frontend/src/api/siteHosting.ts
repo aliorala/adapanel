@@ -28,6 +28,8 @@ export type SiteHostingSettings = {
   staticCompressionEnabled: boolean;
   dynamicCompressionEnabled: boolean;
   maximumUploadBytes: number;
+  /** İstek alanı: kullanıcı yükleme limitine dokunmadıysa true (sunucu mevcut değeri korur). */
+  keepMaximumUploadBytes?: boolean;
   hotlinkProtectionEnabled: boolean;
   allowedReferrerHosts: string[];
   protectedExtensions: string[];

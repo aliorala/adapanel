@@ -754,6 +754,9 @@ public sealed partial class PhpService(
             ? await File.ReadAllLinesAsync(iniPath, cancellationToken)
             : ["; AdaPanel - site PHP ayarları (.user.ini, per-dizin)"];
         // Panelin beş alanı güncellenir; uygulamanın oturum, bootstrap ve özel ayarları korunur.
+        // Kayıttan ÖNCEKİ post_max_size (IIS limitini yalnız DEĞİŞİNCE yazmak için; bkz. aşağıdaki KRİTİK blok).
+        var previousPostMaxBytes = ParseUserIni(lines).TryGetValue("post_max_size", out var previousPostMax)
+            ? ParsePhpSize(previousPostMax) : -1;
         var siteLines = UpdateIniSettings(lines, request);
         // Tenant sites stay in production mode even if logging setup subsequently fails.
         SetIniDirective(siteLines, "display_errors", "Off");
@@ -801,8 +804,10 @@ public sealed partial class PhpService(
         // KRİTİK: PHP upload limitini yükseltmek tek başına yetmez — IIS maxAllowedContentLength varsayılanı
         // ~30MB'de "413 Request Entity Too Large" verir. post_max_size'ı baz alıp IIS limitini de yükselt
         // ki panel ayarı uçtan uca çalışsın (phpMyAdmin SQL import dahil).
+        // TEK KAYNAK: IIS limiti yalnız post_max_size GERÇEKTEN değiştiyse yazılır. Aksi halde başka bir PHP alanını
+        // kaydetmek, "Barındırma" ekranından verilen yükleme limitini her seferinde sessizce ezerdi.
         var uploadBytes = ParsePhpSize(request.PostMaxSize);
-        if (uploadBytes > 0)
+        if (uploadBytes > 0 && uploadBytes != previousPostMaxBytes)
         {
             AdaPanel.Infrastructure.Iis.WebAppPublisher.EnsureSafePublishRoot(site.PhysicalPath, site.ApplicationRootPath);
             AdaPanel.Infrastructure.Iis.WebAppPublisher.SetMaxAllowedContentLength(site.PhysicalPath, uploadBytes);

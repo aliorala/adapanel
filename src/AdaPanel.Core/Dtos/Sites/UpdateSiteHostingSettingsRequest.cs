@@ -22,6 +22,12 @@ public sealed class UpdateSiteHostingSettingsRequest
 
     public long MaximumUploadBytes { get; set; } = 31_457_280;
 
+    /// <summary>
+    /// true: ekran yükleme limitini DEĞİŞTİRMEDİ; sunucu mevcut (web.config) değeri korur, istekteki
+    /// <see cref="MaximumUploadBytes"/> yok sayılır. Eski bir ekran değeri başka bir ekranın (PHP) yazdığının üstüne yazamaz.
+    /// </summary>
+    public bool KeepMaximumUploadBytes { get; set; }
+
     public bool HotlinkProtectionEnabled { get; set; }
 
     public string[] AllowedReferrerHosts { get; set; } = [];

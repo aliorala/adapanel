@@ -76,6 +76,25 @@ public sealed class PhpSettingsPreservationTests : IDisposable
         Assert.Equal("unverified", result.ErrorLogging!.Status);
     }
 
+    [Fact]
+    public async Task Unchanged_post_max_size_does_not_overwrite_the_iis_upload_limit_set_on_the_hosting_screen()
+    {
+        var webConfig = Path.Combine(root, "web.config");
+        string Limit() => (string?)System.Xml.Linq.XDocument.Load(webConfig).Descendants("requestLimits").Single().Attribute("maxAllowedContentLength") ?? "";
+        static UpdateSitePhpSettingsRequest Req(string memory, string post) => new() { MemoryLimit = memory, PostMaxSize = post, DisplayErrors = false };
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("256M", "64M"));
+        Assert.Equal("67108864", Limit());
+
+        // Barındırma ekranı limiti 200 MB yaptı; sonra PHP ekranında yalnız bellek sınırı değişti.
+        File.WriteAllText(webConfig, "<configuration><system.webServer><security><requestFiltering><requestLimits maxAllowedContentLength=\"209715200\" /></requestFiltering></security></system.webServer></configuration>");
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("512M", "64M"));
+        Assert.Equal("209715200", Limit());
+
+        // post_max_size gerçekten değişirse IIS limiti ona uyar.
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("512M", "96M"));
+        Assert.Equal("100663296", Limit());
+    }
+
     [Theory]
     [InlineData("On", true)]
     [InlineData("1", true)]

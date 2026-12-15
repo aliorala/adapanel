@@ -271,6 +271,11 @@ public sealed class SiteHostingSettingsService(
             ? ReadWebConfigValues(site.PhysicalPath, storedState)
             : null;
 
+        if (request.KeepMaximumUploadBytes)
+        {
+            request.MaximumUploadBytes = baseline?.MaximumUploadBytes ?? storedState.MaximumUploadBytes;
+        }
+
         // Ekran açıkken web.config başka yerden değiştiyse eski form değerleriyle EZİLMEZ.
         var currentVersion = ComputeWebConfigVersion(site.PhysicalPath);
         if (request.ExpectedWebConfigVersion is not null

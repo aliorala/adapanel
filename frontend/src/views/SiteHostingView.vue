@@ -675,6 +675,8 @@ const form = reactive({
   hstsIncludeSubDomains: false,
   hstsPreload: false
 });
+// Sunucudan yüklenen değer: kullanıcı dokunmadıysa kayıtta GERİ GÖNDERİLMEZ (başka ekranın yazdığını ezmesin).
+const loadedMaximumUploadBytes = ref<number | null>(null);
 const maximumUploadMegabytes = computed({
   get: () => Math.max(1, Math.round(form.maximumUploadBytes / 1_048_576)),
   set: (value: number) => {
@@ -774,6 +776,7 @@ async function load(siteChanged = false) {
     form.staticCompressionEnabled = settings.staticCompressionEnabled;
     form.dynamicCompressionEnabled = settings.dynamicCompressionEnabled;
     form.maximumUploadBytes = settings.maximumUploadBytes;
+    loadedMaximumUploadBytes.value = settings.maximumUploadBytes;
     form.hotlinkProtectionEnabled = settings.hotlinkProtectionEnabled;
     form.hstsEnabled = settings.hstsEnabled;
     form.hstsMaxAgeSeconds = settings.hstsMaxAgeSeconds;
@@ -808,6 +811,7 @@ async function load(siteChanged = false) {
 async function save() {
   await mutate(context => updateSiteHostingSettings(context.site, {
       ...form,
+      keepMaximumUploadBytes: loadedMaximumUploadBytes.value !== null && form.maximumUploadBytes === loadedMaximumUploadBytes.value,
       defaultDocuments: splitLines(defaultDocumentsText.value),
       deniedIpAddresses: splitLines(deniedIps.value),
       allowedReferrerHosts: splitLines(allowedReferrers.value),
