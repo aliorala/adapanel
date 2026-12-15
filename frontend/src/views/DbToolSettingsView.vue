@@ -56,12 +56,18 @@
         </div>
         <!-- Okunamadıysa DURUM ROZETİ GÖSTERİLMEZ: "Kapalı" demek, ölçemediğimizi ölçtük gibi
              sunmaktı ve kullanıcı açık olan bir erişimi kapalı sanıyordu. -->
-        <span v-if="remoteLoaded" :class="['status-pill', remote.enabled ? 'ok' : '']">
-          {{ remote.enabled ? t("panel.database.remote.on") : t("panel.database.remote.off") }}
+        <span v-if="remoteLoaded" :class="['status-pill', remoteStatus === 'on' ? 'ok' : remoteStatus === 'unknown' ? 'warn' : '']">
+          {{ t(`panel.database.remote.${remoteStatus}`) }}
         </span>
       </div>
       <p v-if="remoteError" class="notice error" role="alert">{{ remoteError }}</p>
       <p v-if="remoteLoading" class="empty-state" role="status">{{ t("panel.common.loading") }}</p>
+      <!-- Durum okunamadıysa da kapatma düğmesi vardır: ölçemediğimiz bir portu kapatabilmek gerekir. -->
+      <div v-if="!remoteLoaded && !remoteLoading && remoteError" class="row-actions">
+        <button class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
+          {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.disable") }}
+        </button>
+      </div>
       <template v-if="remoteLoaded">
       <!-- Kural durumu okunamadıysa "kapalı" denmez: ölçemediğimiz şeyi ölçtük gibi sunmak olurdu. -->
       <p v-if="remote.warningKey" class="notice error" role="alert">{{ t(remote.warningKey) }}</p>
@@ -105,11 +111,11 @@
         <code>{{ remote.serverHost || "sunucu-ip" }}:{{ remote.port }}</code>
       </p>
       <div class="row-actions">
-        <button v-if="!remote.enabled" :disabled="remoteBusy || !canEnable" @click="setRemote(true)">
+        <button v-if="remoteStatus !== 'on'" :disabled="remoteBusy || !canEnable" @click="setRemote(true)">
           {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.enable") }}
         </button>
-        <!-- Kapatma her koşulda açık: güvenli yön hiçbir koşula bağlanmaz. -->
-        <button v-else class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
+        <!-- Kapatma her koşulda görünür: duvar durumu bilinmiyorken de (güvenli yön hiçbir koşula bağlanmaz). -->
+        <button v-if="remoteStatus !== 'off'" class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
           {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.disable") }}
         </button>
       </div>
@@ -148,6 +154,8 @@ const remote = reactive<RemoteDbAccess>({
   enabled: false, allowedIp: "", firewallAddresses: [], anywhereOpen: false, warningKey: "", sources: [], serverHost: "", port: 3306
 });
 const confirmAnywhere = ref(false);
+// Duvar kuralı OKUNAMADIYSA durum "bilinmiyor"dur, "kapalı" değil.
+const remoteStatus = computed<"on" | "off" | "unknown">(() => remote.warningKey ? "unknown" : remote.enabled ? "on" : "off");
 const hasAnywhereSource = computed(() => remote.sources.some(source => source.mode === "anywhere"));
 // Açılacak adres kullanıcı kayıtlarından gelir; kayıt yoksa açacak bir şey yok. "Her yer" kaydı ek onay ister.
 const canEnable = computed(() => remote.sources.length > 0 && (!hasAnywhereSource.value || confirmAnywhere.value));
@@ -257,7 +265,9 @@ async function loadRemote() {
 }
 
 async function setRemote(enabled: boolean) {
-  if (!isCurrent() || !remoteLoaded.value || remoteLoading.value || remoteBusy.value) return;
+  if (!isCurrent() || remoteLoading.value || remoteBusy.value) return;
+  // Kapatma durum okunamasa da çalışır; etkinleştirme mevcut kayıtlar bilinmeden gitmez.
+  if (enabled && !remoteLoaded.value) return;
   // Etkinleştirme yalnız kayıtlardan açılacak adres varsa ve (varsa) "her yer" onaylandıysa gider.
   if (enabled && !canEnable.value) return;
   remoteBusy.value = true;
@@ -265,6 +275,8 @@ async function setRemote(enabled: boolean) {
     const data = await setRemoteDbAccess(enabled, enabled && confirmAnywhere.value);
     if (!isCurrent()) return;
     applyRemote(data);
+    remoteLoaded.value = true;
+    remoteError.value = "";
     showNotice(enabled ? t("panel.database.remote.enabledMsg") : t("panel.database.remote.disabledMsg"), false);
   } catch (error) {
     if (isCurrent()) showNotice(resolveApiMessage(error), true);

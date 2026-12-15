@@ -14,7 +14,7 @@ let app: App | undefined;
 beforeEach(() => { vi.mocked(getGlobalPhpSettings).mockResolvedValue(php); vi.mocked(getRemoteDbAccess).mockResolvedValue(remote); vi.mocked(setRemoteDbAccess).mockResolvedValue(remote); vi.mocked(updateGlobalPhpSettings).mockResolvedValue(php); });
 afterEach(() => { app?.unmount(); app = undefined; vi.clearAllMocks(); });
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
-type State = { form: SitePhpSettings; loaded: boolean; remoteLoaded: boolean; remoteError: string; canEnable: boolean; confirmAnywhere: boolean; save(): Promise<void>; setRemote(enabled: boolean): Promise<void>; refreshAll(): Promise<void> };
+type State = { form: SitePhpSettings; loaded: boolean; remoteLoaded: boolean; remoteError: string; canEnable: boolean; remoteStatus: string; confirmAnywhere: boolean; save(): Promise<void>; setRemote(enabled: boolean): Promise<void>; refreshAll(): Promise<void> };
 async function flush() { for (let i = 0; i < 8; i++) await nextTick(); }
 async function mount() {
   const renderer = createRenderer<object, object>({ createElement: () => ({}), createText: () => ({}), createComment: () => ({}), insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null });
@@ -82,4 +82,24 @@ it("an anywhere record needs the extra confirmation before enabling, and closing
   vi.mocked(getRemoteDbAccess).mockResolvedValue({ ...anywhere, enabled: true, anywhereOpen: true, firewallAddresses: ["Any"] });
   const open = await mount(); await open.setRemote(false);
   expect(setRemoteDbAccess).toHaveBeenCalledWith(false, false);
+});
+it("shows the real wall state (open to Any) even though the old top-level flag was off, and offers closing", async () => {
+  // Live data: rule = Any, rsmc_alarmm and iptvhub "%"; the DTO's `enabled` comes from the wall, never from remote-db.json.
+  const live = { ...remote, enabled: true, anywhereOpen: true, firewallAddresses: ["Any"], allowedIp: "", sources: [
+    { engine: "mariadb", userName: "rsmc_alarmm", mode: "anywhere" as const, origins: ["%"] },
+    { engine: "mariadb", userName: "iptvhub", mode: "anywhere" as const, origins: ["%"] }] };
+  vi.mocked(getRemoteDbAccess).mockResolvedValue(live);
+  const state = await mount(); expect(state.remoteStatus).toBe("on");
+  await state.setRemote(false); expect(setRemoteDbAccess).toHaveBeenCalledWith(false, false);
+});
+it("an unreadable wall is 'unknown', never 'off', and closing stays possible", async () => {
+  vi.mocked(getRemoteDbAccess).mockResolvedValue({ ...remote, enabled: false, firewallAddresses: [], warningKey: "database.remote_firewall_unknown" });
+  const state = await mount(); expect(state.remoteStatus).toBe("unknown");
+  await state.setRemote(false); expect(setRemoteDbAccess).toHaveBeenCalledWith(false, false);
+});
+it("closing works even when the first status read failed", async () => {
+  vi.mocked(getRemoteDbAccess).mockRejectedValueOnce(new Error("unavailable"));
+  const state = await mount(); expect(state.remoteLoaded).toBe(false);
+  await state.setRemote(false); expect(setRemoteDbAccess).toHaveBeenCalledWith(false, false);
+  expect(state.remoteLoaded).toBe(true);
 });

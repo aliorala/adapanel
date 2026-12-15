@@ -1033,6 +1033,7 @@
   "panel.database.remote.title": "Uzak Veritabanı Erişimi",
   "panel.database.remote.subtitle": "Masaüstü bir programla (HeidiSQL, Workbench, DBeaver) VPS veritabanına bağlanmak için 3306 portunu dışarı açar. Hangi adreslerin bağlanabileceğini bu ekran belirlemez: adresler veritabanı kullanıcılarının kendi uzak erişim ayarlarından gelir. Varsayılan kapalıdır.",
   "panel.database.remote.on": "Açık",
+  "panel.database.remote.unknown": "Bilinmiyor",
   "panel.database.remote.openTo": "Port şu adreslere açık",
   "panel.database.remote.closedNow": "Port {port} dışarıya kapalı: güvenlik duvarında kural yok.",
   "panel.database.remote.everyone": "Herkes (her adres)",

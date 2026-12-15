@@ -1033,6 +1033,7 @@
   "panel.database.remote.title": "Remote Database Access",
   "panel.database.remote.subtitle": "Opens port 3306 so a desktop program (HeidiSQL, Workbench, DBeaver) can connect to the VPS database. This screen does not decide which addresses may connect: the addresses come from each database user's own remote access setting. Closed by default.",
   "panel.database.remote.on": "On",
+  "panel.database.remote.unknown": "Unknown",
   "panel.database.remote.openTo": "The port is open to these addresses",
   "panel.database.remote.closedNow": "Port {port} is closed to the outside: there is no firewall rule.",
   "panel.database.remote.everyone": "Everyone (any address)",
