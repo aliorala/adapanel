@@ -1,3 +1,4 @@
+using AdaPanel.Core.Dtos.Mail;
 using AdaPanel.Api.Controllers;
 using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Sites;
