@@ -1532,42 +1532,141 @@ public sealed partial class BackupService(
             return [];
         }
 
-        var hosts = new[] { site.Name }
-            .Concat(site.Bindings.Select(binding => binding.HostName))
-            .Select(host => (host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant())
-            .Where(host => host.Length > 0 && host != "*")
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        var hosts = NormalizeHosts(new[] { site.Name }.Concat(site.Bindings.Select(binding => binding.HostName)));
         var secilen = new SortedSet<string>(StringComparer.Ordinal);
-        var adaylar = new SortedSet<string>(StringComparer.Ordinal);   // üst alan adı adayları (sahiplik sorulur)
         foreach (var ad in workspace.Domains.Select(domain => domain.Name.Trim().TrimEnd('.').ToLowerInvariant()).Where(ad => ad.Length > 0))
         {
-            foreach (var host in hosts)
+            var karar = await DecideSiteMailDomainAsync(site.Name, hosts, ad, cancellationToken);
+            switch (karar)
             {
-                if (IsExactOrWwwMailMatch(host, ad)) secilen.Add(ad);
-                else if (host.EndsWith("." + ad, StringComparison.Ordinal)) adaylar.Add(ad);
+                case SuffixMailDecision.Accept:
+                    secilen.Add(ad);
+                    break;
+                case SuffixMailDecision.Unverifiable:
+                    warnings.Add(new BackupRestoreWarningDto
+                    {
+                        MessageKey = "backup.mail_domain_failed",
+                        Target = ad,
+                        Detail = $"site={site.Name}; owner=unverified; mail=not_included"
+                    });
+                    break;
+                case SuffixMailDecision.NoOwner:
+                    // Sahipsiz (yönetici) sitenin üst alan adı postası alınmaz. Alan adı BAŞKA bir sitenin adı/bağıyla
+                    // zaten kapsanıyorsa o sitenin yedeği alır: uyarısız atlanır (her gece sahte uyarı üretilmez).
+                    if (!await DomainCoveredByAnotherSiteAsync(site.Name, ad, cancellationToken))
+                        warnings.Add(new BackupRestoreWarningDto
+                        {
+                            MessageKey = "backup.mail_domain_failed",
+                            Target = ad,
+                            Detail = $"site={site.Name}; owner=none; covered_by_site=none; mail=not_included"
+                        });
+                    break;
             }
-        }
-
-        // ÜST ALAN ADI SAHİPLİK İSTER (başka müşterinin postası bu sitenin yedeğine GİRMEZ): site ile posta alan
-        // adının sahibi AYNI ve BELİRLİ olmalı. Sahip okunamıyorsa alınmaz ve uyarı yazılır.
-        foreach (var aday in adaylar.Where(ad => !secilen.Contains(ad)))
-        {
-            var karar = await DecideSuffixMailDomainAsync(site.Name, aday, cancellationToken);
-            if (karar == SuffixMailDecision.Accept) secilen.Add(aday);
-            else if (karar == SuffixMailDecision.Unverifiable)
-                warnings.Add(new BackupRestoreWarningDto
-                {
-                    MessageKey = "backup.mail_domain_failed",
-                    Target = aday,
-                    Detail = $"site={site.Name}; owner=unverified; mail=not_included"
-                });
         }
 
         return secilen.ToArray();
     }
 
-    internal enum SuffixMailDecision { Accept, Skip, Unverifiable }
+    private static string[] NormalizeHosts(IEnumerable<string?> hosts) => hosts
+        .Select(host => (host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant())
+        .Where(host => host.Length > 0 && host != "*")
+        .Distinct(StringComparer.Ordinal)
+        .ToArray();
+
+    /// <summary>
+    /// Posta alan adı bu site için alınır/geri yazılır mı? YEDEKLEME VE GERİ YÜKLEME AYNI KARARI KULLANIR:
+    /// (1) site adının kendisi (tam/www.) → evet; (2) sitenin bağ adlarından biri tam/www. eşleşiyorsa → alan adı
+    /// BAŞKA bir müşteriye aitse hayır, değilse evet; (3) alt alan adı → yalnız sahipler aynıysa evet.
+    /// </summary>
+    internal async Task<SuffixMailDecision> DecideSiteMailDomainAsync(
+        string siteName, IReadOnlyCollection<string> hosts, string mailDomain, CancellationToken cancellationToken)
+    {
+        if (IsExactOrWwwMailMatch(siteName, mailDomain)) return SuffixMailDecision.Accept;
+        if (hosts.Any(host => IsExactOrWwwMailMatch(host, mailDomain)))
+            return await DecideBindingMailDomainAsync(siteName, mailDomain, cancellationToken);
+        if (hosts.Any(host => host.EndsWith("." + mailDomain, StringComparison.Ordinal)))
+            return await DecideSuffixMailDomainAsync(siteName, mailDomain, cancellationToken);
+        return SuffixMailDecision.Skip;
+    }
+
+    /// <summary>
+    /// Bağ adı eşleşmesi (adı farklı ama bağı tam eşleşen site): alan adı şu an BAŞKA bir müşteriye aitse (ör. arşivdeki
+    /// site.json'a ya da başkasının sitesine eklenmiş bağa güvenilemez) alınmaz. Müşteri modeli yoksa kabul.
+    /// </summary>
+    internal async Task<SuffixMailDecision> DecideBindingMailDomainAsync(string siteName, string mailDomain, CancellationToken cancellationToken)
+    {
+        if (customerScopes is null) return SuffixMailDecision.Accept;
+        try
+        {
+            var siteSahibi = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+            foreach (var kullanici in await customerScopes.GetSubscriptionUserIdsAsync(cancellationToken) ?? [])
+            {
+                var izinli = await customerScopes.GetAllowedMailDomainsAsync(kullanici, cancellationToken) ?? [];
+                if (izinli.Any(ad => string.Equals((ad ?? string.Empty).Trim().TrimEnd('.'), mailDomain, StringComparison.OrdinalIgnoreCase))
+                    && kullanici != siteSahibi)
+                    return SuffixMailDecision.Skip;   // başka bir müşterinin alan adı
+            }
+
+            return SuffixMailDecision.Accept;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning(exception, "Posta alan adi sahipligi okunamadi: {Site}/{Domain}", siteName, mailDomain);
+            return SuffixMailDecision.Unverifiable;
+        }
+    }
+
+    /// <summary>Alan adı, bu site DIŞINDAKİ bir sitenin adı ya da bağ adıyla (tam/www.) kapsanıyor mu? Okunamazsa "hayır" (uyarı çıkar).</summary>
+    private async Task<bool> DomainCoveredByAnotherSiteAsync(string siteName, string mailDomain, CancellationToken cancellationToken)
+    {
+        try
+        {
+            foreach (var diger in await iisSiteService.GetSitesAsync(cancellationToken))
+            {
+                if (string.Equals(diger.Name, siteName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (NormalizeHosts(new[] { diger.Name }.Concat(diger.Bindings.Select(binding => binding.HostName)))
+                    .Any(host => IsExactOrWwwMailMatch(host, mailDomain)))
+                    return true;
+            }
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning(exception, "Site listesi okunamadi (posta alan adi kapsami): {Domain}", mailDomain);
+        }
+
+        return false;
+    }
+
+    /// <summary>Geri yükleme için sitenin ana makine adları: canlı site (ad + bağlar), site yoksa arşivdeki config/site.json bağları.</summary>
+    internal async Task<string[]> ResolveRestoreMailHostsAsync(string siteName, ZipArchive archive, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var canli = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+            return NormalizeHosts(new[] { siteName }.Concat(canli.Bindings.Select(binding => binding.HostName)));
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogInformation(exception, "Posta geri yukleme: {Site} IIS'te okunamadi, arsivdeki site.json kullanilacak.", siteName);
+        }
+
+        try
+        {
+            var girdi = archive.GetEntry("config/site.json");
+            if (girdi is null) return NormalizeHosts([siteName]);
+            await using var akis = girdi.Open();
+            var arsivdeki = await System.Text.Json.JsonSerializer.DeserializeAsync<AdaPanel.Core.Dtos.Sites.SiteDto>(
+                akis, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true }, cancellationToken);
+            return NormalizeHosts(new[] { siteName }.Concat((arsivdeki?.Bindings ?? []).Select(binding => binding.HostName)));
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogInformation(exception, "Arsivdeki site.json okunamadi: {Site}", siteName);
+            return NormalizeHosts([siteName]);
+        }
+    }
+
+    internal enum SuffixMailDecision { Accept, Skip, Unverifiable, NoOwner }
 
     /// <summary>Posta alan adı siteyle TAM aynı ad ya da "www." ön ekli aynı ad mı?</summary>
     internal static bool IsExactOrWwwMailMatch(string host, string mailDomain) =>
@@ -1584,7 +1683,7 @@ public sealed partial class BackupService(
         try
         {
             var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
-            if (owner is null || owner == Guid.Empty) return SuffixMailDecision.Unverifiable;
+            if (owner is null || owner == Guid.Empty) return SuffixMailDecision.NoOwner;
             var allowed = await customerScopes.GetAllowedMailDomainsAsync(owner.Value, cancellationToken);
             return allowed.Any(ad => string.Equals((ad ?? string.Empty).Trim().TrimEnd('.'), mailDomain, StringComparison.OrdinalIgnoreCase))
                 ? SuffixMailDecision.Accept
@@ -6890,8 +6989,9 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             // olabilir. Yalnız tam ad/www. ya da sahibi AYNI ve belirli üst alan adı geri yazılır.
             var alanKucuk = alan.Trim().TrimEnd('.').ToLowerInvariant();
             var siteKucuk = (siteName ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
-            if (!IsExactOrWwwMailMatch(siteKucuk, alanKucuk)
-                && await DecideSuffixMailDomainAsync(siteKucuk, alanKucuk, cancellationToken) != SuffixMailDecision.Accept)
+            // Yedeklemeyle AYNI karar yardımcısı: site adı + bağ adları (site IIS'te yoksa arşivdeki site.json bağları).
+            var hostlar = await ResolveRestoreMailHostsAsync(siteKucuk, archive, cancellationToken);
+            if (await DecideSiteMailDomainAsync(siteKucuk, hostlar, alanKucuk, cancellationToken) != SuffixMailDecision.Accept)
             {
                 warnings.Add(new BackupRestoreWarningDto
                 {
