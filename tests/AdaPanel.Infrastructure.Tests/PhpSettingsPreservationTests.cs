@@ -1,3 +1,4 @@
+using AdaPanel.Core.Common;
 using System.Reflection;
 using AdaPanel.Core.Dtos.Php;
 using AdaPanel.Core.Dtos.Sites;
@@ -93,6 +94,46 @@ public sealed class PhpSettingsPreservationTests : IDisposable
         // post_max_size gerçekten değişirse IIS limiti ona uyar.
         await service.UpdateSitePhpSettingsAsync("fixture.test", Req("512M", "96M"));
         Assert.Equal("100663296", Limit());
+    }
+
+    [Fact]
+    public async Task A_failed_iis_limit_write_is_reported_leaves_user_ini_alone_and_the_next_save_retries()
+    {
+        var webConfig = Path.Combine(root, "web.config");
+        string Limit() => (string?)System.Xml.Linq.XDocument.Load(webConfig).Descendants("requestLimits").Single().Attribute("maxAllowedContentLength") ?? "";
+        static UpdateSitePhpSettingsRequest Req(string post) => new() { MemoryLimit = "256M", PostMaxSize = post, DisplayErrors = false };
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("64M"));
+        var userIni = Path.Combine(root, ".user.ini");
+        var before = File.ReadAllText(userIni);
+
+        // web.config kilitli (başka süreç tutuyor): yazma başarısız olur.
+        File.WriteAllText(webConfig, "<configuration><system.webServer><security><requestFiltering><requestLimits maxAllowedContentLength=\"30000000\" /></requestFiltering></security></system.webServer></configuration>");
+        Exception? error;
+        using (new FileStream(webConfig, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            error = await Record.ExceptionAsync(() => service.UpdateSitePhpSettingsAsync("fixture.test", Req("96M")));
+        }
+
+        Assert.Equal("php.iis_limit_write_failed", Assert.IsType<AppException>(error).MessageKey);
+        Assert.Equal(before, File.ReadAllText(userIni));
+
+        // Aynı kayıt tekrar denenince IIS limiti düzelir (önceki PHP değeri 96M'ye ÇEKİLMEDİĞİ için koşul yine sağlanır).
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("96M"));
+        Assert.Equal("100663296", Limit());
+    }
+
+    [Fact]
+    public async Task An_unchanged_post_max_size_with_a_lower_iis_limit_warns_instead_of_staying_silent_or_overwriting()
+    {
+        var webConfig = Path.Combine(root, "web.config");
+        static UpdateSitePhpSettingsRequest Req(string memory) => new() { MemoryLimit = memory, PostMaxSize = "64M", DisplayErrors = false };
+        await service.UpdateSitePhpSettingsAsync("fixture.test", Req("256M"));
+        File.WriteAllText(webConfig, "<configuration><system.webServer><security><requestFiltering><requestLimits maxAllowedContentLength=\"30000000\" /></requestFiltering></security></system.webServer></configuration>");
+
+        var result = await service.UpdateSitePhpSettingsAsync("fixture.test", Req("512M"));
+
+        Assert.True(result.IisUploadLimitBelowPostMax);
+        Assert.Contains("30000000", File.ReadAllText(webConfig));
     }
 
     [Theory]
