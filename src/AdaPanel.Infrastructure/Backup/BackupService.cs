@@ -3799,6 +3799,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // Yedek alınırken geçici okunamayan siteler (yedeğin kendi uyarısı): geri yüklemede adıyla söylenir.
         var yedekZamaniSiteUyarilari = (record.Warnings ?? []).Where(warning => warning is not null
             && warning.MessageKey == "backup.site_unavailable").ToArray();
+        // Geri yükleme arşivi bozmaz ama Status'u ezer: arşivin kendi durumu ayrı saklanır, yoksa
+        // "sağlıklı yedek" ölçüsü (otomasyon uyarısı, saklama) geri yüklenen kaydı kaybeder.
+        // Zaten geri yüklenmiş kayıtta ilk (arşivi anlatan) değer korunur.
+        if (!BackupReplacementPolicy.IsRestoreStatus(record.Status))
+            record.StatusBeforeRestore = record.Status;
         // Önceki bir geri yüklemeden kalan uyarılar bu çalışmanın sonucu sanılmasın.
         record.Warnings = [];
         record.PreservedPath = string.Empty;

@@ -20,6 +20,14 @@ public sealed class BackupRecordDto
 
     public string Status { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Geri yükleme <see cref="Status"/>'u <c>restored</c>/<c>restored_with_errors</c> yapmadan önceki
+    /// ARŞİV durumu (<c>created</c>, <c>created_remote_synced</c> ...). Geri yüklemek arşivi bozmaz;
+    /// sağlık kararları (otomasyon uyarısı, saklama) bu alandan okur. Boş = geri yüklenmemiş ya da
+    /// bu alandan önceki eski kayıt (o zaman durum olduğu gibi okunur).
+    /// </summary>
+    public string StatusBeforeRestore { get; set; } = string.Empty;
+
     public string TargetType { get; set; } = "local";
 
     public string RemoteUri { get; set; } = string.Empty;

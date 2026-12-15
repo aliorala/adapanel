@@ -64,18 +64,31 @@ internal static class BackupReplacementPolicy
     private static bool HasConfirmedRemoteCopy(BackupRecordDto record) =>
         HasPossibleRemoteCopy(record) && record.RemoteState != BackupPresence.None &&
         (record.RemoteState == BackupPresence.Present ||
-         (!record.RemoteMissing && record.Status == "created_remote_synced"));
+         (!record.RemoteMissing && ArchiveStatus(record) == "created_remote_synced"));
+
+    public static bool IsRestoreStatus(string? status) => status is "restored" or "restored_with_errors";
+
+    /// <summary>
+    /// Arşivin kendi durumu: geri yükleme kaydın <c>Status</c>'unu ezer ama arşivi bozmaz; ezilmeden
+    /// önceki değer varsa o okunur (yoksa durum olduğu gibi).
+    /// </summary>
+    public static string ArchiveStatus(BackupRecordDto record) =>
+        IsRestoreStatus(record.Status) && !string.IsNullOrWhiteSpace(record.StatusBeforeRestore)
+            ? record.StatusBeforeRestore : record.Status;
 
     public static bool HasCompleteContent(BackupRecordDto record)
     {
         // A remote upload failure can leave a complete local archive. Content failures
         // and restore statuses do not provide the same evidence: restoring resets warnings.
-        if (record.Status is not ("created" or "created_remote_synced" or "created_remote_failed"))
+        if (ArchiveStatus(record) is not ("created" or "created_remote_synced" or "created_remote_failed"))
             return false;
         if (record.IntegrityState != BackupIntegrity.Sound &&
             !(record.IntegrityState == BackupIntegrity.Unknown && record.IncludedDatabases is null))
             return false;
-        if ((record.Warnings ?? []).Any(warning => warning is null || warning.MessageKey is not
+        // Geri yüklemeden sonra Warnings geri yükleme sonucunu taşır (arşivin değil); arşivin durumu
+        // ArchiveStatus'ta ölçüldü.
+        var restoreOverwroteWarnings = IsRestoreStatus(record.Status) && !string.IsNullOrWhiteSpace(record.StatusBeforeRestore);
+        if (!restoreOverwroteWarnings && (record.Warnings ?? []).Any(warning => warning is null || warning.MessageKey is not
             ("backup.remote_unencrypted" or "backup.compression_failed" or "backup.remote_upload_failed")))
             return false;
         return HasValidDatabaseReferences(record);

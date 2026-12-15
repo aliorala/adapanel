@@ -1016,7 +1016,7 @@ public sealed class AutomationService(
 
     private static bool IsHealthyBackupCopy(BackupRecordDto record) =>
         !string.IsNullOrWhiteSpace(record.Id) && record.Size > 0 &&
-        (record.Status is "created" or "created_remote_synced") &&
+        (BackupReplacementPolicy.ArchiveStatus(record) is "created" or "created_remote_synced") &&
         record.IntegrityState == BackupIntegrity.Sound && BackupReplacementPolicy.HasCompleteContent(record) &&
         !record.AllCopiesMissing && !record.RemoteMissing && !record.OffsiteCopyLost &&
         ((!string.IsNullOrWhiteSpace(record.Path) && !record.LocalMissing) ||
