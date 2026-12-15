@@ -3469,7 +3469,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "backup.not_found" DEMEYİZ: kayıt duruyor, DOSYASI yok. İkisini aynı mesaja bağlamak,
         // kullanıcıyı felaket anında "yedek listede var ama bulunamadı" çelişkisiyle baş başa
         // bırakırdı. Ayrı anahtar sebebi (elle silinmiş/taşınmış dosya) açıkça söyler.
-        if (!File.Exists(record.Path))
+        if (!File.Exists(record.Path) && !HasRemoteCopy(record))
         {
             throw new AppException("backup.file_missing", 410, 410, $"{record.Name} -> {record.Path}");
         }
@@ -3501,13 +3501,17 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         // Şifreliyse ÖNCE çözülür: yanlış parola / kurcalanmış arşiv burada, canlı içeriğe hiç
         // dokunulmadan durur. Çözülmüş geçici kopya iş bitince silinir.
-        using var content = await OpenContentAsync(record, request.EncryptionPassword, cancellationToken);
+        //
+        // ZİNCİRİN BÜTÜN HALKALARI (eksik yerel dosya uzak kopyadan indirilerek) burada, canlı içeriğe
+        // dokunmadan ÖNCE hazırlanır: varlık, özet, şifre ve açılabilirlik. Hata varsa canlı dosya değişmez.
+        using var chainContents = await PrepareChainAsync(record, chain, backups, request.EncryptionPassword, cancellationToken);
+        var contentPath = chainContents.PathFor(record.Id);
 
         if (string.Equals(record.Type, "mail", StringComparison.OrdinalIgnoreCase))
         {
             // POSTA GERI YUKLEMESINDE DE "YARIM ISE RESTORED DENMEZ" kurali gecerli. Panel posta
             // sunucusunu kendisi durdurdu; acamadiysa veri donmus olsa bile posta CALISMIYORDUR.
-            var mailResult = await RestoreMailAsync(content.FilePath, cancellationToken);
+            var mailResult = await RestoreMailAsync(contentPath, cancellationToken);
             record.PreservedPath = mailResult.PreservedPath;
             if (mailResult.Warning is not null)
             {
@@ -3532,9 +3536,10 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             {
                 await RestoreSubscriptionChainAsync(
                     record,
-                    content.FilePath,
+                    contentPath,
                     chain,
                     backups,
+                    chainContents,
                     request.EncryptionPassword,
                     request.AdaptDefiners,
                     durum,
@@ -3544,6 +3549,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             catch (OperationCanceledException) when (!durum.MutationStarted) { throw; }
             catch (Exception exception)
             {
+                TryRollbackSidelines(durum);
                 await KaydiYarimIsaretleAsync(record, durum, exception);
                 throw;
             }
@@ -3560,16 +3566,17 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // dosyaları sitenin köküne, veritabanlarını içe aktararak gerçek geri yükleme yap.
         if (string.Equals(record.Type, "site", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(record.Format, "zip", StringComparison.OrdinalIgnoreCase) &&
-            IsCombinedSiteArchive(content.FilePath))
+            IsCombinedSiteArchive(contentPath))
         {
             var durum = new RestoreProgress();
             try
             {
                 await RestoreSiteChainAsync(
                     record,
-                    content.FilePath,
+                    contentPath,
                     chain,
                     backups,
+                    chainContents,
                     request.TargetPath,
                     request.EncryptionPassword,
                     request.AdaptDefiners,
@@ -3580,6 +3587,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             catch (OperationCanceledException) when (!durum.MutationStarted) { throw; }
             catch (Exception exception)
             {
+                TryRollbackSidelines(durum);
                 await KaydiYarimIsaretleAsync(record, durum, exception);
                 throw;
             }
@@ -3607,7 +3615,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             Directory.CreateDirectory(destination);
 
             // ZipFile.ExtractToDirectory DEĞİL: BCL kavşağı görmez ve yazma onu takip eder (ölçüldü).
-            var kurulumUyarilari = ExtractArchiveGuarded(content.FilePath, destination, cancellationToken);
+            var kurulumUyarilari = ExtractArchiveGuarded(contentPath, destination, cancellationToken);
 
             // Panel yedeği: içindeki planlı görevleri (tasks/*.xml) Görev Zamanlayıcı'ya otomatik geri kaydet
             // + tam-sunucu DR: eksik IIS siteleri + FTP hesapları yeniden kurulur (rapor: iis-restore-report.txt).
@@ -3645,7 +3653,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 {
                     Engine = sourceParts[0],
                     DatabaseName = sourceParts.Length > 1 ? sourceParts[1] : string.Empty,
-                    FilePath = content.FilePath,
+                    FilePath = contentPath,
                     AdaptDefiners = request.AdaptDefiners
                 }, cancellationToken);
             }
@@ -3805,7 +3813,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         var snapshot = await EnterRecordAsync(request.BackupId, cancellationToken, beforeMutation);
         using var sourceLease = snapshot.Lease;
         var record = snapshot.Record;
-        ValidateZipRecord(record);
+        // Yerel dosya yoksa uzak kopya önce geçici adla indirilip doğrulanır (PrepareChainAsync).
+        ValidateZipRecord(record, allowRemoteCopy: true);
         var items = request.Items
             .Select(NormalizeArchivePath)
             .Where(item => item.Length > 0)
@@ -3875,8 +3884,13 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "temiz" damgalanmış bir önek iş sürerken bağlantıya dönüşemez).
         var denetlenenOnekler = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        using var content = await OpenContentAsync(record, request.EncryptionPassword, cancellationToken);
-        using var archive = ZipFile.OpenRead(content.FilePath);
+        using var chainContents = await PrepareChainAsync(
+            record,
+            new BackupChainDto { Links = [new BackupChainLinkDto { BackupId = record.Id, Name = record.Name }] },
+            [record],
+            request.EncryptionPassword,
+            cancellationToken);
+        using var archive = ZipFile.OpenRead(chainContents.PathFor(record.Id));
         foreach (var entry in archive.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -3962,7 +3976,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         return record;
     }
 
-    private static void ValidateZipRecord(BackupRecordDto record)
+    private static void ValidateZipRecord(BackupRecordDto record, bool allowRemoteCopy = false)
     {
 
         if (!string.Equals(record.Format, "zip", StringComparison.OrdinalIgnoreCase))
@@ -3973,7 +3987,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "backup.not_found" DEMEYİZ: kayıt duruyor, DOSYASI yok. İkisini aynı mesaja bağlamak,
         // kullanıcıyı felaket anında "yedek listede var ama bulunamadı" çelişkisiyle baş başa
         // bırakırdı. Ayrı anahtar sebebi (elle silinmiş/taşınmış dosya) açıkça söyler.
-        if (!File.Exists(record.Path))
+        if (!File.Exists(record.Path) && !(allowRemoteCopy && HasRemoteCopy(record)))
         {
             throw new AppException("backup.file_missing", 410, 410, $"{record.Name} -> {record.Path}");
         }
@@ -6393,6 +6407,12 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         public List<string> Preserved { get; } = [];
 
+        /// <summary>Yana alınan canlı kökler: (canlı kök, yana alma klasörü). Hata anında geri konur.</summary>
+        public List<(string Root, string Sideline)> Sidelines { get; } = [];
+
+        /// <summary>Veritabanı içe aktarma başladı: bundan sonra dosya geri alması tek başına yetmez.</summary>
+        public bool DatabasesTouched { get; set; }
+
         public string PreservedPath =>
             string.Join(" | ", Preserved.Where(yol => !string.IsNullOrWhiteSpace(yol)));
     }
@@ -6417,6 +6437,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         string targetArchivePath,
         BackupChainDto chain,
         IReadOnlyCollection<BackupRecordDto> allRecords,
+        ChainContents chainContents,
         string? targetPath,
         string? password,
         bool adaptDefiners,
@@ -6449,14 +6470,10 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             var halkaKaydi = allRecords.First(item => item.Id == halka.BackupId);
             var sonHalka = i == chain.Links.Length - 1;
 
-            BackupContent? acilan = null;
-            try
             {
-                // Hedef halkanın arşivi çağıran tarafından ZATEN açıldı (şifreliyse çözüldü);
-                // ikinci kez çözmek büyük arşivlerde iki katı süre ve geçici disk demektir.
-                var arsivYolu = string.Equals(halkaKaydi.Id, record.Id, StringComparison.Ordinal)
-                    ? targetArchivePath
-                    : (acilan = await OpenContentAsync(halkaKaydi, password, cancellationToken)).FilePath;
+                // BÜTÜN halkalar canlı içeriğe dokunulmadan ÖNCE hazırlandı (PrepareChainAsync): eksik/bozuk
+                // halka ya da çözülemeyen şifre burada değil, yana alma öncesinde yakalanır.
+                var arsivYolu = chainContents.PathFor(halkaKaydi.Id);
 
                 using var archive = ZipFile.OpenRead(arsivYolu);
 
@@ -6470,7 +6487,9 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     // yazmıyordu (ölçüldü). Artık çağıran, istisna hâlinde de bunu okuyabilir.
                     cancellationToken.ThrowIfCancellationRequested();
                     durum.MutationStarted = true;
-                    durum.Preserved.Add(SidelineIfArchiveReplacesFiles(archive, "files/", siteRoot));
+                    var yanaAlinan = SidelineIfArchiveReplacesFiles(archive, "files/", siteRoot);
+                    durum.Preserved.Add(yanaAlinan);
+                    if (!string.IsNullOrEmpty(yanaAlinan)) durum.Sidelines.Add((siteRoot, yanaAlinan));
                 }
 
                 ExtractPrefixedEntries(archive, "files/", siteRoot, warnings, cancellationToken);
@@ -6480,16 +6499,13 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 // içe aktarmak aynı veritabanını n kez yazmak (ve n kat beklemek) olurdu.
                 if (sonHalka)
                 {
+                    durum.DatabasesTouched = true;
                     await ImportDatabasesFromArchiveAsync(archive, "databases/", warnings, adaptDefiners, cancellationToken);
 
                     // POSTA da YALNIZ SON HALKADAN: hesap arşivleri her halkada TAM'dır (artımsal
                     // değildir), sırayla uygulamak aynı kutuyu n kez yazmak olurdu.
                     await RestoreMailMessagesFromArchiveAsync(archive, warnings, cancellationToken);
                 }
-            }
-            finally
-            {
-                acilan?.Dispose();
             }
         }
     }
@@ -6632,6 +6648,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         string targetArchivePath,
         BackupChainDto chain,
         IReadOnlyCollection<BackupRecordDto> allRecords,
+        ChainContents chainContents,
         string? password,
         bool adaptDefiners,
         RestoreProgress durum,
@@ -6640,59 +6657,121 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         var warnings = durum.Warnings;
         var korunanlar = durum.Preserved;
         var siteKokleri = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var ilkHalka = true;
+        var yanaAlinanSiteler = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // SİTE LİSTESİ İSTENEN HALKADAN ALINIR (zincirin ilk halkasından DEĞİL).
+        //
+        // ÖLÇÜLEN HATA: liste yalnız ilk (tam) halkanın arşivinden çıkarılıyordu. Zincir başladıktan
+        // sonra aboneliğe eklenen site o arşivde yoktu; sonraki halkalarda tam içerikle durmasına
+        // rağmen geri yüklemede HİÇ gelmiyor ve uyarı da çıkmıyordu. Tersine, zincir içinde silinmiş
+        // bir site ilk halkada durduğu için geri geliyordu. İstenen halka o andaki siteleri taşır
+        // (her halkada sites/<ad>/config/site.json yazılır): liste ondan alınır.
+        cancellationToken.ThrowIfCancellationRequested();
+        durum.MutationStarted = true;
+        using (var hedefArsiv = ZipFile.OpenRead(targetArchivePath))
+        {
+            await ResolveSubscriptionSiteRootsAsync(hedefArsiv, siteKokleri, warnings, cancellationToken);
+        }
+
+        // Eski (hatalı geri yükleme mantığıyla beklenen) zincirlerde dosyası hiçbir halkada bulunmayan site
+        // geri yüklemeden ÖNCE adıyla söylenir; başarı denmez.
+        AddIncompleteSiteWarnings(chain, chainContents, targetArchivePath, siteKokleri.Keys, warnings);
 
         for (var i = 0; i < chain.Links.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var halka = chain.Links[i];
-            var halkaKaydi = allRecords.First(item => item.Id == halka.BackupId);
             var sonHalka = i == chain.Links.Length - 1;
 
-            BackupContent? acilan = null;
-            try
             {
-                var arsivYolu = string.Equals(halkaKaydi.Id, record.Id, StringComparison.Ordinal)
-                    ? targetArchivePath
-                    : (acilan = await OpenContentAsync(halkaKaydi, password, cancellationToken)).FilePath;
-
+                var arsivYolu = chainContents.PathFor(halka.BackupId);
                 using var archive = ZipFile.OpenRead(arsivYolu);
-
-                if (ilkHalka)
-                {
-                    ilkHalka = false;
-                    cancellationToken.ThrowIfCancellationRequested();
-                    durum.MutationStarted = true;
-                    await ResolveSubscriptionSiteRootsAsync(archive, siteKokleri, warnings, cancellationToken);
-
-                    foreach (var (siteAdi, kok) in siteKokleri)
-                    {
-                        var korunan = SidelineIfArchiveReplacesFiles(archive, $"sites/{siteAdi}/files/", kok);
-                        if (korunan.Length > 0)
-                        {
-                            korunanlar.Add(korunan);
-                        }
-                    }
-                }
 
                 foreach (var (siteAdi, kok) in siteKokleri)
                 {
                     var onek = $"sites/{siteAdi}/files/";
+                    // Yana alma sitenin dosyalarının İLK göründüğü halkada, yazmadan önce, bir kez.
+                    if (!yanaAlinanSiteler.Contains(siteAdi)
+                        && archive.Entries.Any(entry => !string.IsNullOrEmpty(entry.Name)
+                            && NormalizeArchivePath(entry.FullName).StartsWith(onek, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        yanaAlinanSiteler.Add(siteAdi);
+                        var korunan = SidelineIfArchiveReplacesFiles(archive, onek, kok);
+                        if (korunan.Length > 0)
+                        {
+                            korunanlar.Add(korunan);
+                            durum.Sidelines.Add((kok, korunan));
+                        }
+                    }
+
                     ExtractPrefixedEntries(archive, onek, kok, warnings, cancellationToken);
                     await ApplyDeletedEntriesAsync(archive, onek, kok, warnings, cancellationToken);
                 }
 
                 if (sonHalka)
                 {
+                    durum.DatabasesTouched = true;
                     await ImportDatabasesFromArchiveAsync(archive, "databases/", warnings, adaptDefiners, cancellationToken);
                     await RestoreSubscriptionMailAsync(archive, warnings, cancellationToken);
                     await RestoreSubscriptionFtpAsync(archive, warnings, cancellationToken);
                 }
             }
-            finally
+        }
+    }
+
+    /// <summary>
+    /// İstenen halkanın dosya indeksinde olup zincirin hiçbir halkasında bulunmayan sitelerin dosyalarını
+    /// adıyla uyarıya çevirir (eski zincirler; geri yüklemeden ÖNCE).
+    /// </summary>
+    private static void AddIncompleteSiteWarnings(
+        BackupChainDto chain, ChainContents chainContents, string targetArchivePath,
+        IEnumerable<string> sites, List<BackupRestoreWarningDto> warnings)
+    {
+        try
+        {
+            BackupFileIndex? index;
+            using (var target = ZipFile.OpenRead(targetArchivePath))
             {
-                acilan?.Dispose();
+                var entry = target.GetEntry(ArchiveIndexEntry);
+                if (entry is null) return;
+                using var stream = entry.Open();
+                index = System.Text.Json.JsonSerializer.Deserialize<BackupFileIndex>(stream,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
             }
+
+            if (index is null) return;
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var link in chain.Links)
+            {
+                using var archive = ZipFile.OpenRead(chainContents.PathFor(link.BackupId));
+                foreach (var entry in archive.Entries.Where(item => !string.IsNullOrEmpty(item.Name)))
+                    present.Add(NormalizeArchivePath(entry.FullName));
+            }
+
+            foreach (var site in sites)
+            {
+                var prefix = $"sites/{site}/files/";
+                var absent = index.Entries.Count(item =>
+                    NormalizeArchivePath(item.Path).StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    && !present.Contains(NormalizeArchivePath(item.Path)));
+                if (absent > 0)
+                    warnings.Add(new BackupRestoreWarningDto
+                    {
+                        MessageKey = "backup.subscription_site_incomplete",
+                        Target = site,
+                        Detail = $"missing_files={absent}"
+                    });
+            }
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException or System.Text.Json.JsonException)
+        {
+            // Eksiklik ölçülemedi: ölçemediğimizi uyarı olarak söyleriz, sessiz geçmeyiz.
+            warnings.Add(new BackupRestoreWarningDto
+            {
+                MessageKey = "backup.subscription_site_incomplete",
+                Target = "index",
+                Detail = $"unmeasured; reason={exception.GetType().Name}"
+            });
         }
     }
 
