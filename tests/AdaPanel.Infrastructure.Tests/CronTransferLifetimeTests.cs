@@ -23,7 +23,8 @@ public sealed class CronTransferLifetimeTests
         await output.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var (code, retry) = await run;
         Assert.Equal(UrlTaskRunner.SureAsimiKod, code);
-        Assert.True(retry, "The attempt deadline, not the caller watchdog, must end the transfer.");
+        // Madde 26: istek gonderilmis olabilir (yan etki), zaman asimi YENIDEN DENENMEZ.
+        Assert.False(retry, "A timed-out request may already have run; it must not be repeated.");
         Assert.False(watchdog.IsCancellationRequested);
         Assert.Contains("sure asildi", errors.ToString());
     }
@@ -55,7 +56,7 @@ public sealed class CronTransferLifetimeTests
         using var errors = new StringWriter();
         var (code, retry) = await UrlTaskRunner.TekDenemeAsync(client, server.Address, output, errors, cancel.Token);
         Assert.Equal(56, code);
-        Assert.True(retry);
+        Assert.False(retry);   // yanit baslamisti: istek karsiya ulasti, yeniden denenmez
         Assert.NotEmpty(errors.ToString());
     }
 
