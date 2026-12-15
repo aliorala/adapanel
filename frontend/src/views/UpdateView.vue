@@ -58,6 +58,9 @@
           <progress v-if="downloadPercent !== null && download?.state === 'downloading'" :value="downloadPercent" max="100" />
           <p class="meta">{{ downloadLabel }}</p>
           <p class="meta">{{ t("panel.update.downloadBackground") }}</p>
+          <button class="secondary" :disabled="cancelling" data-testid="update-download-cancel" @click="cancelDownload">
+            {{ t("panel.update.cancelDownload") }}
+          </button>
         </div>
       </section>
 
@@ -104,6 +107,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   applyUpdate,
+  cancelUpdateDownload,
   checkForUpdate,
   installPreparedUpdate,
   setUpdateGithubRepo,
@@ -236,6 +240,24 @@ async function refresh(force = true) {
     if (current() && revision === statusRevision) { statusConfirmed.value = false; showNotice(resolveApiMessage(error), true); }
   } finally {
     if (current() && revision === statusRevision) refreshing.value = false;
+  }
+}
+
+const cancelling = ref(false);
+/** Takılan indirmeyi iptal eder; sunucu durumu "failed (update.download_cancelled)" yapar ve yoklama bunu gösterir. */
+async function cancelDownload() {
+  if (!current() || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    const result = await cancelUpdateDownload();
+    if (!current()) return;
+    status.value = result;
+    statusConfirmed.value = true;
+    if (!followDownload(result)) showNotice(t("panel.update.resultUnconfirmed"), true);
+  } catch (error) {
+    if (current()) showNotice(resolveApiMessage(error), true);
+  } finally {
+    if (current()) cancelling.value = false;
   }
 }
 

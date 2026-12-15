@@ -84,6 +84,25 @@ public sealed class UpdateController(
         return StatusCode(StatusCodes.Status202Accepted, ApiResponse<UpdateStatusDto>.Ok(status, "update.download_started"));
     }
 
+    /// <summary>Takılan ya da artık istenmeyen indirmeyi iptal eder; yarım dosya silinir, hazır paket ve kurulumu süren paket silinmez.</summary>
+    [HttpPost("cancel-download")]
+    public async Task<ActionResult<ApiResponse<UpdateStatusDto>>> CancelDownloadAsync(CancellationToken cancellationToken)
+    {
+        var (download, cancelled) = await downloadCoordinator.CancelDownloadAsync(cancellationToken);
+        if (cancelled)
+        {
+            await auditService.AuditAsync(
+                HttpContext,
+                "update.package.download_cancel_requested",
+                "panel",
+                "Update package download cancelled by the administrator.");
+        }
+
+        var status = await selfUpdateService.CheckForUpdateAsync(false, cancellationToken);
+        status.Download = download;
+        return Ok(ApiResponse<UpdateStatusDto>.Ok(status, cancelled ? "update.download_cancelled" : "update.download_not_running"));
+    }
+
     [HttpPost("install")]
     public async Task<ActionResult<ApiResponse<UpdateStatusDto>>> InstallAsync([FromBody] InstallUpdateRequest request, CancellationToken cancellationToken)
     {

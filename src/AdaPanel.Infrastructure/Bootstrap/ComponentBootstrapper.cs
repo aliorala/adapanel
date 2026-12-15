@@ -355,13 +355,48 @@ public sealed class ComponentBootstrapper(
             JsonSerializer.Serialize(configuration, SerializerOptions));
     }
 
-    public Task<ComponentInstallResultDto> InstallAsync(
+    // DİKKAT: gövde BİLEREK InstallCoreAsync'e devredilmez. Denetim kapsamı testi (AuditCoverageTests) kayıt yazan
+    // yolu azami 3 çağrı derinlikte arar; araya bir sarmalayıcı eklemek bu yolu kapsam dışına iterdi. Ana sürüm
+    // onayı olmayan (varsayılan) yol bu yüzden doğrudan InstallWithDependenciesAsync'i çağırır.
+    public async Task<ComponentInstallResultDto> InstallAsync(
         string componentId,
         Guid? actorUserId,
         string? ipAddress,
         bool force = false,
         CancellationToken cancellationToken = default)
-        => InstallCoreAsync(componentId, actorUserId, ipAddress, force, allowMajorUpgrade: false, cancellationToken);
+    {
+        var manifest = await LoadManifestAsync(cancellationToken);
+        var component = manifest.FirstOrDefault(item => string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase));
+        if (component is null)
+        {
+            throw new AppException("software.component_not_found", 404, 404);
+        }
+
+        // Tekil kurulum için de canlı ilerleme yuvası aç; bağımlılıklar dahil her bileşen
+        // adım adım raporlanır (InstallComponentInternalAsync). Yazılım Mağazası bunu yoklar.
+        operationProgress.Begin(component.DisplayName);
+        try
+        {
+            var result = await InstallWithDependenciesAsync(
+                component,
+                manifest,
+                actorUserId,
+                ipAddress,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                forceInstall: force,
+                cancellationToken,
+                false);
+            operationProgress.Complete();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            operationProgress.Fail(exception.Message);
+            throw;
+        }
+    }
+
 
     public Task<ComponentInstallResultDto> InstallConfirmedMajorUpgradeAsync(
         string componentId,
