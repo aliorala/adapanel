@@ -181,6 +181,75 @@ public sealed class MailEnableWebmailProvisioningTests
         Assert.Contains("active provider changed",result.FailureReason); Assert.Contains("active provider changed",result.Output);
     }
 
+    private sealed class Combined : IDisposable
+    {
+        internal readonly SqliteConnection Connection = new("Data Source=:memory:");
+        internal readonly AdaPanelDbContext Db;
+        internal readonly WinAcmeSslService Ssl;
+        internal int RebindWrites;
+        internal Combined(Fixture f)
+        {
+            Connection.Open();
+            Db = new AdaPanelDbContext(new DbContextOptionsBuilder<AdaPanelDbContext>().UseSqlite(Connection).Options); Db.Database.EnsureCreated();
+            Db.InstalledComponents.Add(new InstalledComponent { ComponentId="win-acme",Status=ComponentInstallStatus.Installed,InstallDir=Path.GetDirectoryName(f.Wacs)! }); Db.SaveChanges();
+            var iis=DispatchProxy.Create<IIisSiteService,Proxy>(); ((Proxy)(object)iis).Call=(method,args)=> {
+                var site=f.Sites.Single(x=>x.Name.Equals((string)args[0]!,StringComparison.OrdinalIgnoreCase));
+                var app=site.Applications.Single(a=>a.Path=="/"); var root=app.Directories.Single(d=>d.Path=="/").PhysicalPath;
+                return Task.FromResult(new SiteDto { Id=site.Id,Name=site.Name,PhysicalPath=root,ApplicationRootPath=root,ApplicationPoolName=app.Pool });
+            };
+            var repair=new SslBindingRepairService(f.Files,iis,new AdaPanel.Infrastructure.Services.ConcurrencyLock(),new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider())
+            {
+                Command=(script,_)=> {
+                    if(script==SslBindingRepairService.InventoryScript)
+                        return Task.FromResult(new CommandResult { StandardOutput=JsonSerializer.Serialize(f.Sites.SelectMany(site=>site.Bindings.Where(b=>b.Protocol=="https").Select(b=>
+                            new { siteName=site.Name,hostName=b.Host,information=b.Information,ip="*",port=b.Port,thumbprint=b.Thumbprint,storeName="My",flags=1 })),new JsonSerializerOptions(JsonSerializerDefaults.Web)) });
+                    var m=System.Text.RegularExpressions.Regex.Match(script,@"\$dn = '([^']*)'; \$port = (\d+); \$thumb = '([^']*)'");
+                    RebindWrites++; f.SetEndpointHash(m.Groups[1].Value,m.Groups[3].Value);
+                    return Task.FromResult(new CommandResult { StandardOutput="OK" });
+                },
+                CertificateReader=(thumb,host,store)=> new(new(thumb,"CN="+host,DateTime.UtcNow.AddDays(thumb.Equals(new string('D',40),StringComparison.OrdinalIgnoreCase)?80:10),true),store.Length>0?store:"My",host.StartsWith("webmail."),true)
+            };
+            Ssl=new WinAcmeSslService(Db,null!,null!,f.Files,null!,NullLogger<WinAcmeSslService>.Instance,
+                bindingReader:_=>Task.FromResult<IReadOnlyCollection<IisHttpsBinding>?>([]),mailEnableWebmail:f.CreateService(),bindingRepair:repair)
+            {
+                RenewalCommand=(_,_,_)=>Task.FromResult(new CommandResult { ExitCode=0 }),
+                RenewalRecordsAsync=(_,_,_)=> {
+                    using var doc=JsonDocument.Parse($$"""[{"Id":"W","History":[{"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{new string('A',40)}}"}]},{"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{new string('C',40)}}"}]},{"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{new string('D',40)}}"}]}]}]""");
+                    return Task.FromResult<IReadOnlyList<JsonElement>>(doc.RootElement.EnumerateArray().Select(e=>e.Clone()).ToArray());
+                }
+            };
+        }
+        public void Dispose() { Db.Dispose(); Connection.Dispose(); }
+    }
+
+    [Fact]
+    public async Task General_rebind_leaves_the_MailEnable_managed_binding_to_webmail_sync_and_both_rounds_stay_error_free()
+    {
+        using var f = new Fixture(); await f.Service.SecureForDomainAsync("example.test","admin@example.test");
+        f.AddEndpoint("webmail.other.test",f.OldHash);          // not MailEnable-managed (e.g. Roundcube/Stalwart webmail)
+        f.Thumb=new string('D',40); using var c=new Combined(f);
+        var first=await c.Ssl.RenewAllAsync();
+        Assert.DoesNotContain("webmail",first.FailureReason,StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(new string('D',40),f.Sites[0].Bindings.Single(b=>b.Host=="webmail.example.test").Thumbprint);
+        Assert.Equal(new string('D',40),f.Sites[0].Bindings.Single(b=>b.Host=="webmail.other.test").Thumbprint);
+        Assert.Equal(1,c.RebindWrites);                          // only the unmanaged host; the managed one belongs to its own sync
+        Assert.Equal(1,first.BindingsUpdatedCount); Assert.Equal(0,first.BindingUpdateFailedCount); Assert.Equal(0,first.BindingsNotMovedCount);
+        var record=(await f.Records()).Single(); Assert.Equal("confirmed",record.Status); Assert.Equal(new string('D',40),record.Thumbprint);
+        var second=await c.Ssl.RenewAllAsync();
+        Assert.Equal("",second.FailureReason); Assert.Equal(1,c.RebindWrites); Assert.Equal(0,second.BindingsUpdatedCount);
+    }
+
+    [Fact]
+    public async Task Unreadable_managed_webmail_state_makes_the_general_step_unmeasured_and_touches_nothing()
+    {
+        using var f = new Fixture(); await f.Service.SecureForDomainAsync("example.test","admin@example.test");
+        f.AddEndpoint("webmail.other.test",f.OldHash); f.Thumb=new string('D',40); using var c=new Combined(f);
+        File.WriteAllText(f.Files.ResolvePath(MailEnableWebmail.ManagedStatePath),"{ not json");
+        var result=await c.Ssl.RenewAllAsync();
+        Assert.False(result.BindingUpdateMeasured); Assert.Equal(0,c.RebindWrites);
+        Assert.Contains("olculemedi",result.FailureReason);
+    }
+
     [Fact]
     public async Task Native_discovery_script_executes_against_stateful_MSWA_fixture_and_opens_trusted_nested_endpoint_read_only()
     {

@@ -37,6 +37,12 @@ internal static class SslRenewalRebind
 
     internal sealed record PlanResult(IReadOnlyList<Update> Updates, IReadOnlyList<Skip> Skipped);
 
+    internal const string ManagedByWebmail = "managed_by_webmail";
+    internal const string NotNewer = "not_newer";
+
+    /// <summary>Hata SAYILMAYAN atlamalar: baska yonetici sahibi ya da aday zaten daha yeni degil.</summary>
+    internal static bool IsBenignSkip(string reason) => reason is ManagedByWebmail or NotNewer;
+
     private static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static bool IsThumbprint(string? value) => value is { Length: 40 } && value.All(Uri.IsHexDigit);
 
@@ -70,7 +76,8 @@ internal static class SslRenewalRebind
     }
 
     internal static PlanResult Plan(IReadOnlyList<RenewalHistory> renewals, IReadOnlyList<SslBindingRepairService.BindingSnapshot> inventory,
-        Func<string, string, string, SslBindingRepairService.CertificateEvidence?> reader)
+        Func<string, string, string, SslBindingRepairService.CertificateEvidence?> reader,
+        Func<SslBindingRepairService.BindingSnapshot, bool>? ownedByAnotherManager = null)
     {
         var updates = new List<Update>();
         var skipped = new List<Skip>();
@@ -85,6 +92,9 @@ internal static class SslRenewalRebind
             if (targets.Length > 1) { skipped.Add(new(binding, "ambiguous_renewals")); continue; }
             // Başka bir kaydın GÜNCEL sertifikası olan bağlama, o kaydın kararıdır; belirsizdir.
             if (usable.Any(r => Same(r.Current, binding.Thumbprint))) { skipped.Add(new(binding, "ambiguous_renewals")); continue; }
+            // MailEnable webmail kendi kaydiyla (mailenable-webmail-certificates.json) yonettigi baglamayi KENDI
+            // esitlemesi tasir; genel adim dokunursa o kayit "changed externally" ile kalici hataya duser.
+            if (ownedByAnotherManager?.Invoke(binding) == true) { skipped.Add(new(binding, ManagedByWebmail)); continue; }
             if (string.IsNullOrWhiteSpace(binding.HostName) || binding.HostName.Contains('*')) { skipped.Add(new(binding, "host_not_exact")); continue; }
 
             var newThumbprint = targets[0];
@@ -95,7 +105,7 @@ internal static class SslRenewalRebind
                 ? SslBindingRepairService.BlockReason(binding, inventory, candidate, null)
                 : SslBindingRepairService.BlockReason(binding, inventory, candidate, current);
             if (block.Length > 0 || current is null) { skipped.Add(new(binding, block.Length > 0 ? block : "ssl.repair.no_rollback")); continue; }
-            if (candidate.Summary.NotAfterUtc <= current.Summary.NotAfterUtc) { skipped.Add(new(binding, "not_newer")); continue; }
+            if (candidate.Summary.NotAfterUtc <= current.Summary.NotAfterUtc) { skipped.Add(new(binding, NotNewer)); continue; }
             updates.Add(new(binding, newThumbprint, candidate.StoreName, older[0].RenewalId, candidate, current));
         }
         return new(updates, skipped);

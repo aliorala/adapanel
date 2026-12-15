@@ -92,7 +92,14 @@ internal static class SslRenewalVerification
         if (usages.Length > 0 && !usages.Any(x => x.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>().Any(oid => oid.Value is "1.3.6.1.5.5.7.3.1" or "2.5.29.37.0"))) throw Invalid();
     }
 
-    internal static async Task<IReadOnlyList<JsonElement>> ReadAsync(string executable, bool staging, CancellationToken token)
+    internal static async Task<IReadOnlyList<JsonElement>> ReadAsync(string executable, bool staging, CancellationToken token) =>
+        (await ReadCoreAsync(executable, staging, tolerant: false, token)).Records;
+
+    /// <summary>Bozuk/okunamayan tek kaydi atlar ve SAYAR; dizin ya da ayar dosyasi okunamazsa yine firlatir.</summary>
+    internal static Task<(IReadOnlyList<JsonElement> Records, int Unreadable)> ReadTolerantAsync(string executable, bool staging, CancellationToken token) =>
+        ReadCoreAsync(executable, staging, tolerant: true, token);
+
+    private static async Task<(IReadOnlyList<JsonElement> Records, int Unreadable)> ReadCoreAsync(string executable, bool staging, bool tolerant, CancellationToken token)
     {
         var clientName = "win-acme";
         string? root = null;
@@ -110,13 +117,19 @@ internal static class SslRenewalVerification
         root = string.IsNullOrEmpty(root) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), clientName)
             : Directory.Exists(Path.Combine(root, clientName)) ? Path.Combine(root, clientName) : root;
         root = Path.Combine(root, staging ? "acme-staging-v02.api.letsencrypt.org" : "acme-v02.api.letsencrypt.org");
-        if (!Directory.Exists(root)) return [];
+        if (!Directory.Exists(root)) return ([], 0);
         var result = new List<JsonElement>();
+        var unreadable = 0;
         foreach (var path in Directory.EnumerateFiles(root, "*.renewal.json"))
         {
-            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path, token));
-            result.Add(document.RootElement.Clone());
+            try
+            {
+                using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path, token));
+                result.Add(document.RootElement.Clone());
+            }
+            catch (Exception error) when (tolerant && error is JsonException or IOException or UnauthorizedAccessException)
+            { unreadable++; }
         }
-        return result;
+        return (result, unreadable);
     }
 }

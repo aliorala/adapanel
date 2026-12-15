@@ -844,6 +844,11 @@ public sealed class AutomationService(
     internal static string ResolveBackupStatus(bool hasError, PruneSummary prune) =>
         hasError || prune.HasFailures ? "completed_with_errors" : "completed";
 
+    /// <summary>Tur "completed" sayilamaz: olculemeyen/eksik dogrulama, sapma, tasima hatasi ya da eski sertifikada kalan baglama var.</summary>
+    internal static bool IsSslVerificationIncomplete(RenewAllResultDto result) =>
+        !result.BindingsMeasured || result.MissingFromStoreCount > 0 || result.UnverifiedCount > 0 || result.BindingDriftCount > 0
+        || result.BindingUpdateFailedCount > 0 || result.BindingsNotMovedCount > 0 || !string.IsNullOrWhiteSpace(result.FailureReason);
+
     private async Task RunSslRenewAsync(AutomationStateRecord state, CancellationToken cancellationToken,
         BackupExecutionApproval? approval = null)
     {
@@ -881,9 +886,7 @@ public sealed class AutomationService(
             // OLCULEMEDIYSE "tamamlandi" DENMEZ. Aksi halde ekranda her gun basarili bir satir
             // gorunur, gercekte hicbir sertifika yenilenmez ve bu ancak 90 gun sonra tum siteler
             // ayni anda dustugunde anlasilir.
-            var verificationIncomplete = !result.BindingsMeasured || result.MissingFromStoreCount > 0 ||
-                result.UnverifiedCount > 0 || result.BindingDriftCount > 0 || result.BindingUpdateFailedCount > 0
-                || !string.IsNullOrWhiteSpace(result.FailureReason);
+            var verificationIncomplete = IsSslVerificationIncomplete(result);
             state.LastSslStatus = !result.Measured ? "failed" : verificationIncomplete ? "completed_with_errors" : "completed";
             state.LastSslDetails = result.Measured
                 ? $"{result.RenewedCount} sertifika yenilendi.{mailSync}"
@@ -894,7 +897,7 @@ public sealed class AutomationService(
                     $"missing={result.MissingFromStoreCount}; unverified={result.UnverifiedCount}; " +
                     $"binding-drift={result.BindingDriftCount}; bindings-measured={(result.BindingsMeasured ? "true" : "false")}.";
                 state.LastSslDetails += $"\nBinding update: updated={result.BindingsUpdatedCount}; " +
-                    $"errors={result.BindingUpdateFailedCount}; measured={(result.BindingUpdateMeasured ? "true" : "false")}.";
+                    $"errors={result.BindingUpdateFailedCount}; not-moved={result.BindingsNotMovedCount}; measured={(result.BindingUpdateMeasured ? "true" : "false")}.";
                 // Denetim izi: otomatik tasinan her baglamanin eski ve yeni parmak izi gorunur.
                 foreach (var line in result.BindingUpdates) state.LastSslDetails += "\n" + line;
                 if (!string.IsNullOrWhiteSpace(result.FailureReason))
@@ -1382,12 +1385,14 @@ public sealed class AutomationService(
         {
             if (Ssl.SslBindingDrift.Evaluate(cert.IsCertificateBound, cert.BindingCheckedAtUtc, now) != Ssl.SslBindingDrift.Verdict.Drifted) continue;
             list.Add(($"cert-binding:{cert.SiteName}:{cert.HostName}",
-                $"AdaPanel uyari: {cert.HostName} IIS baglamasi eski sertifikada",
-                $"{cert.HostName} ({cert.SiteName}) icin IIS HTTPS baglamasi panelin kayitli (yenilenmis) sertifikasini sunmuyor; " +
+                $"AdaPanel uyari: {cert.HostName} icin IIS baglamasinda beklenen sertifika bagli degil",
+                $"{cert.HostName} ({cert.SiteName}) icin IIS HTTPS baglamasinda panelin kayitli sertifikasi bagli degil (baglama yok ya da baska bir sertifika bagli); " +
                 "bu olcum IIS baglamasidir, onde ayri bir sunucu (ornegin Nginx) varsa ziyaretcinin gordugunu gostermez. " +
                 "Sertifika Danisman ekranindaki onarimla baglanabilir."));
         }
-        if (lastStatus is "failed" or "completed_with_errors" && lastRunUtc is { } run && now - run.ToUniversalTime() <= TimeSpan.FromDays(2))
+        // win-acme kurulu degilken tur her gun "failed" yazar; bu surekli bir kurulum durumudur, her gun uyari DEGIL.
+        var winAcmeMissing = lastDetails?.Contains(Ssl.WinAcmeSslService.WinAcmeMissingMessage, StringComparison.OrdinalIgnoreCase) == true;
+        if (!winAcmeMissing && lastStatus is "failed" or "completed_with_errors" && lastRunUtc is { } run && now - run.ToUniversalTime() <= TimeSpan.FromDays(2))
         {
             list.Add(("ssl-renewal-run", "AdaPanel uyari: SSL yenileme turu hatali bitti",
                 "Son otomatik SSL yenileme turu '" + lastStatus + "' ile bitti. Ayrinti: " + SecretRedactor.Redact(lastDetails ?? "")));

@@ -120,6 +120,7 @@ export type SslRenewalResult = {
   /** IIS bindings moved to the renewed certificate / failed moves. Optional: older servers omit them. */
   bindingsUpdatedCount?: number;
   bindingUpdateFailedCount?: number;
+  bindingsNotMovedCount?: number;
   failureReason: string;
   output: string;
 };

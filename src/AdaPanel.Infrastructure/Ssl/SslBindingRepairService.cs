@@ -147,7 +147,7 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
 
     internal sealed record RebindApplied(string SiteName, string Information, string OldThumbprint, string NewThumbprint, string Store);
     internal sealed record RebindResult(bool Measured, IReadOnlyList<RebindApplied> Updated,
-        IReadOnlyList<string> Failures, IReadOnlyList<string> Notes);
+        IReadOnlyList<string> Failures, IReadOnlyList<string> Notes, IReadOnlyList<string> Unmoved);
 
     /// <summary>
     /// Yenileme turundan sonra: IIS bağlaması aynı yenileme kaydının ESKİ bir sertifikasında kaldıysa onu
@@ -155,8 +155,10 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
     /// var. Bir bağlamanın hatası diğerlerini durdurmaz; yetki/iptal ise her şeyi durdurur (yutulmaz).
     /// </summary>
     internal async Task<RebindResult> RebindAfterRenewalAsync(IReadOnlyList<SslRenewalRebind.RenewalHistory> renewals,
-        Func<CancellationToken, Task>? beforeMutation, CancellationToken token)
+        Func<CancellationToken, Task>? beforeMutation, CancellationToken token,
+        Func<BindingSnapshot, bool>? ownedByAnotherManager = null, Action<string>? log = null)
     {
+        var unmoved = new List<string>();
         var updated = new List<RebindApplied>();
         var failures = new List<string>();
         var notes = new List<string>();
@@ -165,15 +167,21 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
         {
             var inventory = await ReadInventoryAsync(token);
             // Zincir/iptal sorgusu IIS kapısının DIŞINDA; kapı altında anlık görüntü yeniden doğrulanır.
-            plan = SslRenewalRebind.Plan(renewals, inventory, CertificateReader);
+            plan = SslRenewalRebind.Plan(renewals, inventory, CertificateReader, ownedByAnotherManager);
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             failures.Add("Baglama yeniden baglama olculemedi: " + (error is AppException app ? app.MessageKey : error.GetType().Name));
-            return new(false, updated, failures, notes);
+            return new(false, updated, failures, notes, unmoved);
         }
         foreach (var skip in plan.Skipped)
-            notes.Add($"Baglama atlandi (dokunulmadi): {skip.Binding.SiteName} {skip.Binding.Information} [{skip.Reason}]");
+        {
+            // Kendi eski sertifikamizda KALAN baglama basari degildir: host + neden hata olarak raporlanir.
+            if (SslRenewalRebind.IsBenignSkip(skip.Reason))
+                notes.Add($"Baglama atlandi (dokunulmadi): {skip.Binding.SiteName} {skip.Binding.Information} [{skip.Reason}]");
+            else
+                unmoved.Add($"Baglama eski sertifikada kaldi, tasinmadi: {skip.Binding.SiteName} {skip.Binding.HostName} [{skip.Reason}]");
+        }
 
         var rejected = false;
         async Task Approve(CancellationToken ct)
@@ -211,6 +219,8 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
                         throw new AppException("ssl.repair.readback_failed", 502, 502);
                 }, token);
                 updated.Add(new(item.Binding.SiteName, item.Binding.Information, item.Binding.Thumbprint, item.NewThumbprint, item.CandidateStore));
+                // Tur ortada kesilse (yetki/iptal) bile o ana kadar tasinanlar gunlukte kalir.
+                log?.Invoke($"Baglama yeni sertifikaya tasindi: {item.Binding.SiteName} {item.Binding.Information} {item.Binding.Thumbprint.ToLowerInvariant()} -> {item.NewThumbprint.ToLowerInvariant()} ({item.CandidateStore})");
             }
             catch (Exception error) when (!rejected && error is not OperationCanceledException)
             {
@@ -218,7 +228,7 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
                 failures.Add($"Baglama yeni sertifikaya tasinamadi: {label} {item.Binding.Thumbprint.ToLowerInvariant()} -> {item.NewThumbprint.ToLowerInvariant()}: {detail}");
             }
         }
-        return new(true, updated, failures, notes);
+        return new(true, updated, failures, notes, unmoved);
     }
 
     internal sealed record ProtectedPlan(string Actor, DateTime ExpiresUtc, SslRepairTarget Target,

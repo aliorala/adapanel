@@ -102,6 +102,12 @@ public sealed class RenewAllResultDto
     public int BindingUpdateFailedCount { get; set; }
 
     /// <summary>
+    /// Kendi eski sertifikamızda KALAN ama planın taşımadığı (geçersiz aday, geri alma yok, belirsiz kayıt...)
+    /// bağlama sayısı. Başarı DEĞİLDİR; ana ve ayrıntı satırları FailureReason'dadır.
+    /// </summary>
+    public int BindingsNotMovedCount { get; set; }
+
+    /// <summary>
     /// false = bağlama taşıma adımı ÖLÇÜLEMEDİ (win-acme yok, kayıtlar ya da IIS envanteri okunamadı).
     /// "Taşınacak bağlama yok" DEMEK DEĞİLDİR.
     /// </summary>

@@ -606,10 +606,11 @@ function renewalNotice(result: SslRenewalResult): [string, boolean] {
   }
   const updatedBindings = Number.isSafeInteger(measured.bindingsUpdatedCount) && measured.bindingsUpdatedCount! > 0 ? measured.bindingsUpdatedCount! : 0;
   const failedBindings = Number.isSafeInteger(measured.bindingUpdateFailedCount) && measured.bindingUpdateFailedCount! > 0 ? measured.bindingUpdateFailedCount! : 0;
-  const problems = measured.missingFromStoreCount! > 0 || measured.bindingDriftCount! > 0 || failedBindings > 0;
+  const notMoved = Number.isSafeInteger(measured.bindingsNotMovedCount) && measured.bindingsNotMovedCount! > 0 ? measured.bindingsNotMovedCount! : 0;
+  const problems = measured.missingFromStoreCount! > 0 || measured.bindingDriftCount! > 0 || failedBindings > 0 || notMoved > 0;
   const unverified = measured.unverifiedCount! > 0 || !measured.bindingsMeasured || !!reason;
   const lines = [t("panel.ssl.renewalSummary", { renewed: measured.renewedCount!, verified: measured.verifiedCount! })];
-  if (updatedBindings > 0 || failedBindings > 0) lines.push(t("panel.ssl.renewalBindings", { updated: updatedBindings, failed: failedBindings }));
+  if (updatedBindings > 0 || failedBindings > 0 || notMoved > 0) lines.push(t("panel.ssl.renewalBindings", { updated: updatedBindings, failed: failedBindings, skipped: notMoved }));
   if (problems) lines.push(t("panel.ssl.renewalProblems", { missing: measured.missingFromStoreCount!, drift: measured.bindingDriftCount! }));
   if (unverified) lines.push(t("panel.ssl.renewalUnverified"));
   return [[...lines, ...details].join("\n"), problems || unverified];
