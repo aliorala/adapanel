@@ -377,6 +377,7 @@
             </div>
 
             <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+            <p v-if="(stats?.unreadableFiles ?? 0) > 0" class="notice page-notice" role="status">{{ t("panel.hosting.statsFilesSkipped", { count: stats?.unreadableFiles ?? 0 }) }}</p>
             <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="isAdmin"
               @notify="showNotice" @repaired="loadStats" />
             <p v-if="stats && !stats.hasData" class="empty-state">{{ t("panel.hosting.statsEmpty") }}</p>

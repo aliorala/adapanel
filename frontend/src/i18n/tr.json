@@ -3423,6 +3423,7 @@
   "panel.hosting.statsEmpty": "Bu dönem için IIS erişim logu bulunamadı.",
   "panel.hosting.statsDirectoryMissing": "Bu sitenin IIS günlük klasörü bulunamadığı için kullanım ölçülemedi.",
   "panel.hosting.statsPartial": "Günlük okuma sınırına ulaşıldı. Gösterilen sayılar dönemin yalnızca okunabilen bölümünü kapsıyor.",
+  "panel.hosting.statsFilesSkipped": "{count} günlük dosyası okunamadı (bozuk ya da kilitli olabilir). Gösterilen sayılar bu günleri eksik içeriyor olabilir.",
   "panel.hosting.statsBytesFieldMissing": "Bu sitenin IIS günlüğünde gönderilen bayt (sc-bytes) alanı yok: bant genişliği ve trafik kotası ÖLÇÜLEMİYOR (sıfır, trafik olmadığı anlamına gelmez).",
   "panel.hosting.statsBytesFieldRepair": "Günlük alanını aç",
   "panel.hosting.statsBytesFieldRepairing": "Açılıyor…",

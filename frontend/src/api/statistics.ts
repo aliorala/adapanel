@@ -20,6 +20,8 @@ export type WebStatistics = {
   hasData: boolean;
   logDirectoryMissing?: boolean;
   scanLimitReached?: boolean;
+  /** Okunamayan günlük dosyası sayısı: >0 ise sayılar o günleri eksik içerir. */
+  unreadableFiles?: number;
   /** Günlükte sc-bytes alanı yok: totalBytes sıfır ama "trafik yok" demek değil. */
   bytesFieldMissing?: boolean;
   totalRequests: number;

@@ -3423,6 +3423,7 @@
   "panel.hosting.statsEmpty": "No IIS access logs found for this period.",
   "panel.hosting.statsDirectoryMissing": "Usage could not be measured because the IIS log directory for this site was not found.",
   "panel.hosting.statsPartial": "The log reading limit was reached. The figures shown cover only the portion of the period that was read.",
+  "panel.hosting.statsFilesSkipped": "{count} log file(s) could not be read (corrupt or locked). The figures shown may be missing those days.",
   "panel.hosting.statsBytesFieldMissing": "This site's IIS log has no sent-bytes (sc-bytes) field: bandwidth and the traffic quota CANNOT be measured (zero does not mean no traffic).",
   "panel.hosting.statsBytesFieldRepair": "Enable the log field",
   "panel.hosting.statsBytesFieldRepairing": "Enabling…",

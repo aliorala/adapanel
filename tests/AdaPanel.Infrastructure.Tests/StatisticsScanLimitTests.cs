@@ -41,6 +41,23 @@ public sealed class StatisticsScanLimitTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public async Task One_corrupt_archive_does_not_discard_the_readable_days_and_is_reported()
+    {
+        var directory = Directory.CreateTempSubdirectory("adapanel-stats-corrupt-");
+        try
+        {
+            await WriteLog(directory.FullName, "good.log", 3);
+            // gzip başlığı geçerli, gövde çöp: açılırken/okunurken InvalidDataException.
+            await File.WriteAllBytesAsync(Path.Combine(directory.FullName, "bad.log.gz"),
+                [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF]);
+            var result = await WebStatisticsService.ReadLogsAsync("example.test", 7, directory.FullName, 100);
+            Assert.Equal(3, result.TotalRequests);
+            Assert.Equal(1, result.UnreadableFiles);
+        }
+        finally { directory.Delete(true); }
+    }
+
     private static async Task<string> WriteLog(string root, string name, int records)
     {
         var path = Path.Combine(root, name);

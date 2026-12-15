@@ -246,10 +246,20 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await ParseFileAsync(file.FullName, cutoff, aggregator, () => linesScanned++, () => linesScanned, maxRecords, cancellationToken))
+            try
             {
-                result.ScanLimitReached = true;
-                break;
+                if (await ParseFileAsync(file.FullName, cutoff, aggregator, () => linesScanned++, () => linesScanned, maxRecords, cancellationToken))
+                {
+                    result.ScanLimitReached = true;
+                    break;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // TEK BOZUK/KİLİTLİ ARŞİV BÜTÜN İSTATİSTİĞİ DÜŞÜRMEZ (eskiden istisna yukarı çıkıyor ve ekran hiç sayı
+                // göstermiyordu). Dosya atlanır AMA sessizce değil: sayı DTO'ya yazılır, ekran "eksik" uyarısı gösterir.
+                // O dosyadan o ana kadar okunan satırlar sayıma girmiş olabilir; toplam bu yüzden ALT SINIRDIR.
+                result.UnreadableFiles++;
             }
         }
 

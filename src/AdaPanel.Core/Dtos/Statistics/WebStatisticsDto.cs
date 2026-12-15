@@ -26,6 +26,11 @@ public sealed class WebStatisticsDto
     /// </summary>
     public bool BytesFieldMissing { get; set; }
 
+    /// <summary>
+    /// Okunamayan (bozuk/kilitli/çözülemeyen) günlük dosyası sayısı. 0'dan büyükse sayılar o günleri EKSİK içerir.
+    /// </summary>
+    public int UnreadableFiles { get; set; }
+
     public long TotalRequests { get; set; }
 
     public long UniqueVisitors { get; set; }

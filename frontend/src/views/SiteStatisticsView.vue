@@ -15,6 +15,7 @@
 
     <p v-if="notice" class="notice page-notice error" role="alert">{{ notice }}</p>
     <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+    <p v-if="(stats?.unreadableFiles ?? 0) > 0" class="notice page-notice" role="status">{{ t("panel.hosting.statsFilesSkipped", { count: stats?.unreadableFiles ?? 0 }) }}</p>
     <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="auth.session?.user?.role === 'Administrator'"
       @notify="showNotice" @repaired="load" />
     <p v-if="!siteName" class="empty-state">{{ t("panel.hosting.selectSiteHint") }}</p>
