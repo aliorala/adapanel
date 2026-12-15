@@ -23,6 +23,24 @@ public sealed class MsSqlOrphanUserGrantTests
     }
 
     [Fact]
+    public void A_remapped_orphan_user_loses_old_role_memberships_and_direct_permissions_before_the_new_grant()
+    {
+        var sql = MsSqlDatabaseProvider.BuildGrantAccessSql("site_user", ["SELECT"]);
+
+        Assert.Contains("sys.database_role_members", sql);
+        Assert.Contains("DROP MEMBER", sql);
+        Assert.Contains("sys.database_permissions", sql);
+        Assert.Contains("REVOKE", sql);
+        // Kullanıcı SİLİNMEZ (şema sahipliği bozulmasın) ve CONNECT korunur.
+        Assert.DoesNotContain("DROP USER", sql);
+        Assert.Contains("permission_name = N'CONNECT'", sql);
+        // Sıfırlama yalnız yeniden bağlama dalında, yeni yetkiden ÖNCE.
+        var reset = sql.IndexOf("sp_executesql", StringComparison.Ordinal);
+        Assert.True(sql.IndexOf("WITH LOGIN", StringComparison.Ordinal) < reset);
+        Assert.True(reset < sql.IndexOf("GRANT SELECT", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void User_name_is_escaped_in_both_the_literal_and_the_identifier()
     {
         var sql = MsSqlDatabaseProvider.BuildGrantAccessSql("a'b]c", []);
