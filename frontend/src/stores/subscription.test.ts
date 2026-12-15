@@ -89,4 +89,14 @@ describe("subscription store auto refresh", () => {
     expect(getMySubscription).not.toHaveBeenCalled();
     expect(getMySubscriptionStatus).not.toHaveBeenCalled();
   });
+
+  it("ekran zamanlayıcıyı yalnız oturum hâlâ geçerliyken (current() denetiminden SONRA) başlatır", () => {
+    const sources = import.meta.glob("../views/SetupWizardView.vue", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+    const source = Object.values(sources)[0] ?? "";
+    const start = source.indexOf("subscriptionStore.startAutoRefresh()");
+    expect(start).toBeGreaterThan(0);
+    const check = source.lastIndexOf("if (!current()) return false;", start);
+    const fetch = source.lastIndexOf("await subscriptionStore.fetchMine();", start);
+    expect(check).toBeGreaterThan(fetch);
+  });
 });
