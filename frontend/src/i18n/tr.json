@@ -3815,6 +3815,7 @@
   "terminal.executed": "Terminal komutu tamamlandı.",
   "ssl.binding_failed": "Sertifika IIS HTTPS binding'ine bağlanamadı.",
   "ftp.acl_failed": "FTP klasör izinleri uygulanamadı.",
+  "ftp.acl_tree_too_large": "Sitede çok fazla dosya/klasör var (50.000'den fazla) ya da klasör ağacı süre içinde taranamadı. İzinler eksik uygulanıp hesap 'tamam' görünmesin diye hiçbir izin değiştirilmedi. Gereksiz dosyaları (önbellek, günlük, eski yedek) temizleyin ya da FTP ana dizinini daha küçük bir alt klasör seçerek yeniden deneyin.",
   "ftp.site_configuration_failed": "IIS FTP sitesi veya kullanıcı izolasyonu yapılandırılamadı.",
   "ftp.feature_install_failed": "IIS FTP rolü (Web-Ftp-Server) otomatik kurulamadı. Sunucuya FTP rolünü kurup tekrar deneyin.",
   "security.configuration_failed": "Site güvenlik yapılandırması tamamlanamadı.",

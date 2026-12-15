@@ -615,6 +615,19 @@ public sealed partial class FtpService(
 
             hesabiBuCagriActi = true;
         }
+        else
+        {
+            // HESAP ZATEN VAR (kendi kaydı: ad iddiası yukarıda doğrulandı, panel dışı/başkasının hesabı buraya gelmez).
+            // "Yeniden oluştur" yeni parolayı UYGULAMALIYDI; eskiden `net user /add` atlanınca istenen parola hiç
+            // yazılmıyor ve yanıt "oluşturuldu" diyordu (madde 38). Parola `net user <ad> <parola>` ile ayarlanır;
+            // başarısızlık sessiz kalmaz. Geri alma bu hesabı silmez (hesabiBuCagriActi=false).
+            await Approve(cancellationToken);
+            var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
+            if (!passwordResult.Success)
+            {
+                throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
+            }
+        }
 
         // Hesap AÇILDIĞI ANDA parola süresi kapatılır: aksi hâlde makinenin MaxPasswordAge'i
         // (varsayılan 42 gün) hesaba işler ve FTP kırk iki gün sonra sessizce ölür.
@@ -857,13 +870,17 @@ public sealed partial class FtpService(
                 paths = [homePath];
                 var walk = SafeDirectoryWalk.Yuru(homePath, new SafeDirectoryWalkBudget(HomeAclEntryLimit, 5_000),
                     entry => paths.Add(entry.FullName), null, token);
+                // SINIR KALDIRILMAZ (madde 39): izinler ağacın TAMAMINA uygulanmalı; eksik uygulanmış hesap "tamam"
+                // görünmemeli. Ama neden belli olsun: kullanıcıya sınırın ve çıkış yolunun (daha küçük ana dizin) söylendiği
+                // ayrı bir hata anahtarı döner. İzin değişikliği HENÜZ başlamadı (yollar önce planlanır).
                 if (walk.Truncated)
-                    throw new AppException("ftp.acl_failed", 500, 500, "FTP permission tree could not be fully inspected.");
+                    throw new AppException("ftp.acl_tree_too_large", 422, 422,
+                        $"limit={HomeAclEntryLimit} entries or the inspection time budget; no permission was changed.");
             }
             else
             {
                 if (permissionPaths.Count > (long)HomeAclEntryLimit + 1)
-                    throw new AppException("ftp.acl_failed", 500, 500, "FTP permission recovery exceeds its entry limit.");
+                    throw new AppException("ftp.acl_tree_too_large", 422, 422, "FTP permission recovery exceeds its entry limit.");
                 paths = permissionPaths.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             }
             if (paths.Any(path => !PathContainment.IsRootOrInside(homePath, path)))

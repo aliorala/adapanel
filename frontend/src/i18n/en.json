@@ -3815,6 +3815,7 @@
   "terminal.executed": "The terminal command completed.",
   "ssl.binding_failed": "The certificate could not be bound to the IIS HTTPS binding.",
   "ftp.acl_failed": "The FTP folder permissions could not be applied.",
+  "ftp.acl_tree_too_large": "The site has too many files/folders (over 50,000) or the folder tree could not be scanned in time. No permission was changed, so an account with incomplete access is never reported as done. Remove unneeded files (cache, logs, old backups) or choose a smaller subfolder as the FTP home and try again.",
   "ftp.site_configuration_failed": "The IIS FTP site or user isolation could not be configured.",
   "ftp.feature_install_failed": "The IIS FTP role (Web-Ftp-Server) could not be installed automatically. Install the FTP role on the server and try again.",
   "security.configuration_failed": "The site security configuration could not be completed.",

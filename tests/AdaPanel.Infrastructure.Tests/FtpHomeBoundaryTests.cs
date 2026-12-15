@@ -114,6 +114,27 @@ public sealed class FtpHomeBoundaryTests
         Assert.Single(await f.Db.AuditLogs.ToListAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Recreating_an_existing_account_applies_the_new_password_item_38(bool existing)
+    {
+        await using var f = await Fixture.Create(existing: existing);
+        await f.Run();
+        if (existing)
+        {
+            Assert.DoesNotContain("create", f.Effects);
+            var command = Assert.Single(f.PasswordCommands);
+            Assert.Contains("FixturePassword123!", command, StringComparison.Ordinal);
+            Assert.DoesNotContain("/add", command, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains("create", f.Effects);
+            Assert.Empty(f.PasswordCommands);
+        }
+    }
+
     [Fact]
     public async Task AnAdministratorMayStillChooseAnExplicitOrdinaryCustomDirectory()
     {
@@ -213,7 +234,8 @@ public sealed class FtpHomeBoundaryTests
         f.Service.HomeAclEntryLimit = 1;
         var before = await f.StateBytes();
         var error = await Assert.ThrowsAsync<AppException>(() => f.Run());
-        Assert.Equal("ftp.acl_failed", error.MessageKey);
+        Assert.Equal("ftp.acl_tree_too_large", error.MessageKey);   // madde 39: neden söylenir
+        Assert.Equal(422, error.HttpStatusCode);
         Assert.DoesNotContain(f.Effects, effect => effect is "grant" or "remove-grant");
         if (existing) Assert.DoesNotContain("remove-home", f.Effects);
         else Assert.Contains("delete", f.Effects);
@@ -320,6 +342,7 @@ public sealed class FtpHomeBoundaryTests
                 : [], f.Token);
             return f;
         }
+        internal readonly List<string> PasswordCommands = [];
         internal Task<byte[]> StateBytes() => File.ReadAllBytesAsync(store.ResolvePath("config/ftp-users.json"), Token);
         internal async Task<FtpUserDto> Run(CancellationToken? token = null)
         {
@@ -345,6 +368,7 @@ public sealed class FtpHomeBoundaryTests
             {
                 if (arguments.Contains("/add", StringComparison.Ordinal)) { Effects.Add("create"); AccountExists = true; }
                 else if (arguments.Contains("/delete", StringComparison.Ordinal)) { Effects.Add("delete"); AccountExists = false; }
+                else if (arguments.EndsWith("/y", StringComparison.Ordinal)) { Effects.Add("set-password"); PasswordCommands.Add(arguments); }
                 else throw new NotSupportedException("Unexpected native account operation.");
             }
             else
