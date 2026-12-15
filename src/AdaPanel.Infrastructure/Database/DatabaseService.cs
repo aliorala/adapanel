@@ -785,7 +785,7 @@ internal sealed partial class DatabaseService(
 
         var result = engine switch
         {
-            DbEngine.MariaDb or DbEngine.MySql => await ExportMySqlAsync(profile, databaseName, targetPath, cancellationToken),
+            DbEngine.MariaDb or DbEngine.MySql => await ExportMySqlAsync(profile, databaseName, targetPath, request.SingleDatabase, cancellationToken),
             DbEngine.PostgreSql => await ExportPostgreSqlAsync(profile, databaseName, targetPath, cancellationToken),
             DbEngine.MsSql => await ExportMsSqlAsync(profile, databaseName, targetPath, cancellationToken),
             _ => throw new AppException("database.engine_not_supported", 400, 400)
@@ -841,6 +841,7 @@ internal sealed partial class DatabaseService(
         using var mutation = await DatabaseLifecycle.EnterEngineAsync(request.Engine, cancellationToken);
         if (engine is DbEngine.MariaDb or DbEngine.MySql)
         {
+            if (request.RequireTargetOnly) await EnsureDumpWritesOnlyToAsync(sourcePath, databaseName, cancellationToken);
             await MySqlRestoreExecutor.ExecuteAsync(RestoreJournal(), profile.EngineKey, databaseName, sourcePath,
                 request.AdaptDefiners, (input, ct) => ImportMySqlAsync(profile, databaseName, input, ct), cancellationToken,
                 readInitialSqlMode: ct => MySqlImportSession.ReadSqlModeAsync(profile, ct));
@@ -875,6 +876,22 @@ internal sealed partial class DatabaseService(
         if (provider.RemoteAccessMechanism == "none") return Task.CompletedTask;
         var store = restoreFileStore ?? throw new InvalidOperationException("Persistent state is required to clean up remote access records.");
         return new RemoteAccessCleanup(store, RemoteFirewall).ForgetUserAsync(provider, profile, userName, token);
+    }
+
+    /// <summary>
+    /// A dump made with <c>--databases</c> contains <c>USE source</c>: restoring it "into" another database
+    /// silently rewrites the SOURCE and leaves the target untouched. Nothing runs if the dump can write elsewhere.
+    /// </summary>
+    internal static async Task EnsureDumpWritesOnlyToAsync(string sourcePath, string targetDatabase, CancellationToken cancellationToken)
+    {
+        var scan = await MySqlDumpScope.ScanAsync(sourcePath, cancellationToken);
+        if (targetDatabase.Length == 0 || scan.Unknown ||
+            scan.Databases.Any(name => !string.Equals(name, targetDatabase, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new AppException("database.dump_targets_other_database", 422, 422,
+                scan.Unknown ? "The dump's write scope could not be determined; nothing was executed."
+                    : $"The dump writes to: {string.Join(", ", scan.Databases)}; the requested target is '{targetDatabase}'. Nothing was executed.");
+        }
     }
 
     private MySqlRestoreJournal RestoreJournal() => new(restoreFileStore ??
@@ -1251,20 +1268,25 @@ internal sealed partial class DatabaseService(
     private Dictionary<string, string> ReadProtectedConfiguration(InstalledComponent component)
         => DatabaseProfiles.ReadProtectedConfiguration(secretProtector, component);
 
+    internal static string BuildMySqlExportArguments(DatabaseConnectionProfile profile, string databaseName, string targetPath, bool singleDatabase)
+    {
+        var databaseArgument = string.IsNullOrWhiteSpace(databaseName)
+            ? "--all-databases"
+            : singleDatabase ? $"\"{databaseName}\"" : $"--databases \"{databaseName}\"";
+        return $"--host={profile.Host} --port={profile.Port} --user=\"{profile.AdminUserName}\" --single-transaction --routines --events --triggers {databaseArgument} --result-file=\"{targetPath}\"";
+    }
+
     private static Task<CommandResult> ExportMySqlAsync(
         DatabaseConnectionProfile profile,
         string databaseName,
         string targetPath,
+        bool singleDatabase,
         CancellationToken cancellationToken)
     {
         var executable = FindExecutable(profile.InstallDir, "mysqldump.exe");
-        var databaseArgument = string.IsNullOrWhiteSpace(databaseName)
-            ? "--all-databases"
-            : $"--databases \"{databaseName}\"";
-        var arguments = $"--host={profile.Host} --port={profile.Port} --user=\"{profile.AdminUserName}\" --single-transaction --routines --events --triggers {databaseArgument} --result-file=\"{targetPath}\"";
         return ProcessRunner.RunAsync(
             executable,
-            arguments,
+            BuildMySqlExportArguments(profile, databaseName, targetPath, singleDatabase),
             cancellationToken: cancellationToken,
             environmentVariables: new Dictionary<string, string> { ["MYSQL_PWD"] = profile.AdminPassword });
     }

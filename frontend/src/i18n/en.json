@@ -708,6 +708,8 @@
   "wp.copy_target_not_wp": "Target site is not a WordPress installation.",
   "wp.copy_config_unreadable": "wp-config.php could not be read (DB name not found).",
   "wp.copy_backup_failed": "The target could not be backed up, so the data copy was NOT performed. The target site is untouched.",
+  "database.dump_targets_other_database": "This SQL dump can write to a database other than the requested one, or its write scope could not be determined; nothing was executed.",
+  "wp.copy_database_not_written": "The database was not written to the target: after the import the target has fewer tables than the source. The target's previous state is in the backup; files were not copied.",
   "wp.clone_url_not_replaced": "The target database is isolated, but the URL could not be rewritten. The target is stopped and automatic startup is disabled; repair its URL before starting it.",
   "wp.copy_url_not_replaced": "The data was copied but the site address could not be replaced in the database: the target still uses the source address. Re-run the search-replace command with WP-CLI.",
   "wp.copy_config_not_rewritable": "The data copy was NOT performed. The source's wp-config.php does not hold its database settings as plain define('DB_NAME','…') statements (for example they come from getenv(), $_ENV, or another file via require), so the target's own database settings could not be written back after the copy and the target site would have connected to the SOURCE's database. The target site is untouched. Fix: convert the DB settings in the source's wp-config.php into plain define statements, or copy only the database (leave the Files box unchecked).",

@@ -708,6 +708,8 @@
   "wp.copy_target_not_wp": "Hedef site bir WordPress kurulumu değil.",
   "wp.copy_config_unreadable": "wp-config.php okunamadı (DB adı bulunamadı).",
   "wp.copy_backup_failed": "Hedefin yedeği alınamadı; veri kopyalama YAPILMADI. Hedef site olduğu gibi duruyor.",
+  "database.dump_targets_other_database": "Bu SQL dökümü istenen veritabanından başka bir veritabanına da yazabiliyor ya da yazacağı yer belirlenemedi; hiçbir şey çalıştırılmadı.",
+  "wp.copy_database_not_written": "Veritabanı hedefe yazılamadı: aktarımdan sonra hedefteki tablo sayısı kaynaktan az. Hedefin önceki hâli yedekte duruyor; dosyalar kopyalanmadı.",
   "wp.clone_url_not_replaced": "Hedef veritabanı ayrıldı ancak adres değiştirilemedi. Hedef kapalı ve otomatik başlatma devre dışı; adresi düzeltmeden açmayın.",
   "wp.copy_url_not_replaced": "Veri kopyalandı ama site adresi veritabanında değiştirilemedi: hedef hâlâ kaynağın adresini kullanıyor. WP-CLI ile search-replace komutunu yeniden çalıştırın.",
   "wp.copy_config_not_rewritable": "Veri kopyalama YAPILMADI. Kaynağın wp-config.php dosyası veritabanı bilgilerini düz metin define('DB_NAME','…') biçiminde tutmuyor (ör. getenv(), $_ENV ya da require ile başka dosyadan geliyor), bu yüzden kopyalamadan sonra hedefin kendi veritabanı bilgileri geri yazılamaz ve hedef site KAYNAĞIN veritabanına bağlanırdı. Hedef site olduğu gibi duruyor. Çözüm: kaynağın wp-config.php dosyasındaki DB ayarlarını düz metin define satırlarına çevirin ya da yalnızca veritabanını kopyalayın (Dosyalar kutusunu işaretlemeyin).",

@@ -634,8 +634,19 @@ add_action('init', function () {
 
             await databaseService.ExportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = targetDbName, FilePath = Path.Combine(backupRoot, "target-db.sql") }, cancellationToken);
             var sourceDump = Path.Combine(backupRoot, "source-db.sql");
-            await databaseService.ExportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = sourceDbName, FilePath = sourceDump }, cancellationToken);
-            await databaseService.ImportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = targetDbName, FilePath = sourceDump }, cancellationToken);
+            // SingleDatabase: a default (--databases) dump contains "USE <source>"; importing it "into" the target
+            // would rewrite the SOURCE and leave the target unchanged while we reported "copied".
+            await databaseService.ExportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = sourceDbName, FilePath = sourceDump, SingleDatabase = true }, cancellationToken);
+            var sourceTables = (await databaseService.GetDetailAsync(engine, sourceDbName, cancellationToken)).TableCount;
+            // RequireTargetOnly: a dump that can write to any other database is refused before it runs.
+            await databaseService.ImportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = targetDbName, FilePath = sourceDump, RequireTargetOnly = true }, cancellationToken);
+            // MEASURE that the data really arrived in the target before saying "copied".
+            var targetTables = (await databaseService.GetDetailAsync(engine, targetDbName, cancellationToken)).TableCount;
+            if (sourceTables > 0 && targetTables < sourceTables)
+            {
+                throw new AppException("wp.copy_database_not_written", 500, 500,
+                    $"source tables={sourceTables}; target tables after import={targetTables}.");
+            }
 
             // Hedefin verisi ÜZERİNE YAZILDI. Hangi veritabanının ne zaman ezildiği ve yedeğinin
             // nerede olduğu kaydedilmezse "canlı sitede eski içerik var" şikâyeti çözülemez.
