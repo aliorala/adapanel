@@ -18,7 +18,9 @@
       <span class="repair-count">{{ t("panel.health.siteFindingCount", { count: findings.length }) }}</span>
       <!-- Düğme `<summary>` içinde: tıklaması katlamayı TETİKLEMEMELİ, yoksa "Onar"a
            basan kullanıcı listeyi de kapatmış olur. -->
-      <button class="secondary compact" v-bind="writeGate(busy)" @click.stop.prevent="runRepair">
+      <!-- Onarım yalnız yönetici/bayi içindir (sunucu müşteriye 403 döner). Müşteri bulguları GÖRÜR ama çalışmayacak
+           bir düğme görmez. -->
+      <button v-if="canRepair" class="secondary compact" v-bind="writeGate(busy)" @click.stop.prevent="runRepair">
         {{ busy ? t("panel.health.siteRepairing") : t("panel.health.siteRepair") }}
       </button>
     </summary>
@@ -49,7 +51,8 @@
 import { onMounted, ref, watch, computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { inspectSiteRepair, repairSite, type RepairFinding } from "../api/siteHealth";
-import { useServerText } from "../composables/useNotice";
+import { useNotice, useServerText } from "../composables/useNotice";
+import { useAuthStore } from "../stores/auth";
 import { useSubscriptionGate } from "../composables/useSubscriptionGate";
 
 const props = defineProps<{ siteName: string }>();
@@ -67,6 +70,11 @@ const t = (key: string, params?: Record<string, unknown>) => {
   const value = params ? i18n.t(key, params) : i18n.t(key);
   return typeof value === "string" ? value : key;
 };
+
+const authStore = useAuthStore();
+const { resolveApiMessage } = useNotice();
+// Sunucu POST /health/repair'i Administrator ve Reseller dışına kapatır (SiteHealthController).
+const canRepair = computed(() => ["Administrator", "Reseller"].includes(authStore.session?.user?.role ?? ""));
 
 const findings = ref<RepairFinding[]>([]);
 const busy = ref(false);
@@ -106,8 +114,9 @@ async function runRepair() {
     const result = await repairSite(props.siteName);
     findings.value = result.findings ?? [];
     emit("notify", t("panel.health.siteRepaired"), false);
-  } catch {
-    emit("notify", t("panel.health.siteRepair"), true);
+  } catch (error) {
+    // Eskiden burada yalnız "Onar" yazılıyordu: hata ne olursa olsun kullanıcı sebebi göremiyordu.
+    emit("notify", resolveApiMessage(error), true);
   } finally {
     busy.value = false;
   }
