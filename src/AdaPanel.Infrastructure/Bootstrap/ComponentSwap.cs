@@ -24,7 +24,8 @@ internal sealed class ComponentSwap
         public string InstallDirectory { get; set; } = string.Empty;
         public string PreviousDirectory { get; set; } = string.Empty;
         public string StagingDirectory { get; set; } = string.Empty;
-        /// <summary>staging, swapping, activated, committed.</summary>
+        public string ServiceName { get; set; } = string.Empty;
+        /// <summary>staging, stopping (servis durdurulmaya başladı), swapping, activated, committed.</summary>
         public string Phase { get; set; } = "staging";
         public List<JournalMove> Moves { get; set; } = [];
     }
@@ -37,7 +38,7 @@ internal sealed class ComponentSwap
 
     internal enum RecoveryOutcome { Nothing, RolledBack, Finalized, Failed }
 
-    internal sealed record RecoveryResult(string ComponentId, RecoveryOutcome Outcome, string Message, bool RuntimeNeedsRepair);
+    internal sealed record RecoveryResult(string ComponentId, RecoveryOutcome Outcome, string Message, bool RuntimeNeedsRepair, string InstallDirectory = "");
 
     private readonly string journalPath;
     private readonly JournalState state;
@@ -68,7 +69,7 @@ internal sealed class ComponentSwap
         => Path.Combine(journalRoot, componentId.Trim().ToLowerInvariant() + ".json");
 
     /// <summary>Günlüğü açar ve boş bir hazırlık klasörü ayırır. Yarım kalmış bir günlük varsa REDDEDER.</summary>
-    internal static ComponentSwap Begin(string journalRoot, string componentId, string installDirectory)
+    internal static ComponentSwap Begin(string journalRoot, string componentId, string installDirectory, string serviceName = "")
     {
         Directory.CreateDirectory(journalRoot);
         var path = JournalPathFor(journalRoot, componentId);
@@ -79,6 +80,7 @@ internal sealed class ComponentSwap
         var swap = new ComponentSwap(path, new JournalState
         {
             ComponentId = componentId,
+            ServiceName = serviceName,
             InstallDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)),
             PreviousDirectory = PreviousPathFor(installDirectory),
             StagingDirectory = StagingPathFor(installDirectory),
@@ -94,6 +96,13 @@ internal sealed class ComponentSwap
 
         swap.Save();
         return swap;
+    }
+
+    /// <summary>Servis durdurulmaya BAŞLANIYOR: bundan sonra bir ölüm, açılışta servisin yeniden kurulmasını gerektirir.</summary>
+    internal void MarkRuntimeStopping()
+    {
+        state.Phase = "stopping";
+        Save();
     }
 
     /// <summary>Hazırlık aşaması bitmeden vazgeçildi: eski sürüm hiç değişmedi.</summary>
@@ -183,6 +192,8 @@ internal sealed class ComponentSwap
     /// </summary>
     private static void ReverseMoves(JournalState state, string journalPath)
     {
+        // HEPSİ YA DA HİÇBİRİ: geri taşınacak her yol önce kilit için sınanır; biri kilitliyse hiçbirine dokunulmaz.
+        ProbeLocks(state);
         var errors = new List<Exception>();
         foreach (var move in Enumerable.Reverse(state.Moves).ToArray())
         {
@@ -218,6 +229,30 @@ internal sealed class ComponentSwap
                 $"(and the journal is kept for recovery).", errors);
     }
 
+    private static void ProbeLocks(JournalState state)
+    {
+        var locked = new List<string>();
+        static bool InUse(string file)
+        {
+            try { using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None); return false; }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return true; }
+        }
+
+        foreach (var move in state.Moves)
+        {
+            if (File.Exists(move.To)) { if (InUse(move.To)) locked.Add(move.To); }
+            else if (Directory.Exists(move.To))
+            {
+                foreach (var file in Directory.EnumerateFiles(move.To, "*", SearchOption.AllDirectories))
+                    if (InUse(file)) { locked.Add(file); if (locked.Count >= 5) break; }
+            }
+            if (locked.Count >= 5) break;
+        }
+
+        if (locked.Count > 0)
+            throw new IOException("Files are in use, so nothing was moved. Close what uses them and recovery is retried: " + string.Join("; ", locked));
+    }
+
     private static string? FinalizeCommitted(JournalState state, string journalPath)
     {
         try
@@ -236,7 +271,7 @@ internal sealed class ComponentSwap
     /// <summary>
     /// Açılışta çağrılır: yarım kalmış her değişimi toparlar (eski sürüm geri gelir) ya da başarısızsa AÇIKÇA raporlar.
     /// </summary>
-    internal static IReadOnlyList<RecoveryResult> RecoverAll(string journalRoot)
+    internal static IReadOnlyList<RecoveryResult> RecoverAll(string journalRoot, Action<JournalState>? stopRuntime = null)
     {
         var results = new List<RecoveryResult>();
         if (!Directory.Exists(journalRoot)) return results;
@@ -264,17 +299,20 @@ internal sealed class ComponentSwap
                     continue;
                 }
 
+                // Önce servis/görev durdurulur: çalışan süreç dosyaları kilitler ve eski servis yeni klasörden çalışıyor olabilir.
+                if (state.Phase != "staging") stopRuntime?.Invoke(state);
                 ReverseMoves(state, path);
                 if (Directory.Exists(state.StagingDirectory)) Directory.Delete(state.StagingDirectory, recursive: true);
                 File.Delete(path);
                 results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.RolledBack,
-                    $"The component update was interrupted; the previous version and its data were put back at '{state.InstallDirectory}'.", true));
+                    $"The component update was interrupted; the previous version and its data were put back at '{state.InstallDirectory}'.",
+                    state.Phase != "staging", state.InstallDirectory));
             }
             catch (Exception exception)
             {
                 results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.Failed,
                     $"The component update was interrupted and could not be undone automatically. The previous version and data are " +
-                    $"at '{state.PreviousDirectory}' (journal: '{path}'). Nothing was deleted. {exception.Message}", true));
+                    $"at '{state.PreviousDirectory}' (journal: '{path}'). Nothing was deleted. {exception.Message}", state.Phase != "staging", state.InstallDirectory));
             }
         }
 

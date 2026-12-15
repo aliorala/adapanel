@@ -195,8 +195,7 @@ public sealed class SoftwareController(
         // Veri yolları SİLMEDEN ÖNCE ölçülür: yanıt, verinin nerede KALDIĞINI (ya da silindiğini) söyler.
         var isPhp = componentId.StartsWith("php-", StringComparison.OrdinalIgnoreCase);
         var impact = isPhp ? null : await componentBootstrapper.GetRemovalImpactAsync(componentId, CancellationToken.None);
-        var dataDeleted = impact is { HoldsData: true } && deleteData;
-        var keptPaths = dataDeleted || impact is null ? Array.Empty<string>() : impact.DataPaths.ToArray();
+        var wantedDeletion = impact is { HoldsData: true } && deleteData;
         // PHP sürümleri kullanan siteleri korumalı yoldan kaldırılır (PhpController ile aynı kural):
         // bu genel uç, "sürüm kullanımdaysa reddet" denetimini atlamasın.
         var temizlenemeyenler = isPhp
@@ -211,6 +210,11 @@ public sealed class SoftwareController(
                 HttpContext.Connection.RemoteIpAddress?.ToString(),
                 CancellationToken.None,
                 removalOptions);
+
+        // Veri silinemediyse (kilit, kalan yedek kopya) ya da hâlâ diskteyse "silindi" DENMEZ.
+        var after = isPhp ? null : await componentBootstrapper.GetRemovalImpactAsync(componentId, CancellationToken.None);
+        var dataDeleted = wantedDeletion && temizlenemeyenler.Count == 0 && after is { DataPaths.Count: 0 };
+        var keptPaths = dataDeleted ? Array.Empty<string>() : after?.DataPaths.ToArray() ?? Array.Empty<string>();
 
         // KISMİ TEMİZLİK "tamamlandı" DEĞİLDİR. Servis durdurulamadıysa ya da dosyalar kilitliyse
         // kullanıcı bunu bilmeli: sunucuda kalan artığı ancak o temizleyebilir.

@@ -628,6 +628,7 @@ public sealed class ComponentBootstrapper(
         ComponentRemovalOptions? options = null)
     {
         using var nginxLease = await NginxLifecycle.EnterForComponentAsync(componentId, cancellationToken);
+        using var componentLease = await EnterComponentAsync(componentId, cancellationToken);
         var manifest = await LoadManifestAsync(cancellationToken);
         var manifestComponent = manifest.FirstOrDefault(item =>
             string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase));
@@ -833,6 +834,11 @@ public sealed class ComponentBootstrapper(
             DeletePreservedState(componentId);
             foreach (var remaining in ComponentDataPolicy.ExistingDataPaths(componentId, installDirectory))
                 cleanupErrors.Add($"Data was NOT deleted and remains at: {remaining}");
+            // Önceki kesintilerden kalan yedek kopyalar da veridir: kaldıysa "silindi" denmez.
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)));
+            if (parent is not null && Directory.Exists(parent))
+                foreach (var copy in Directory.GetFileSystemEntries(parent, $".{Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)))}-preserved-*"))
+                    cleanupErrors.Add($"Data was NOT deleted; a backup copy remains at: {copy}");
         }
 
         try
@@ -888,6 +894,21 @@ public sealed class ComponentBootstrapper(
         }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> ComponentLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Aynı bileşen için kurulum/güncelleme/kaldırma/toparlama AYNI ANDA çalışmaz (klasör değişimleri birbirine girmesin).</summary>
+    internal static async Task<IDisposable> EnterComponentAsync(string componentId, CancellationToken cancellationToken)
+    {
+        var gate = ComponentLocks.GetOrAdd(componentId.Trim(), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
     internal async Task<ComponentInstallResultDto> InstallComponentInternalAsync(
         ComponentManifestItemDto component,
         Guid? actorUserId,
@@ -897,6 +918,7 @@ public sealed class ComponentBootstrapper(
         // Own the Nginx files through preservation, extraction, activation and rollback.
         // Other components and IIS operations do not share this lifecycle gate.
         using var nginxLease = await NginxLifecycle.EnterForComponentAsync(component.Id, cancellationToken);
+        using var componentLease = await EnterComponentAsync(component.Id, cancellationToken);
         var downloadsRoot = Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "downloads");
         Directory.CreateDirectory(downloadsRoot);
 
@@ -929,15 +951,14 @@ public sealed class ComponentBootstrapper(
         // HİÇBİR ŞEYE dokunmadan, anlaşılır bir hatayla durdurulur.
         // Kayıt var ama parolası boşsa (ör. korunan veriyle başarısız bir kurulum parolasız "Failed" kayıt bıraktı)
         // korunan durum dosyası YİNE okunur; aksi halde parola sonsuza dek kaybolurdu.
-        var recordPassword = previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson);
-        var preservedState = string.IsNullOrWhiteSpace(recordPassword) ? ReadPreservedState(component.Id) : null;
+        var (existingPassword, preservedState) = ResolveReinstallCredential(component.Id, previous);
         EnsurePreservedDataUsable(component, preservedState);
         if (HasPendingRecovery(component.Id))
             throw new AppException("software.update_pending_recovery", 409, 409, $"Component={component.Id}");
         EnsureNoUnrestoredPreservedData(component.Id, installDirectory, preservedState, previous is null);
         var generatedPassword = ResolveInstallPassword(
             silentArgs.Contains("__GENERATED__", StringComparison.Ordinal),
-            string.IsNullOrWhiteSpace(recordPassword) ? preservedState?.GeneratedPassword ?? string.Empty : recordPassword,
+            existingPassword,
             DataDirectoriesToPreserve(component.Id).Any(relative =>
                 Directory.Exists(Path.Combine(installDirectory, relative)) &&
                 Directory.EnumerateFileSystemEntries(Path.Combine(installDirectory, relative)).Any()),
@@ -963,6 +984,14 @@ public sealed class ComponentBootstrapper(
             // hata çok sonra yanıltıcı biçimde patlar (ör. MySQL 8 3306'dayken MariaDB probe'u
             // yabancı sunucuya bağlanıp "Access denied" der). Kendi Ada* servislerimiz muaftır.
             await EnsureNoComponentConflictsAsync(component, cancellationToken);
+
+            // PostgreSQL yerinde (kurucuyla) güncellenir ve klasör değişimiyle geri alınamaz: önce TÜM veritabanlarının
+            // yedeği alınır; alınamazsa güncelleme HİÇ başlamaz.
+            if (component.Id.Equals("postgresql-16", StringComparison.OrdinalIgnoreCase) &&
+                previous is { Status: ComponentInstallStatus.Installed } && Directory.Exists(installDirectory))
+            {
+                await BackupPostgreSqlBeforeUpdateAsync(installDirectory, generatedPassword, cancellationToken);
+            }
 
             // memcached'in Windows (mingw) ikili dosyalari Windows Defender tarafindan
             // YANLIS POZITIF "PUA" olarak isaretlenip indirilir indirilmez siliniyor; resmi
@@ -990,9 +1019,8 @@ public sealed class ComponentBootstrapper(
                 // ölçümü geçince silinir. Geri alma da düşerse eski klasöre dokunulmaz ve açıkça söylenir.
                 // Eski akışta DeleteManagedPath çalışan sürümü SİLİYOR, sonra çıkarma/servis düşerse geri
                 // dönülecek bir sürüm kalmıyordu.
-                if (component.Id.Equals("roundcube", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installDirectory))
-                    ComponentWebPublication.DetachRoundcubeAssets(installDirectory);
                 string? stagedMeasured = null;
+                var isUpdate = Directory.Exists(installDirectory);
                 installationFilesChanged = true;
                 await ApplyStagedReplacementAsync(
                     component,
@@ -1003,12 +1031,18 @@ public sealed class ComponentBootstrapper(
                         await ExecuteInstallAsync(component, downloadPath, stagingDirectory, executionArgs, cancellationToken);
                         ValidateStagedPackage(component, stagingDirectory);
                     },
-                    stopRuntimeAsync: ct => StopManagedRuntimeAsync(component.ServiceName, installDirectory, ct),
+                    stopRuntimeAsync: ct =>
+                    {
+                        // Roundcube bağlantıları yeni sürüm HAZIRLANDIKTAN sonra sökülür (hazırlık düşerse canlı site bozulmasın).
+                        if (component.Id.Equals("roundcube", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installDirectory))
+                            ComponentWebPublication.DetachRoundcubeAssets(installDirectory);
+                        return StopManagedRuntimeAsync(component.ServiceName, installDirectory, ct);
+                    },
                     activateAsync: async () =>
                     {
                         await ApplyPostInstallStepsAsync(component, installDirectory, generatedPassword, cancellationToken, preserveNginxConfiguration);
                         await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
-                        stagedMeasured = await ValidateInstallationAsync(component, installDirectory, cancellationToken, generatedPassword);
+                        stagedMeasured = await ValidateInstallationAsync(component, installDirectory, cancellationToken, generatedPassword, strictManagement: isUpdate);
                     },
                     restoreOldAsync: async () =>
                     {
@@ -1489,6 +1523,70 @@ public sealed class ComponentBootstrapper(
                 $"The downloaded package is missing a required file; the current version was not touched: {Path.GetFileName(expected)}");
     }
 
+    private async Task BackupPostgreSqlBeforeUpdateAsync(string installDirectory, string password, CancellationToken cancellationToken)
+    {
+        var directory = Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "backups", "component-updates");
+        var file = Path.Combine(directory, $"postgresql-16-before-update-{DateTime.UtcNow:yyyyMMddHHmmss}.sql");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(password))
+                throw new InvalidOperationException("The administrator password is not available.");
+            Directory.CreateDirectory(directory);
+            var dump = FindExecutable(installDirectory, "pg_dumpall.exe");
+            var result = await ProcessRunner.RunAsync(
+                dump,
+                $"--host=127.0.0.1 --port=5432 --username=postgres --no-password --file=\"{file}\"",
+                cancellationToken: cancellationToken,
+                environmentVariables: new Dictionary<string, string> { ["PGPASSWORD"] = password },
+                timeout: TimeSpan.FromMinutes(30));
+            if (!result.Success || !File.Exists(file) || new FileInfo(file).Length == 0)
+                throw new InvalidOperationException(BuildCommandDetails(result));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            try { if (File.Exists(file)) File.Delete(file); } catch { /* yarım yedek bırakılmaz */ }
+            throw new AppException("software.update_backup_failed", 409, 409,
+                "A database backup is required before updating PostgreSQL and could not be made; nothing was changed. " + exception.Message);
+        }
+    }
+
+    /// <summary>
+    /// Açılışta, yarım kalmış güncellemenin ESKİ klasör geri konduktan sonra: servis/görev yeniden kaydedilir, başlatılır
+    /// ve sağlığı ölçülür. Düşerse istisna atar (çağıran kaydı "Failed" yapar); başarılıysa kayıt "Kurulu" olur.
+    /// </summary>
+    internal async Task RepairAfterInterruptedUpdateAsync(string componentId, CancellationToken cancellationToken)
+    {
+        using var lease = await EnterComponentAsync(componentId, cancellationToken);
+        var manifest = await LoadManifestAsync(cancellationToken);
+        var component = manifest.FirstOrDefault(item => string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new AppException("software.component_not_installed", 404, 404);
+        var row = await dbContext.InstalledComponents.FirstOrDefaultAsync(item => item.ComponentId == componentId, cancellationToken)
+            ?? throw new AppException("software.component_not_installed", 404, 404);
+        var password = ReadGeneratedPassword(row.ProtectedConfigurationJson);
+        if (string.IsNullOrWhiteSpace(password)) password = ReadPreservedState(componentId)?.GeneratedPassword ?? string.Empty;
+        var installDirectory = row.InstallDir;
+        var preserveNginx = componentId.Equals("nginx", StringComparison.OrdinalIgnoreCase) &&
+            NginxInstallationSupport.HasConfigurationToPreserve(installDirectory);
+
+        await ApplyPostInstallStepsAsync(component, installDirectory, password, cancellationToken, preserveNginx);
+        await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
+        await ValidateInstallationAsync(component, installDirectory, cancellationToken, password);
+
+        row.Status = ComponentInstallStatus.Installed;
+        row.LastError = string.Empty;
+        row.UpdatedAtUtc = DateTime.UtcNow;
+        await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Yeniden kurulumda kullanılacak mevcut yönetici parolası: kayıttaki dolu parola, yoksa korunan durum dosyasındaki.</summary>
+    internal (string Password, PreservedComponentState? State) ResolveReinstallCredential(string componentId, InstalledComponent? previous)
+    {
+        var recordPassword = previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson);
+        if (!string.IsNullOrWhiteSpace(recordPassword)) return (recordPassword, null);
+        var state = ReadPreservedState(componentId);
+        return (state?.GeneratedPassword ?? string.Empty, state);
+    }
+
     internal sealed class StagedReplacementOutcome
     {
         /// <summary>Hata sonrası ESKİ sürüm yerinde ve çalışır durumda (geri alma başarılı ya da hiç dokunulmadı).</summary>
@@ -1514,20 +1612,49 @@ public sealed class ComponentBootstrapper(
         CancellationToken cancellationToken)
     {
         var hadPrevious = Directory.Exists(installDirectory);
-        var swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory);
+        var swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory, component.ServiceName);
 
         try
         {
             await stageAsync(swap.StagingDirectory);
-            // Eski sürüm bu ana dek HİÇ değişmedi ve çalışıyor.
-            await stopRuntimeAsync(cancellationToken);
         }
         catch
         {
+            // Eski sürüm bu ana dek HİÇ değişmedi ve çalışıyor.
             try { swap.Abandon(); }
             catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
             outcome.PreviousRunning = hadPrevious;
             throw;
+        }
+
+        // Bundan sonra ölüm, açılışta servisin yeniden kurulmasını gerektirir.
+        swap.MarkRuntimeStopping();
+        try
+        {
+            await stopRuntimeAsync(cancellationToken);
+        }
+        catch (Exception stopError)
+        {
+            // Durdurma yarım kalmış olabilir: eski servis geri başlatılıp ÖLÇÜLMEDEN "çalışıyor" denmez.
+            Exception? restoreFailure = null;
+            if (hadPrevious)
+            {
+                try { await restoreOldAsync(); }
+                catch (Exception restoreError) { restoreFailure = restoreError; }
+            }
+
+            if (restoreFailure is null)
+            {
+                try { swap.Abandon(); }
+                catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
+                outcome.PreviousRunning = hadPrevious;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopError).Throw();
+            }
+
+            outcome.PreviousRunning = false;
+            throw new AppException("software.update_rollback_failed", 500, 500,
+                $"The previous version could not be confirmed running after the service stop failed. Its files were not changed and remain at '{installDirectory}'. " +
+                $"Stop error: {stopError.Message}. Restart error: {restoreFailure!.Message}");
         }
 
         Exception? failure = null;
@@ -1573,6 +1700,12 @@ public sealed class ComponentBootstrapper(
         }
 
         outcome.PreviousRunning = hadPrevious;
+        if (!hadPrevious)
+        {
+            // Başarısız İLK kurulum servis/görev kaydı bırakmasın (var olmayan klasöre işaret eden hayalet servis).
+            try { await TryRemoveServiceAsync(component.ServiceName, CancellationToken.None); }
+            catch (Exception cleanupError) { logger.LogWarning(cleanupError, "Service registration cleanup failed for {ComponentId}", component.Id); }
+        }
         if (!hadPrevious)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
 
@@ -3567,7 +3700,8 @@ public sealed class ComponentBootstrapper(
         ComponentManifestItemDto component,
         string installDirectory,
         CancellationToken cancellationToken,
-        string? generatedPassword = null)
+        string? generatedPassword = null,
+        bool strictManagement = false)
     {
         var componentId = component.Id.Trim().ToLowerInvariant();
         var expectedFile = ResolveExpectedFile(componentId, installDirectory);
@@ -3660,8 +3794,9 @@ public sealed class ComponentBootstrapper(
             {
                 await ValidateScheduledTaskRuntimeAsync(component.ServiceName, 8080, cancellationToken);
             }
-            catch (AppException exception)
+            catch (AppException exception) when (!strictManagement)
             {
+                // İlk kurulumda uyarı yeter; GÜNCELLEMEDE sert hata olur ve eski sürüm geri gelir (canlı posta bu yolda).
                 logger.LogWarning(
                     "Stalwart kuruldu ancak yönetim portu (8080) doğrulanamadı: {Detail}. " +
                     "Ayrıntı için logs\\stalwart.log incelenmeli.",
@@ -4165,6 +4300,10 @@ public sealed class ComponentBootstrapper(
         var serviceName = string.IsNullOrWhiteSpace(component.ServiceName) ? "AdaMySQL" : component.ServiceName;
         var port = ResolveDatabasePort(component.Id);
 
+        // Korunan veri: MariaDB'deki ayrımın aynısı. Veri varsa init ve parolasız root ALTER USER YAPILMAZ;
+        // root zaten kaydedilmiş parolayla korunuyor.
+        var hasExistingData = Directory.Exists(dataDirectory) &&
+            Directory.EnumerateFiles(dataDirectory, "*", SearchOption.AllDirectories).Any();
         await TryRemoveServiceAsync(serviceName, cancellationToken);
         Directory.CreateDirectory(installDirectory);
 
@@ -4180,7 +4319,7 @@ public sealed class ComponentBootstrapper(
             """,
             cancellationToken);
 
-        if (!Directory.Exists(dataDirectory) || !Directory.EnumerateFiles(dataDirectory, "*", SearchOption.AllDirectories).Any())
+        if (!hasExistingData)
         {
             Directory.CreateDirectory(dataDirectory);
             await RunProcessAsync(mysqld, $"--defaults-file=\"{configPath}\" --initialize-insecure", cancellationToken);
@@ -4194,10 +4333,10 @@ public sealed class ComponentBootstrapper(
             FindExecutable(installDirectory, "mysqladmin.exe"),
             serviceName,
             port,
-            password: string.Empty,
+            password: hasExistingData ? generatedPassword : string.Empty,
             cancellationToken);
 
-        if (!string.IsNullOrWhiteSpace(generatedPassword))
+        if (!hasExistingData && !string.IsNullOrWhiteSpace(generatedPassword))
         {
             var sql = $"ALTER USER 'root'@'localhost' IDENTIFIED BY '{generatedPassword}'; FLUSH PRIVILEGES;";
             await RunProcessAsync(
