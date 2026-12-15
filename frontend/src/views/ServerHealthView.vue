@@ -297,6 +297,8 @@ import { formatDateTime } from "../utils/datetime";
 import { getSessionEpoch } from "../api/client";
 import { useAuthStore } from "../stores/auth";
 import { useSubscriptionGate } from "../composables/useSubscriptionGate";
+import { useConfirm } from "../components/ConfirmDialog.vue";
+import { useSitesStore } from "../stores/sites";
 
 const { t } = useI18n();
 const services = ref<ServiceHealth[]>([]);
@@ -310,6 +312,8 @@ const servicesLoad = useSectionError();
 const servicesConfirmed = ref(false), dnsConfirmed = ref(false), domainsConfirmed = ref(false);
 const auth = useAuthStore(), mountedEpoch = getSessionEpoch(), actor = auth.session?.user?.id, role = auth.session?.user?.role;
 const { locked } = useSubscriptionGate();
+const { confirm } = useConfirm();
+const sitesStore = useSitesStore();
 let disposed = false;
 const current = () => !disposed && mountedEpoch === getSessionEpoch() && auth.session?.user?.id === actor && auth.session?.user?.role === role;
 const { notice, noticeError, showNotice, resolveApiMessage } = useNotice();
@@ -370,11 +374,17 @@ const domainReport = ref<DomainRefreshResult[]>([]);
 const domainsBusy = ref(false);
 // Ilk denetim bitene kadar true: kart bu sure boyunca notr gorunur.
 const domainsLoading = ref(true);
-const actionBusy = computed(() => !!busyName.value || dnsBusy.value || domainsBusy.value);
+const actionBusy = computed(() => !!busyName.value || !!confirmingName.value || dnsBusy.value || domainsBusy.value);
 const canReload = computed(() => current() && !loading.value && !actionBusy.value);
 const canWrite = computed(() => canReload.value && role === "Administrator" && !locked.value);
 function canRestart(name: string) {
   return canWrite.value && servicesConfirmed.value && services.value.some(row => row.name === name && ["Running", "Stopped"].includes(row.status));
+}
+// Onay penceresi açıkken "bekliyor" bayrağı actionBusy'yi tuttuğu için canRestart yanlışlıkla false olur; onaydan
+// sonra yalnız ölçüm/yetki/oturum koşulları yeniden bakılır.
+function canRestartAfterConfirm(name: string) {
+  return current() && role === "Administrator" && !locked.value && servicesConfirmed.value && !busyName.value && !dnsBusy.value && !domainsBusy.value
+    && services.value.some(row => row.name === name && ["Running", "Stopped"].includes(row.status));
 }
 const canRepairDns = computed(() => canWrite.value && dnsConfirmed.value && dns.value?.installed === true && dns.value.serviceStatus !== "Unknown" && dns.value.needsRepair);
 const canRefreshDomains = computed(() => canWrite.value && domainsConfirmed.value);
@@ -468,8 +478,50 @@ function formatDate(value: string) {
   return formatDateTime(value);
 }
 
+/**
+ * Yeniden başlatma ONAYSIZ YAPILMAZ. IIS (W3SVC/WAS) yeniden başlayınca BÜTÜN sitelerde açık bağlantılar kopar;
+ * eskiden tek tık yetiyordu. Hangi sitelerin etkileneceği onay penceresinde SAYILIR. Site listesi okunamazsa
+ * "kimse etkilenmez" DENMEZ: pencere bunu ölçemediğini söyler.
+ */
+const IIS_SERVICES = ["w3svc", "was"];
+const IMPACT_SITE_LIMIT = 12;
+const confirmingName = ref("");
+async function restartImpact(name: string): Promise<string[]> {
+  if (!IIS_SERVICES.includes(name.toLowerCase())) return [t("panel.health.restartImpactDependents")];
+  try {
+    if (!sitesStore.loaded) await sitesStore.fetchSites();
+    const names = sitesStore.sites.map(site => site.name);
+    if (names.length === 0) return [t("panel.health.restartImpactNoSites")];
+    const shown = names.slice(0, IMPACT_SITE_LIMIT);
+    const rest = names.length - shown.length;
+    return [t("panel.health.restartImpactSites", { count: names.length }), ...shown, ...(rest > 0 ? [t("panel.health.restartImpactMore", { count: rest })] : [])];
+  } catch {
+    return [t("panel.health.restartImpactUnknown")];
+  }
+}
+
 async function restart(name: string) {
   if (!canRestart(name)) return;
+  confirmingName.value = name;
+  try {
+    const impact = await restartImpact(name);
+    if (!current()) return;
+    const label = services.value.find(row => row.name === name)?.label ?? name;
+    await confirm({
+      title: t("panel.health.restartConfirmTitle", { name: label }),
+      message: t(IIS_SERVICES.includes(name.toLowerCase()) ? "panel.health.restartConfirmIis" : "panel.health.restartConfirm", { name: label }),
+      impact,
+      confirmLabel: t("panel.health.restart"),
+      busyLabel: t("panel.health.restarting"),
+      action: () => restartConfirmed(name)
+    });
+  } finally {
+    confirmingName.value = "";
+  }
+}
+
+async function restartConfirmed(name: string) {
+  if (!canRestartAfterConfirm(name)) return;
   busyName.value = name;
   notice.value = "";
   try {
