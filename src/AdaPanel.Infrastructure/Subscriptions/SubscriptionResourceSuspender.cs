@@ -79,9 +79,11 @@ public sealed class SubscriptionResourceSuspender(
             cancellationToken.ThrowIfCancellationRequested();
             var key = SitePrefix + site;
             var open = true; // ölçülemezse AÇIK say: durdurmayı dene (güvenli taraf)
+            var autoStartStillOn = false;
             try
             {
                 var current = await iisSiteService.GetSiteAsync(site, cancellationToken);
+                autoStartStillOn = current.AutoStart;
                 // Yalnız AÇIKÇA "Stopped" kapalı sayılır; Started/Starting/Unknown/boş → durdurmayı dene.
                 open = !string.Equals(current.State, "Stopped", StringComparison.OrdinalIgnoreCase);
             }
@@ -98,6 +100,23 @@ public sealed class SubscriptionResourceSuspender(
             if (!open)
             {
                 state.PendingClose.Remove(key); // zaten kapalı (elle ya da önceki turda)
+                if (autoStartStillOn)
+                {
+                    // H1-11: bu sürümden önce durdurulmuş site IIS'te "kendiliğinden başla" açık kalmış olabilir;
+                    // sunucu yeniden başlayınca askıdaki sitenin açılmaması için kalıcı olarak kapatılır.
+                    // Açılışta yine yalnız OpenBefore'daki siteler başlatılır (elle durdurulmuş olan açılmaz).
+                    try
+                    {
+                        await iisSiteService.SetSiteAutoStartAsync(site, false, cancellationToken);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        failedSites.Add(site);
+                        AddOnce(state.PendingClose, key);
+                        logger.LogWarning(exception, "Askı: kapalı sitenin otomatik başlatması kapatılamadı: {Site}", site);
+                    }
+                }
+
                 continue;
             }
 
@@ -403,12 +422,65 @@ public sealed class SubscriptionResourceSuspender(
         {
             // Kayit YOKSA ama kapali olmaliysa (bu duzeltmeden onceki askilar, ya da kayit hic yazilamadi)
             // kapatma yeniden uygulanir: FTP/cron/posta durumu da boylece kaydedilir.
-            return state is null || state.PendingClose.Count > 0
-                ? await CloseAsync(userId, sites, cancellationToken, legacyClose: state is null)
-                : null;
+            if (state is null || state.PendingClose.Count > 0)
+            {
+                return await CloseAsync(userId, sites, cancellationToken, legacyClose: state is null);
+            }
+
+            return await ReassertSitesClosedAsync(userId, state, sites, cancellationToken);
         }
 
         return state is null ? null : await RestoreAsync(userId, cancellationToken);
+    }
+
+    /// <summary>
+    /// H1-11: askıdaki aboneliğin sitesi (sunucu yeniden başlayınca, elle ya da başka bir araçla) yeniden açılmışsa
+    /// tekrar durdurulur; kapalı ama "kendiliğinden başla" açık kalmış site de kalıcı kapatılır. Yalnız bu
+    /// aboneliğin siteleri işlenir; açılışta geri açılacaklar listesi (OpenBefore) değişmez. Değişen yoksa null.
+    /// </summary>
+    private async Task<SuspensionReport?> ReassertSitesClosedAsync(
+        Guid userId, SubscriptionSuspensionState state, IReadOnlyCollection<string> sites, CancellationToken cancellationToken)
+    {
+        var changed = 0;
+        var failed = new List<string>();
+        foreach (var site in sites)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = SitePrefix + site;
+            try
+            {
+                var current = await iisSiteService.GetSiteAsync(site, cancellationToken);
+                var stopped = string.Equals(current.State, "Stopped", StringComparison.OrdinalIgnoreCase);
+                if (!stopped)
+                {
+                    changed++;
+                    await iisSiteService.StopSiteAsync(site, cancellationToken);
+                }
+                else if (current.AutoStart)
+                {
+                    changed++;
+                    await iisSiteService.SetSiteAutoStartAsync(site, false, cancellationToken);
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                failed.Add(site);
+                AddOnce(state.PendingClose, key);
+                logger.LogWarning(exception, "Askı: yeniden açılmış site durdurulamadı: {Site}", site);
+            }
+        }
+
+        if (changed == 0 && failed.Count == 0)
+        {
+            return null;
+        }
+
+        if (failed.Count > 0)
+        {
+            await customerScopes.SetSuspensionStateAsync(userId, state, cancellationToken);
+        }
+
+        return new SuspensionReport(changed, failed, string.Empty, failed.Count > 0);
     }
 
     /// <summary>Posta kutularını kapatır; kapatılan sayıyı döner. Sessiz başarı yok: hata PendingClose'a yazılır.</summary>

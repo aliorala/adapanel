@@ -240,9 +240,13 @@ public sealed partial class WebAdministrationSiteService(
         await RemoveFirewallRulesAsync(siteName, kuralPortlari, cancellationToken);
     }
 
-    public Task<SiteDto> StartSiteAsync(string siteName, CancellationToken cancellationToken = default)
+    // H1-11: IIS'te "Start"/"Stop" yalnız çalışma anındaki durumu değiştirir; sunucu yeniden başlayınca
+    // serverAutoStart=true olan durdurulmuş site (ödemeyen müşterinin askıdaki sitesi dahil) yeniden açılırdı.
+    // Bu yüzden önce kalıcı ayar yazılır (yazılamazsa hata verir, başlat/durdur denenmez), sonra çalışma durumu değişir.
+    public async Task<SiteDto> StartSiteAsync(string siteName, CancellationToken cancellationToken = default)
     {
-        return ExecuteWriteAsync(serverManager =>
+        await SetSiteAutoStartAsync(siteName, true, cancellationToken);
+        return await ExecuteWriteAsync(serverManager =>
         {
             var site = FindSite(GetSitesCollection(serverManager), siteName);
             InvokeMethod(site, "Start");
@@ -260,9 +264,10 @@ public sealed partial class WebAdministrationSiteService(
         }, "sites.write_failed", cancellationToken);
     }
 
-    public Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default)
+    public async Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default)
     {
-        return ExecuteWriteAsync(serverManager =>
+        await SetSiteAutoStartAsync(siteName, false, cancellationToken);
+        return await ExecuteWriteAsync(serverManager =>
         {
             var site = FindSite(GetSitesCollection(serverManager), siteName);
             InvokeMethod(site, "Stop");
