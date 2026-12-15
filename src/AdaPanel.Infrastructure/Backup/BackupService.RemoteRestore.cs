@@ -331,53 +331,21 @@ public sealed partial class BackupService
     {
         if (!BackupFtpScheme.Is(uri)) throw new AppException("backup.remote_target_invalid", 400, 400);
         var credential = new NetworkCredential(remote.UserName, remote.Password);
+        // SSRF koruması + DNS sabitleme FtpCommands içinde (pinner) yapılır; ek olarak hedef izni denetlenir.
         await EnsureRemoteTargetAllowedAsync(new BackupTarget("ftp", uri, "", "", ""), cancellationToken);
-        var address = await ResolveFtpAddressAsync(uri, cancellationToken);
 
-        if (BackupFtpScheme.IsSecure(uri))
+        FtpCommandResult result;
+        await using (var output = SecureTempFile.Create(destination))
         {
-            using var total = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            total.CancelAfter(RemoteUploadTimeout);
-            await using var client = BackupFtpsClient.Create(uri, address, credential, RemoteUploadStallTimeout);
-            try
-            {
-                await client.Connect(total.Token);
-                await using var output = SecureTempFile.Create(destination);
-                var ok = await client.DownloadStream(output, BackupFtpsClient.RemotePath(uri), 0, null, total.Token);
-                if (!ok)
-                    throw new AppException("backup.remote_download_failed", 502, 502, "FTPS download did not complete.");
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new AppException("backup.remote_download_failed", 502, 502, "FTPS transfer timed out.");
-            }
-            catch (Exception exception) when (exception is not AppException and not OperationCanceledException)
-            {
-                throw new AppException("backup.remote_download_failed", 502, 502, $"{exception.GetType().Name}: {exception.Message}");
-            }
-
-            return;
+            result = await FtpCommands.DownloadFileAsync(uri, credential, output, cancellationToken);
         }
 
-        var request = (FtpWebRequest)WebRequest.Create(BackupFtpScheme.PinToAddress(uri, address));
-        request.Method = WebRequestMethods.Ftp.DownloadFile;
-        request.UseBinary = true;
-        request.UsePassive = true;
-        request.KeepAlive = false;
-        request.Credentials = credential;
-        request.Timeout = (int)RemoteUploadTimeout.TotalMilliseconds;
-        request.ReadWriteTimeout = (int)RemoteUploadStallTimeout.TotalMilliseconds;
-        using var deadline = new FtpRequestDeadline(request, RemoteUploadStallTimeout, cancellationToken);
-        try
+        if (!result.Success)
         {
-            using var response = (FtpWebResponse)await request.GetResponseAsync();
-            await using var source = response.GetResponseStream();
-            await CopyWithProgressAsync(source, destination, response.ContentLength > 0 ? response.ContentLength : null, deadline.Token);
-        }
-        catch (Exception exception) when (exception is WebException or IOException or OperationCanceledException)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new AppException("backup.remote_download_failed", 502, 502, $"Url={SanitizeUri(uri)}\r\n{exception.Message}");
+            TryDeleteFile(destination);
+            // Parola/kimlik ayrıntıya girmez: yalnız adres (kimliksiz) + sunucu kodu.
+            throw new AppException("backup.remote_download_failed", 502, 502,
+                $"Url={SanitizeUri(uri)}\r\nCode={result.Code} {result.Description}");
         }
     }
 

@@ -168,6 +168,19 @@ internal sealed class SahteBulut
         return this;
     }
 
+    private readonly List<(string Method, string Contains, byte[] Bytes)> _baytKurallari = [];
+
+    /// <summary>Ikili govdeli (200) yanit: uzak kopyadan indirme testleri icin.</summary>
+    public SahteBulut YanitBayt(string method, string contains, byte[] bytes)
+    {
+        _baytKurallari.Add((method, contains, bytes));
+        return this;
+    }
+
+    public byte[]? BaytCoz(string method, string url) =>
+        _baytKurallari.FirstOrDefault(kural => string.Equals(kural.Method, method, StringComparison.OrdinalIgnoreCase)
+            && url.Contains(kural.Contains, StringComparison.OrdinalIgnoreCase)).Bytes;
+
     public (System.Net.HttpStatusCode Status, string Body) Coz(string method, string url)
     {
         foreach (var kural in _kurallar)
@@ -216,6 +229,15 @@ internal sealed class SahteBulutIsleyici(SahteBulut bulut) : HttpMessageHandler
         if (bulut.AgHatasi?.Invoke(url) is { } hata)
         {
             throw hata;
+        }
+
+        if (bulut.BaytCoz(request.Method.Method, url) is { } ikili)
+        {
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new ByteArrayContent(ikili)
+            };
         }
 
         var (durum, cevap) = bulut.Coz(request.Method.Method, url);
@@ -273,6 +295,22 @@ internal sealed class SahteFtp : IBackupFtpCommands
     {
         Komutdur($"RMD {directoryUri}");
         return Task.FromResult(KlasorSilmeYaniti);
+    }
+
+    /// <summary>RETR icerigi; null dondururse sunucu 550 verir. Varsayilan: dosya yok.</summary>
+    public Func<Uri, byte[]?>? IndirmeIcerigi { get; set; }
+
+    /// <summary>RETR sirasinda akisa yazilacak bayt sayisini kisitlar (yarim indirme benzetimi).</summary>
+    public int? IndirmeKesmeBayti { get; set; }
+
+    public async Task<FtpCommandResult> DownloadFileAsync(Uri uri, System.Net.NetworkCredential credential, Stream destination, CancellationToken cancellationToken)
+    {
+        Komutdur($"RETR {uri}");
+        var icerik = IndirmeIcerigi?.Invoke(uri);
+        if (icerik is null) return FtpCommandResult.Fail(550, "550 File unavailable.");
+        var yazilacak = IndirmeKesmeBayti is { } kes ? icerik.AsMemory(0, Math.Min(kes, icerik.Length)) : icerik.AsMemory();
+        await destination.WriteAsync(yazilacak, cancellationToken);
+        return FtpCommandResult.Ok(226, "226 Transfer complete.");
     }
 
     private void Komutdur(string komut)
