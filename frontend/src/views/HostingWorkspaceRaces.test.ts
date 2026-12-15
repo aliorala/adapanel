@@ -42,7 +42,7 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); app = undefined; vi.resetAllMocks(); });
 function deferred<T>() { let resolve!: (value: T) => void, reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 type State = {
-  settingsLoaded: boolean; busy: boolean; installingFsrm: boolean; form: { redirectUrl: string }; notice: string;
+  settingsLoaded: boolean; busy: boolean; installingFsrm: boolean; form: { redirectUrl: string; maximumUploadBytes: number }; notice: string;
   documentRoot: string; errorPagesText: string; composerOutput: string; gitOutput: string; showLegacyWebhook: boolean;
   quota: SiteDiskQuota | null; quotaForm: { limitMegabytes: number; softLimit: boolean };
   git: GitDeployment | null; gitForm: { repositoryUrl: string; branch: string };
@@ -124,6 +124,13 @@ it("preserves normal read and settings-save behavior", async () => {
   expect(state.notice).toBe("panel.hosting.saved"); expect(state.busy).toBe(false);
 });
 
+it("does not send the loaded upload limit back unless the user changed it (single source: server value stays)", async () => {
+  const state = await mount();
+  state.form.redirectUrl = "https://target.test"; await state.save();
+  expect(updateSiteHostingSettings).toHaveBeenLastCalledWith("a.test", expect.objectContaining({ keepMaximumUploadBytes: true }));
+  state.form.maximumUploadBytes += 10 * 1_048_576; await state.save();
+  expect(updateSiteHostingSettings).toHaveBeenLastCalledWith("a.test", expect.objectContaining({ keepMaximumUploadBytes: false }));
+});
 it("surfaces unverified PHP logging after a document-root update", async () => {
   const state = await mount(); state.documentRoot = "C:/sites/a/public";
   vi.spyOn(useSitesStore(), "fetchSites").mockResolvedValue([]);

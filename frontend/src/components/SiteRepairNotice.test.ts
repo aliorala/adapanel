@@ -49,7 +49,7 @@ it("reports the real error instead of the bare word 'Onar' when the repair fails
   api.repairSite.mockRejectedValue({ response: { data: { message: "repair.forbidden_example" } } });
   const state = await mount("Administrator");
   await state.runRepair();
-  const [message, isError] = notices.at(-1)!;
+  const [message, isError] = notices[notices.length - 1]!;
   expect(isError).toBe(true);
   expect(message).toContain("repair.forbidden_example");
   expect(message).not.toBe("panel.health.siteRepair");
