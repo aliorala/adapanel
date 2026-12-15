@@ -27,6 +27,24 @@ public sealed partial class BackupService
     /// <summary>Gozatma/secili indirme icin uzaktan indirilecek toplam boyut tavani (asilirsa boyut soylenir).</summary>
     internal const long RemoteBrowseMaxBytes = 2L * 1024 * 1024 * 1024;
 
+    /// <summary>
+    /// TEK KURAL (denetim 3): zincirde halkalar boyunca BIRLESEN yollar yalniz dosya onekleridir
+    /// (<c>files/</c> ve abonelikte <c>sites/&lt;site&gt;/files/</c>). Veritabani dokumu, posta ve diger her sey
+    /// SON halkadan gelir (her halka tam tasir). Tam geri yukleme (RestoreSiteChainAsync/RestoreSubscriptionChainAsync)
+    /// ve birlesik gorunum ayni yardimcilari kullanir; ikisi bir daha ayrismasin.
+    /// </summary>
+    internal const string ChainMergedFilesPrefix = "files/";
+
+    internal static string SiteChainFilesPrefix(string siteName) => $"sites/{siteName}/files/";
+
+    internal static bool IsChainMergedPath(string normalizedPath)
+    {
+        if (normalizedPath.StartsWith(ChainMergedFilesPrefix, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!normalizedPath.StartsWith("sites/", StringComparison.OrdinalIgnoreCase)) return false;
+        var slash = normalizedPath.IndexOf('/', "sites/".Length);
+        return slash > "sites/".Length && normalizedPath.AsSpan(slash).StartsWith("/files/", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Yalniz testler: onbellekteki gecici kopya sayisi.</summary>
     internal static int RemoteBrowseCachedCount => RemoteBrowseCache.Count;
 
@@ -39,6 +57,13 @@ public sealed partial class BackupService
 
     /// <summary>Yalniz testler/bakim: suresi dolan kopyalari simdi sil.</summary>
     internal static void SweepRemoteBrowseCache() => RemoteBrowseCache.Sweep();
+
+    /// <summary>Servis kapanirken: onbellekteki butun gecici kopyalari at (kullanimdakiler birakilinca silinir).</summary>
+    internal static void ShutdownRemoteBrowseCache() => RemoteBrowseCache.Shutdown();
+
+    /// <summary>Yalniz testler: ayni anda indirme sinirlari ve bekleme suresi.</summary>
+    internal static void SetRemoteBrowseDownloadLimitsForTests(int concurrent, TimeSpan globalWait, TimeSpan sameBackupWait) =>
+        RemoteBrowseCache.SetDownloadLimits(concurrent, globalWait, sameBackupWait);
 
     /// <summary>Acik zincir gorunumu: sirali arsivler + birlestirilmis girdi listesi. Dispose hepsini kapatir.</summary>
     private sealed class ChainView(IReadOnlyList<ZipArchive> archives, IReadOnlyList<ZipArchiveEntry> entries, IDisposable owner) : IDisposable
@@ -131,13 +156,18 @@ public sealed partial class BackupService
     /// <summary>
     /// Halkalari tam yedekten hedefe dogru birlestirir: bir halkanin <c>deleted.json</c> listesi o ana kadarki
     /// girdileri duser, sonra halkanin kendi girdileri ayni adi ezer. Ayni halka icindeki tekrarlar KORUNUR
-    /// (secili indirme "ayni ada iki girdi" denetimini yapabilsin).
+    /// (secili indirme "ayni ada iki girdi" denetimini yapabilsin). YALNIZ dosya onekleri halkalar boyunca
+    /// birlesir (<see cref="IsChainMergedPath"/>); dokum/posta/diger girdiler yalniz SON halkadan gelir: eski
+    /// halkada olup son halkada OLMAYAN bir dokum bu yedegin icindeymis gibi gosterilmez.
     /// </summary>
     internal static IReadOnlyList<ZipArchiveEntry> MergeChainEntries(IReadOnlyList<ZipArchive> ordered, CancellationToken cancellationToken)
     {
         var current = new Dictionary<string, List<ZipArchiveEntry>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var archive in ordered)
+        var lastOnly = new Dictionary<string, List<ZipArchiveEntry>>(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < ordered.Count; index++)
         {
+            var archive = ordered[index];
+            var isLast = index == ordered.Count - 1;
             foreach (var deleted in ReadDeletedList(archive))
                 current.Remove(NormalizeArchivePath(deleted));
 
@@ -151,10 +181,13 @@ public sealed partial class BackupService
             }
 
             foreach (var (key, list) in own)
-                current[key] = list;
+            {
+                if (IsChainMergedPath(key)) current[key] = list;
+                else if (isLast) lastOnly[key] = list;
+            }
         }
 
-        return current.Values.SelectMany(list => list).ToArray();
+        return current.Values.Concat(lastOnly.Values).SelectMany(list => list).ToArray();
     }
 
     private static string[] ReadDeletedList(ZipArchive archive)
@@ -227,8 +260,27 @@ public sealed partial class BackupService
 
         private static readonly object Sync = new();
         private static readonly Dictionary<string, Item> Items = new(StringComparer.Ordinal);
-        private static readonly SemaphoreSlim DownloadGate = new(1, 1);
+
+        // INDIRME KAPILARI (denetim 8): eskiden sunucu geneli TEK kilit vardi; bir musterinin yavas indirmesi
+        // herkesi bekletirdi. Simdi: ayni yedegin indirmesi tek (bekleyen hazir kopyayi kullanir), farkli
+        // yedekler en cok MaxConcurrentDownloads kadar paralel (disk/bant genisligi), bekleme SURELI.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> KeyGates = new(StringComparer.Ordinal);
+        private static SemaphoreSlim _globalGate = new(2, 2);
+        private static TimeSpan _globalWait = TimeSpan.FromSeconds(30);
+        private static TimeSpan _sameBackupWait = TimeSpan.FromMinutes(10);
         private static Timer? _sweeper;
+
+        internal static void SetDownloadLimits(int concurrent, TimeSpan globalWait, TimeSpan sameBackupWait)
+        {
+            _globalGate = new SemaphoreSlim(concurrent, concurrent);
+            _globalWait = globalWait;
+            _sameBackupWait = sameBackupWait;
+        }
+
+        private static void DisposeAll(IEnumerable<ChainContents> contents)
+        {
+            foreach (var item in contents) item.Dispose();
+        }
 
         internal static string KeyFor(string backupId, IEnumerable<BackupRecordDto> links) =>
             backupId + "|" + string.Join(",", links.Select(link => link.Id));
@@ -240,37 +292,84 @@ public sealed partial class BackupService
             var hit = TryAcquire(key);
             if (hit is not null) return hit;
 
-            await DownloadGate.WaitAsync(cancellationToken);
+            var keyGate = KeyGates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+            if (!await keyGate.WaitAsync(_sameBackupWait, cancellationToken))
+                throw new AppException("backup.remote_browse_busy", 503, 503, "same_backup_download_in_progress");
             try
             {
                 hit = TryAcquire(key);
                 if (hit is not null) return hit;
 
-                var contents = await download();
+                var gate = _globalGate;
+                if (!await gate.WaitAsync(_globalWait, cancellationToken))
+                    throw new AppException("backup.remote_browse_busy", 503, 503, "too_many_remote_downloads");
+                ChainContents contents;
+                try { contents = await download(); }
+                finally { gate.Release(); }
+
+                List<ChainContents> toDispose;
+                Lease lease;
                 lock (Sync)
                 {
-                    SweepLocked();
-                    if (Items.Count >= MaxItems) EvictOldestIdleLocked();
-                    if (Items.Count >= MaxItems) return new Lease(contents, null); // yer yok: tek kullanimlik
-                    var item = new Item(key, contents) { Users = 1 };
-                    Items[key] = item;
-                    EnsureSweeperLocked();
-                    return new Lease(contents, item);
+                    toDispose = SweepLocked();
+                    if (Items.Count >= MaxItems && EvictOldestIdleLocked() is { } evicted) toDispose.Add(evicted);
+                    if (Items.Count >= MaxItems)
+                    {
+                        lease = new Lease(contents, null); // yer yok: tek kullanimlik
+                    }
+                    else
+                    {
+                        var item = new Item(key, contents) { Users = 1 };
+                        Items[key] = item;
+                        EnsureSweeperLocked();
+                        lease = new Lease(contents, item);
+                    }
                 }
+
+                // Kilidin DISINDA: dusen kayitlarin acik kopyasi diskte KALMASIN (denetim 1: liste eskiden atiliyordu).
+                DisposeAll(toDispose);
+                return lease;
             }
-            finally { DownloadGate.Release(); }
+            finally { keyGate.Release(); }
         }
 
         private static Lease? TryAcquire(string key)
         {
+            List<ChainContents> expired;
+            Lease? lease = null;
             lock (Sync)
             {
-                SweepLocked();
-                if (!Items.TryGetValue(key, out var item)) return null;
-                item.Users++;
-                item.LastUsedUtc = DateTime.UtcNow;
-                return new Lease(item.Contents, item);
+                expired = SweepLocked();
+                if (Items.TryGetValue(key, out var item))
+                {
+                    item.Users++;
+                    item.LastUsedUtc = DateTime.UtcNow;
+                    lease = new Lease(item.Contents, item);
+                }
             }
+
+            DisposeAll(expired);
+            return lease;
+        }
+
+        /// <summary>Servis kapanirken butun kopyalar atilir; kullanimdakiler birakilinca silinir.</summary>
+        internal static void Shutdown()
+        {
+            List<ChainContents> dispose = [];
+            lock (Sync)
+            {
+                foreach (var item in Items.Values.ToArray())
+                {
+                    Items.Remove(item.Key);
+                    item.Evicted = true;
+                    if (item.Users <= 0) dispose.Add(item.Contents);
+                }
+
+                _sweeper?.Dispose();
+                _sweeper = null;
+            }
+
+            DisposeAll(dispose);
         }
 
         private static void Release(Item item)
@@ -290,7 +389,7 @@ public sealed partial class BackupService
         {
             List<ChainContents> dispose;
             lock (Sync) dispose = SweepLocked();
-            foreach (var contents in dispose) contents.Dispose();
+            DisposeAll(dispose);
         }
 
         /// <summary>Bir yedegin onbellekteki kopyalarini hemen atar (yedek silindi/degisti).</summary>
@@ -326,13 +425,14 @@ public sealed partial class BackupService
             return dispose;
         }
 
-        private static void EvictOldestIdleLocked()
+        /// <summary>En eski bosta kaydi listeden alir; kopyasini CAGIRAN kilidin disinda siler.</summary>
+        private static ChainContents? EvictOldestIdleLocked()
         {
             var oldest = Items.Values.Where(item => item.Users <= 0).OrderBy(item => item.LastUsedUtc).FirstOrDefault();
-            if (oldest is null) return;
+            if (oldest is null) return null;
             Items.Remove(oldest.Key);
             oldest.Evicted = true;
-            oldest.Contents.Dispose();
+            return oldest.Contents;
         }
 
         private static void EnsureSweeperLocked()

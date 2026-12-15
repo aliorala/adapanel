@@ -15,7 +15,7 @@ namespace AdaPanel.Infrastructure.Tests;
 [Collection("adabk-remote-temp")]
 public sealed class BackupChainBrowseTests
 {
-    private const string FtpUrl = "ftp://ftp.example.test/backups";
+    internal const string FtpUrl = "ftp://ftp.example.test/backups";
 
     private static BackupSiteRequest Istek() => new()
     {
@@ -81,7 +81,7 @@ public sealed class BackupChainBrowseTests
         Assert.Equal("backup.items_not_found", hata.MessageKey);
     }
 
-    private static async Task<(BackupService Servis, BackupRecordDto Kayit, byte[] Bayt)> SadeceUzakKayitAsync(
+    internal static async Task<(BackupService Servis, BackupRecordDto Kayit, byte[] Bayt)> SadeceUzakKayitAsync(
         BulutAlani alan, SahteFtp ftp)
     {
         await alan.UzakHedefiYazAsync("ftp", FtpUrl, "kullanici", SahteKoruyucu.Onek + "ftp-parolasi");
@@ -103,7 +103,7 @@ public sealed class BackupChainBrowseTests
         return (servis, saklanan, bayt);
     }
 
-    private static int Indirme(SahteFtp ftp) => ftp.Komutlar.Count(komut => komut.StartsWith("RETR", StringComparison.Ordinal));
+    internal static int Indirme(SahteFtp ftp) => ftp.Komutlar.Count(komut => komut.StartsWith("RETR", StringComparison.Ordinal));
 
     [Fact]
     public async Task BrowsingARemoteOnlyBackupDownloadsOnceAndTheTemporaryCopyExpires()

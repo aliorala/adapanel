@@ -4563,6 +4563,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         BackupPruneRemoteOptions? remote,
         CancellationToken cancellationToken)
     {
+        // Silinen (budanan dahil) kaydın gözat önbelleği hemen atılır: açık kopya diskte ve bellekte kalmasın.
+        RemoteBrowseCache.Evict(record.Id);
         // Historical restores replaced the archive path with the extraction directory.
         // Its original archive cannot be inferred safely. Keep both the directory and
         // its possible remote recovery copy; do this before sending any remote DELETE.
@@ -6920,13 +6922,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     // yazmıyordu (ölçüldü). Artık çağıran, istisna hâlinde de bunu okuyabilir.
                     cancellationToken.ThrowIfCancellationRequested();
                     durum.MutationStarted = true;
-                    var yanaAlinan = SidelineIfArchiveReplacesFiles(archive, "files/", siteRoot);
+                    var yanaAlinan = SidelineIfArchiveReplacesFiles(archive, ChainMergedFilesPrefix, siteRoot);
                     durum.Preserved.Add(yanaAlinan);
                     if (!string.IsNullOrEmpty(yanaAlinan)) durum.Sidelines.Add((siteRoot, yanaAlinan));
                 }
 
-                ExtractPrefixedEntries(archive, "files/", siteRoot, warnings, cancellationToken);
-                await ApplyDeletedEntriesAsync(archive, "files/", siteRoot, warnings, cancellationToken);
+                // ÖNCE SİLİNENLER, SONRA YAZILANLAR (birleşik görünümle aynı sıra: MergeChainEntries). Ters sırada
+                // aynı yolun dosya<->klasör değişimi yeni girdiyi yazamıyordu (eski dosya klasörün yerini tutuyordu).
+                await ApplyDeletedEntriesAsync(archive, ChainMergedFilesPrefix, siteRoot, warnings, cancellationToken);
+                ExtractPrefixedEntries(archive, ChainMergedFilesPrefix, siteRoot, warnings, cancellationToken);
 
                 // VERİTABANLARI YALNIZCA SON HALKADAN: her halka TAM döküm taşır, hepsini sırayla
                 // içe aktarmak aynı veritabanını n kez yazmak (ve n kat beklemek) olurdu.
@@ -7152,7 +7156,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
                 foreach (var (siteAdi, kok) in siteKokleri)
                 {
-                    var onek = $"sites/{siteAdi}/files/";
+                    var onek = SiteChainFilesPrefix(siteAdi);
                     // Yana alma sitenin dosyalarının İLK göründüğü halkada, yazmadan önce, bir kez.
                     if (!yanaAlinanSiteler.Contains(siteAdi)
                         && archive.Entries.Any(entry => !string.IsNullOrEmpty(entry.Name)
@@ -7167,8 +7171,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         }
                     }
 
-                    ExtractPrefixedEntries(archive, onek, kok, warnings, cancellationToken);
                     await ApplyDeletedEntriesAsync(archive, onek, kok, warnings, cancellationToken);
+                    ExtractPrefixedEntries(archive, onek, kok, warnings, cancellationToken);
                 }
 
                 if (sonHalka)
@@ -7634,6 +7638,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             // değil), kalan dosyalar geri yüklenir ve durum "restored_with_errors" olur.
             try
             {
+                // Aynı yol önceki halkada KLASÖRDÜ ve içindeki dosyalar bu halkanın deleted.json'u ile silindi:
+                // geriye kalan BOŞ klasör iskeleti yeni dosyanın yerini tutar. Yalnız hiç dosya/bağlantı
+                // içermeyen klasör ağacı kaldırılır (veri kaybı yok); dosya varsa eskisi gibi uyarı üretilir.
+                if (Directory.Exists(hedef) && DirectoryTreeHasNoFilesOrLinks(hedef))
+                    Directory.Delete(hedef, recursive: true);
                 Directory.CreateDirectory(Path.GetDirectoryName(hedef)!);
                 entry.ExtractToFile(hedef, overwrite: true);
             }
@@ -7647,6 +7656,21 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 });
             }
         }
+    }
+
+    /// <summary>Klasör ağacında hiç dosya ve hiç bağlantı (junction/symlink) yoksa <c>true</c>: yalnız boş iskelet.</summary>
+    private static bool DirectoryTreeHasNoFilesOrLinks(string directory)
+    {
+        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return false;
+        foreach (var path in Directory.EnumerateFileSystemEntries(directory))
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if ((attributes & FileAttributes.Directory) == 0) return false;
+            if (!DirectoryTreeHasNoFilesOrLinks(path)) return false;
+        }
+
+        return true;
     }
 
     /// <summary>

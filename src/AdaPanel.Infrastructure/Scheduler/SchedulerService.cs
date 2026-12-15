@@ -363,8 +363,120 @@ foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction Silent
 }}
 [Console]::Out.WriteLine('ADAPANEL-DUZELTILEN=' + $duzeltilen)";
 
+    // ESKİ URL GÖREVLERİ (denetim 7): panelin ESKİ sürümleri URL görevini `curl.exe ... --retry 2` olarak kurdu.
+    // curl --retry 5xx/zaman aşımında YAN ETKİLİ bir adresi (ödeme, e-posta tetikleyen cron) yeniden çağırır; yeni
+    // taşıyıcı (UrlTaskRunner) çağırmaz. Yalnız panelin KENDİ ürettiği iki kalıptan BİREBİR biri olan görevler
+    // yeni biçime çevrilir; kullanıcının elle yazdığı ya da değiştirdiği curl komutuna DOKUNULMAZ.
+    private static readonly Regex LegacyCurlArguments = new(
+        @"^-fsSL (?:--proto ""=http,https"" --proto-redir ""=http,https"" --max-redirs 5 )?--max-time 300 --retry 2 ""(?<url>[^""\r\n]+)""$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Görevin eylemi panelin eski curl kalıbının BİREBİR aynısıysa yeni (denetlenen taşıyıcı) eylemini döner;
+    /// değilse ya da adres geçersizse <c>null</c> (dokunulmaz).
+    /// </summary>
+    internal static (string Execute, string Arguments)? TryConvertLegacyCurlAction(
+        string? execute, string? arguments, string? panelExecutable = null)
+    {
+        if (!string.Equals(execute?.Trim(), "curl.exe", StringComparison.OrdinalIgnoreCase)) return null;
+        var match = LegacyCurlArguments.Match(arguments ?? string.Empty);
+        if (!match.Success) return null;
+        try
+        {
+            return UrlTaskRunner.BuildAction(match.Groups["url"].Value, panelExecutable);
+        }
+        catch (AppException)
+        {
+            return null; // geçersiz adres: görev olduğu gibi kalır
+        }
+    }
+
+    private static string Base64Literal(string value) =>
+        $"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value))}'))";
+
+    internal static string BuildListSingleActionTasksScript() => $@"foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction SilentlyContinue)) {{
+  $a = @($gorev.Actions)
+  if ($a.Count -eq 1) {{
+    $b = {{ param($t) [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$t)) }}
+    [Console]::Out.WriteLine('ADAPANEL-EYLEM=' + (& $b $gorev.TaskName) + '|' + (& $b $a[0].Execute) + '|' + (& $b $a[0].Arguments))
+  }}
+}}";
+
+    /// <summary>Yalnız eylemi değiştirir (tetikleyici, hesap, süre sınırı, etkin/kapalı AYNI kalır) ve eylem hâlâ beklenen eskisiyse.</summary>
+    internal static string BuildReplaceActionScript(string taskName, string oldExecute, string oldArguments, string newExecute, string newArguments) => $@"$ad = {Base64Literal(taskName)}
+$eskiExe = {Base64Literal(oldExecute)}
+$eskiArg = {Base64Literal(oldArguments)}
+$yeniExe = {Base64Literal(newExecute)}
+$yeniArg = {Base64Literal(newArguments)}
+try {{
+  $gorev = Get-ScheduledTask -TaskPath '{TaskPath}' -TaskName $ad -ErrorAction Stop
+  $a = @($gorev.Actions)
+  if ($a.Count -ne 1 -or $a[0].Execute -ne $eskiExe -or $a[0].Arguments -ne $eskiArg) {{
+    [Console]::Out.WriteLine('ADAPANEL-ATLANDI')
+    return
+  }}
+  if ([string]::IsNullOrEmpty($a[0].WorkingDirectory)) {{
+    $yeni = New-ScheduledTaskAction -Execute $yeniExe -Argument $yeniArg
+  }} else {{
+    $yeni = New-ScheduledTaskAction -Execute $yeniExe -Argument $yeniArg -WorkingDirectory $a[0].WorkingDirectory
+  }}
+  Set-ScheduledTask -TaskPath '{TaskPath}' -TaskName $ad -Action $yeni -ErrorAction Stop | Out-Null
+  [Console]::Out.WriteLine('ADAPANEL-CEVRILDI')
+}} catch {{
+  [Console]::Out.WriteLine('ADAPANEL-UYARI: ' + $_.Exception.Message)
+}}";
+
+    private async Task<int> ConvertLegacyCurlTasksAsync(CancellationToken cancellationToken)
+    {
+        var converted = 0;
+        try
+        {
+            var list = await ProcessRunner.RunPowerShellAsync(BuildListSingleActionTasksScript(), cancellationToken);
+            foreach (var line in (list.StandardOutput ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var trimmed = line.Trim();
+                if (!trimmed.StartsWith("ADAPANEL-EYLEM=", StringComparison.Ordinal)) continue;
+                var parts = trimmed["ADAPANEL-EYLEM=".Length..].Split('|');
+                if (parts.Length != 3) continue;
+                string name, execute, arguments;
+                try
+                {
+                    name = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+                    execute = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
+                    arguments = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+
+                if (TryConvertLegacyCurlAction(execute, arguments) is not { } action) continue;
+                var result = await ProcessRunner.RunPowerShellAsync(
+                    BuildReplaceActionScript(name, execute, arguments, action.Execute, action.Arguments), cancellationToken);
+                var output = result.StandardOutput ?? string.Empty;
+                if (output.Contains("ADAPANEL-CEVRILDI", StringComparison.Ordinal))
+                {
+                    converted++;
+                    logger.LogInformation("Eski curl URL gorevi yeni tasiyiciya cevrildi: {TaskName}", name);
+                }
+                else if (output.Contains("ADAPANEL-UYARI", StringComparison.Ordinal))
+                {
+                    logger.LogWarning("Eski curl URL gorevi cevrilemedi, oldugu gibi birakildi: {TaskName}: {Output}", name, output.Trim());
+                }
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Eski curl URL gorevleri taranamadi; gorevler oldugu gibi kaldi.");
+        }
+
+        return converted;
+    }
+
     public async Task<int> RepairTaskSettingsAsync(CancellationToken cancellationToken = default)
     {
+        await ConvertLegacyCurlTasksAsync(cancellationToken);
+
         // Yalnizca GERCEKTEN yanlis olanlara dokunulur ve KAC TANESI duzeltildigi geri dondurulur.
         // "Hepsini yeniden yaz, tamam de" demek, panelin bu oturumda defalarca ayikladigimiz
         // aliskanligi olurdu: kendi niyetini olcum yerine koymak.
