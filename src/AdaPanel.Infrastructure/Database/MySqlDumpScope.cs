@@ -18,10 +18,12 @@ internal static class MySqlDumpScope
     private static readonly HashSet<string> QualifierKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
         "INTO", "TABLE", "TABLES", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "ON", "UPDATE", "REFERENCES",
-        "FROM", "JOIN", "TRUNCATE", "EXISTS", "TO", "CALL", "LIKE", "IGNORE", "ALTER", "DESCRIBE"
+        "FROM", "JOIN", "TRUNCATE", "EXISTS", "TO", "CALL", "LIKE", "IGNORE", "ALTER", "DESCRIBE", "INSERT", "REPLACE"
     };
 
     private static readonly HashSet<string> ListStatements = new(StringComparer.OrdinalIgnoreCase) { "LOCK", "DROP", "RENAME" };
+
+    private const string SandboxHeaderRest = "\\- enable the sandbox mode */";
 
     private readonly record struct Token(char Kind, string Text); // W word, Q quoted identifier, S string, Y symbol
 
@@ -79,6 +81,11 @@ internal static class MySqlDumpScope
 
         internal bool Eof => At(0) == '\0' && position >= length;
         internal char Peek(int offset = 0) => At(offset);
+        internal bool StartsWith(string text)
+        {
+            for (var i = 0; i < text.Length; i++) if (At(i) != text[i]) return false;
+            return true;
+        }
         internal char Read() { var c = At(0); position++; return c; }
         internal void Skip(int count) { for (var i = 0; i < count; i++) Read(); }
     }
@@ -93,8 +100,25 @@ internal static class MySqlDumpScope
         var expectDatabaseName = false;
         var steps = 0;
 
+        string? pendingOn = null;
+        var pendingOnStage = 0;
+
         void Push(Token token)
         {
+            if (pendingOnStage == 2)
+            {
+                // Comparison/arithmetic after the object means "alias.column": not a database. Anything else is kept (safe side).
+                var isOperator = token is { Kind: 'Y' } y && "=<>!+-*/%&|^)".Contains(y.Text[0])
+                    || token is { Kind: 'W' } w && w.Text.ToUpperInvariant() is "AND" or "OR" or "IN" or "IS" or "LIKE" or "BETWEEN" or "NOT" or "WHERE" or "ORDER" or "GROUP" or "LEFT" or "RIGHT" or "INNER" or "JOIN" or "LIMIT";
+                if (!isOperator && pendingOn is not null) databases.Add(pendingOn);
+                pendingOn = null;
+                pendingOnStage = 0;
+            }
+            else if (pendingOnStage == 1)
+            {
+                pendingOnStage = token is { Kind: 'Y', Text: "." } ? 1 : 2; // skip the dot itself
+            }
+
             prev2 = prev;
             prev = token;
         }
@@ -119,6 +143,9 @@ internal static class MySqlDumpScope
                 {
                     source.Skip(source.Peek(2) == '!' ? 3 : 4);
                     while (char.IsDigit(source.Peek())) source.Read();
+                    // mysqldump 11.x writes this exact first line; it only enables the sandbox mode.
+                    // Anything else starting with a backslash stays a client command (Unknown).
+                    if (source.StartsWith(SandboxHeaderRest)) { source.Skip(SandboxHeaderRest.Length); continue; }
                     conditionalDepth++;
                     continue;
                 }
@@ -139,10 +166,14 @@ internal static class MySqlDumpScope
             {
                 var text = ReadString(source, c, out var terminated);
                 if (!terminated) { unknown = true; continue; }
-                var upper = text.ToUpperInvariant();
-                if (upper.Contains("NO_BACKSLASH_ESCAPES", StringComparison.Ordinal) || upper.Contains("ANSI_QUOTES", StringComparison.Ordinal) || upper == "ANSI")
+                // Only a SET statement can change the escaping/quoting rules; the same words inside row data are just data.
+                if (statementFirst.Equals("SET", StringComparison.OrdinalIgnoreCase))
                 {
-                    unknown = true; // string escaping rules change: the rest cannot be scanned reliably.
+                    var upper = text.ToUpperInvariant();
+                    if (upper.Contains("NO_BACKSLASH_ESCAPES", StringComparison.Ordinal) || upper.Contains("ANSI_QUOTES", StringComparison.Ordinal) || upper.Contains("ANSI", StringComparison.Ordinal))
+                    {
+                        unknown = true; // string escaping rules change: the rest cannot be scanned reliably.
+                    }
                 }
 
                 Push(new Token('S', text));
@@ -169,8 +200,19 @@ internal static class MySqlDumpScope
             if (IsWordChar(c))
             {
                 var sb = new StringBuilder();
-                while (IsWordChar(source.Peek())) sb.Append(source.Read());
+                // An unquoted 0x... blob can be gigabytes long: only the first chars matter for names/keywords.
+                while (IsWordChar(source.Peek())) { var ch = source.Read(); if (sb.Length < 256) sb.Append(ch); }
                 var word = sb.ToString();
+                if (word.Equals("DELIMITER", StringComparison.OrdinalIgnoreCase) && prev is null or { Kind: 'Y', Text: ";" } or { Kind: 'Y', Text: "/" } or { Kind: 'Y', Text: "$" } or { Kind: 'Y', Text: "|" })
+                {
+                    // The rest of the line is the new delimiter, whatever it is. The next line starts a statement.
+                    SkipLine(source);
+                    statementFirst = string.Empty;
+                    expectDatabaseName = false;
+                    Push(new Token('Y', ";"));
+                    continue;
+                }
+
                 if (prev is null or { Kind: 'Y', Text: ";" } or { Kind: 'Y', Text: "/" } or { Kind: 'Y', Text: "$" })
                 {
                     if (word.Equals("SOURCE", StringComparison.OrdinalIgnoreCase) || word.Equals("CONNECT", StringComparison.OrdinalIgnoreCase)
@@ -195,7 +237,16 @@ internal static class MySqlDumpScope
                 {
                     var qualifierFollows = prev2 is { Kind: 'W' } k && QualifierKeywords.Contains(k.Text);
                     var listFollows = prev2 is { Kind: 'Y', Text: "," } && ListStatements.Contains(statementFirst);
-                    if (qualifierFollows || listFollows) databases.Add(p.Text);
+                    if (qualifierFollows && prev2 is { Kind: 'W' } on && on.Text.Equals("ON", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // "ON a.id = b.id" (join/trigger condition) vs "ON db.table": decided by what follows the object.
+                        pendingOn = p.Text;
+                        pendingOnStage = 1;
+                    }
+                    else if (qualifierFollows || listFollows)
+                    {
+                        databases.Add(p.Text);
+                    }
                 }
             }
 
@@ -203,6 +254,7 @@ internal static class MySqlDumpScope
             Push(new Token('Y', c.ToString()));
         }
 
+        if (pendingOn is not null && pendingOnStage > 0) databases.Add(pendingOn);
         return new Result(unknown ? [] : [.. databases], unknown);
 
         void HandleName(Token token)
