@@ -32,6 +32,8 @@ public static class ServiceCollectionExtensions
                 AllowAutoRedirect = false, UseCookies = false
             });
         services.AddHostedService<Diagnostics.InstallationReportingWorker>();
+        // Yarım kalmış bileşen güncellemesini açılışta geri alır ya da açıkça raporlar.
+        services.AddHostedService<Bootstrap.ComponentSwapRecoveryWorker>();
         services.AddHttpClient("AdaPanel.LocalHealth")
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {

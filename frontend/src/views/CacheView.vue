@@ -134,6 +134,7 @@ import { useI18n } from "vue-i18n";
 import { getCacheStatus, startMemcached, startRedis, stopMemcached, stopRedis, type CacheMetrics, type CacheRuntime, type CacheStatus } from "../api/cache";
 import { redisReadDelta, redisClientsState } from "../utils/redisUsage";
 import { useConfirm } from "../components/ConfirmDialog.vue";
+import { loadRemovalDialogExtras } from "../utils/componentRemoval";
 import { extractApiMessage } from "../stores/auth";
 import { useSoftwareStore } from "../stores/software";
 import { useSubscriptionGate } from "../composables/useSubscriptionGate";
@@ -261,16 +262,22 @@ async function remove(componentId: string) {
   }
 
   // Yüksek riskli onay: bileşen kaldırma → bileşen adı yazılmadan devam edilemez.
+  // Redis verisi KORUNUR; veriyi silmek ayrı, varsayılanı kapalı bir onay kutusudur.
+  const extras = await loadRemovalDialogExtras(t, componentId, displayName);
+  impact.push(...extras.impact);
   await confirm({
     title: t("panel.confirm.removeComponentTitle", { name: displayName }),
     message: t("panel.cache.confirmRemove"),
     impact,
+    ...(extras.checkbox ? { checkbox: extras.checkbox } : {}),
     requireText: displayName,
     confirmLabel: t("panel.confirm.remove"),
     busyLabel: t("panel.confirm.removing"),
     action: async () => {
       if (!canMutate() || version !== statusVersion) return;
-      await mutate(componentId, "remove", () => softwareStore.removeComponent(componentId), "panel.cache.removedMessage", item => !item.isInstalled);
+      await mutate(componentId, "remove", () => extras.checkbox?.value === true
+        ? softwareStore.removeComponent(componentId, { deleteData: true, confirmName: extras.confirmationName })
+        : softwareStore.removeComponent(componentId), "panel.cache.removedMessage", item => !item.isInstalled);
     },
   });
 }

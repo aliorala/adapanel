@@ -44,9 +44,19 @@ public interface IComponentBootstrapper
     /// görüyordu — bileşen listeden kayboluyor ama disk ve servis sunucuda duruyordu, üstelik
     /// panel onu artık bilmediği için yeniden kurmak da bozuk duruma düşüyordu.
     /// </remarks>
+    /// <param name="options">
+    /// null ya da <c>DeleteData=false</c>: VERİ KORUNUR (varsayılan). Veriyi silmek için
+    /// <see cref="ComponentRemovalOptions.DeleteData"/> + bileşen adı onayı gerekir; onay burada denetlenir.
+    /// </param>
     Task<IReadOnlyCollection<string>> RemoveAsync(
         string componentId,
         Guid? actorUserId,
         string? ipAddress,
+        CancellationToken cancellationToken = default,
+        ComponentRemovalOptions? options = null);
+
+    /// <summary>Kaldırmadan önce: verinin nerede kalacağı ve onay için yazılacak ad. Hiçbir şeyi değiştirmez.</summary>
+    Task<ComponentRemovalImpactDto> GetRemovalImpactAsync(
+        string componentId,
         CancellationToken cancellationToken = default);
 }

@@ -1,4 +1,5 @@
 using AdaPanel.Api.Extensions;
+using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Components;
 using AdaPanel.Core.Dtos.RunningJobs;
@@ -15,7 +16,9 @@ public sealed class SoftwareController(
     IComponentBootstrapper componentBootstrapper,
     IOperationProgressService operationProgress,
     IRunningJobService runningJobs,
-    IPhpService phpService) : ControllerBase
+    IPhpService phpService,
+    IDatabaseOwnershipService databaseOwnership,
+    IMailService mailService) : ControllerBase
 {
     /// <summary>
     /// Bu sunucuda ŞU AN süren bileşen kurulumu + panel yeniden başladığı için yarıda kalmış olanı.
@@ -132,12 +135,70 @@ public sealed class SoftwareController(
         }
     }
 
-    [HttpDelete("{componentId}")]
-    public async Task<ActionResult<ApiResponse<object>>> RemoveAsync(string componentId)
+    /// <summary>
+    /// Kaldırma penceresi için etki: veri nerede KALIR, hangi veritabanı/posta alanlarının hizmeti DURUR.
+    /// Hiçbir şeyi değiştirmez.
+    /// </summary>
+    [HttpGet("{componentId}/removal-impact")]
+    public async Task<ActionResult<ApiResponse<ComponentRemovalImpactDto>>> GetRemovalImpactAsync(
+        string componentId, CancellationToken cancellationToken)
     {
+        var impact = await componentBootstrapper.GetRemovalImpactAsync(componentId, cancellationToken);
+        await FillAffectedResourcesAsync(impact, cancellationToken);
+        return Ok(ApiResponse<ComponentRemovalImpactDto>.Ok(impact));
+    }
+
+    private async Task FillAffectedResourcesAsync(ComponentRemovalImpactDto impact, CancellationToken cancellationToken)
+    {
+        var engine = impact.ComponentId.ToLowerInvariant() switch
+        {
+            "mariadb-11" => "mariadb",
+            "mysql-8" => "mysql",
+            "postgresql-16" => "postgresql",
+            _ => string.Empty
+        };
+        try
+        {
+            if (engine.Length > 0)
+            {
+                impact.AffectedDatabases = (await databaseOwnership.GetAllAsync(cancellationToken))
+                    .Where(entry => DatabaseResourceIdentity.NormalizeEngine(entry.Engine) == engine)
+                    .Select(entry => string.IsNullOrWhiteSpace(entry.SiteName)
+                        ? entry.DatabaseName
+                        : $"{entry.DatabaseName} ({entry.SiteName})")
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+            else if (impact.DataKind == "mail")
+            {
+                var workspace = await mailService.GetWorkspaceAsync(null, cancellationToken);
+                impact.AffectedMailDomains = workspace.Domains
+                    .Select(domain => domain.Name)
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // Liste ölçülemedi: boş liste "etkilenen yok" DEMEZ; arayüz bunu açıkça söyler.
+            impact.AffectedMeasured = false;
+        }
+    }
+
+    [HttpDelete("{componentId}")]
+    public async Task<ActionResult<ApiResponse<object>>> RemoveAsync(
+        string componentId,
+        [FromQuery] bool deleteData = false,
+        [FromQuery] string? confirmName = null)
+    {
+        var removalOptions = new ComponentRemovalOptions { DeleteData = deleteData, ConfirmationName = confirmName };
+        // Veri yolları SİLMEDEN ÖNCE ölçülür: yanıt, verinin nerede KALDIĞINI (ya da silindiğini) söyler.
+        var isPhp = componentId.StartsWith("php-", StringComparison.OrdinalIgnoreCase);
+        var impact = isPhp ? null : await componentBootstrapper.GetRemovalImpactAsync(componentId, CancellationToken.None);
+        var wantedDeletion = impact is { HoldsData: true } && deleteData;
         // PHP sürümleri kullanan siteleri korumalı yoldan kaldırılır (PhpController ile aynı kural):
         // bu genel uç, "sürüm kullanımdaysa reddet" denetimini atlamasın.
-        var temizlenemeyenler = componentId.StartsWith("php-", StringComparison.OrdinalIgnoreCase)
+        var temizlenemeyenler = isPhp
             ? await phpService.RemoveVersionAsync(
                 componentId,
                 User.GetRequiredUserId(),
@@ -147,14 +208,22 @@ public sealed class SoftwareController(
                 componentId,
                 User.GetRequiredUserId(),
                 HttpContext.Connection.RemoteIpAddress?.ToString(),
-                CancellationToken.None);
+                CancellationToken.None,
+                removalOptions);
+
+        // Veri silinemediyse (kilit, kalan yedek kopya) ya da hâlâ diskteyse "silindi" DENMEZ.
+        var after = isPhp ? null : await componentBootstrapper.GetRemovalImpactAsync(componentId, CancellationToken.None);
+        var dataDeleted = wantedDeletion && temizlenemeyenler.Count == 0 && after is { DataPaths.Count: 0 };
+        var keptPaths = dataDeleted ? Array.Empty<string>() : after?.DataPaths.ToArray() ?? Array.Empty<string>();
 
         // KISMİ TEMİZLİK "tamamlandı" DEĞİLDİR. Servis durdurulamadıysa ya da dosyalar kilitliyse
         // kullanıcı bunu bilmeli: sunucuda kalan artığı ancak o temizleyebilir.
         return Ok(temizlenemeyenler.Count == 0
-            ? ApiResponse<object>.Ok(new { componentId }, "software.remove.completed")
+            ? ApiResponse<object>.Ok(
+                new { componentId, dataDeleted, dataPaths = keptPaths },
+                "software.remove.completed")
             : ApiResponse<object>.Ok(
-                new { componentId, warnings = temizlenemeyenler },
+                new { componentId, warnings = temizlenemeyenler, dataDeleted, dataPaths = keptPaths },
                 "software.remove.partial"));
     }
 }
