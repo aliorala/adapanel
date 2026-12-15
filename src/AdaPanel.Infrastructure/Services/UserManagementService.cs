@@ -718,6 +718,9 @@ public sealed class UserManagementService(
             }
         }
 
+        // "Kilit aç" bellekteki hesap deneme tavanını da temizler (madde 53); yalnız bu hesap, IP koruması kalır.
+        AccountAttemptThrottle.Reset(user.Id);
+
         var scope = user.Role == UserRole.Customer
             ? await customerScopeService.GetScopeAsync(user.Id, cancellationToken)
             : new CustomerScope([], 0, 0, 0, 0, 0);
@@ -1238,6 +1241,9 @@ public sealed class UserManagementService(
             PasswordPolicy.Ensure(request.Password);
 
             user.PasswordHash = passwordHasher.HashPassword(user, request.Password);
+            // Parola sıfırlandı: bu hesabın deneme sayacı da temizlenir (madde 53). Kayıt aşağıda yapılır;
+            // sayaç yalnız bellekte olduğundan erken temizlemek güvenlik açmaz, parola zaten değişti.
+            AccountAttemptThrottle.Reset(user.Id);
 
             // Parolayi BASKASI degistirdi: alt kullanicinin urettigi API anahtarlari da dusurulur.
             // Aksi halde erisimi kesilen kisi anahtariyla MCP uzerinden calismaya devam edebilirdi.
