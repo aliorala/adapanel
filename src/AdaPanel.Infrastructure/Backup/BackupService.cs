@@ -3413,7 +3413,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         UserName = user.UserName,
                         Password = $"Dr{Guid.NewGuid():N}aA1",
                         SiteName = user.SiteName,
-                        HomePath = user.HomePath
+                        HomePath = user.HomePath,
+                        KeepExistingPassword = true
                     }, cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
                     report.Add($"  FTP {user.UserName}: hazır — parolayı FTP ekranından sıfırlayın (parolalar yedeğe giremez).");
@@ -7527,7 +7528,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     UserName = hesap.UserName,
                     Password = $"Dr{Guid.NewGuid():N}aA1",
                     SiteName = hesap.SiteName,
-                    HomePath = hesap.HomePath
+                    HomePath = hesap.HomePath,
+                    KeepExistingPassword = true
                 }, cancellationToken);
 
                 warnings.Add(new BackupRestoreWarningDto

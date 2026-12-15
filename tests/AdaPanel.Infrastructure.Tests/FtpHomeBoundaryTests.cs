@@ -136,6 +136,19 @@ public sealed class FtpHomeBoundaryTests
     }
 
     [Fact]
+    public async Task Backup_restore_never_touches_a_working_accounts_password_but_new_accounts_get_one()
+    {
+        await using var existing = await Fixture.Create(role: "Administrator", existing: true);
+        await existing.RunRestore();
+        Assert.Empty(existing.PasswordCommands);
+        Assert.DoesNotContain("create", existing.Effects);
+
+        await using var fresh = await Fixture.Create(role: "Administrator", existing: false);
+        await fresh.RunRestore();
+        Assert.Contains("create", fresh.Effects);   // yeni hesap /add ile parolasını alır
+    }
+
+    [Fact]
     public async Task AnAdministratorMayStillChooseAnExplicitOrdinaryCustomDirectory()
     {
         await using var f = await Fixture.Create(role: "Administrator");
@@ -236,6 +249,7 @@ public sealed class FtpHomeBoundaryTests
         var error = await Assert.ThrowsAsync<AppException>(() => f.Run());
         Assert.Equal("ftp.acl_tree_too_large", error.MessageKey);   // madde 39: neden söylenir
         Assert.Equal(422, error.HttpStatusCode);
+        Assert.DoesNotContain("set-password", f.Effects);   // madde 39/7: sınır aşılınca eski parola yerinde kalır
         Assert.DoesNotContain(f.Effects, effect => effect is "grant" or "remove-grant");
         if (existing) Assert.DoesNotContain("remove-home", f.Effects);
         else Assert.Contains("delete", f.Effects);
@@ -350,6 +364,9 @@ public sealed class FtpHomeBoundaryTests
                 { UserName = UserName, SiteName = site.Name, HomePath = Home, Password = "FixturePassword123!" }, token ?? Token);
             return Assert.IsType<ApiResponse<FtpUserDto>>(Assert.IsType<OkObjectResult>(response.Result).Value).Data!;
         }
+        /// <summary>Yedek geri yükleme yolu: servisi doğrudan KeepExistingPassword ile çağırır.</summary>
+        internal Task<FtpUserDto> RunRestore() => Service.CreateFtpUserAsync(new CreateFtpUserRequest
+            { UserName = UserName, SiteName = site.Name, HomePath = Home, Password = "Dr-random-restore-1aA", KeepExistingPassword = true }, Token);
         internal async Task WaitForBoundary(Task action)
         {
             if (await Task.WhenAny(Entered.Task, action).WaitAsync(Token) == action)

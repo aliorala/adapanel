@@ -531,7 +531,7 @@ public sealed partial class FtpService(
         Func<SiteDto, CancellationToken, Task>? beforeMutation, CancellationToken cancellationToken)
     {
         request = new CreateFtpUserRequest { UserName = request.UserName, Password = request.Password,
-            SiteName = request.SiteName, HomePath = request.HomePath };
+            SiteName = request.SiteName, HomePath = request.HomePath, KeepExistingPassword = request.KeepExistingPassword };
         var userName = NormalizeUserName(request.UserName);
         if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Trim().Length < 8)
         {
@@ -615,19 +615,7 @@ public sealed partial class FtpService(
 
             hesabiBuCagriActi = true;
         }
-        else
-        {
-            // HESAP ZATEN VAR (kendi kaydı: ad iddiası yukarıda doğrulandı, panel dışı/başkasının hesabı buraya gelmez).
-            // "Yeniden oluştur" yeni parolayı UYGULAMALIYDI; eskiden `net user /add` atlanınca istenen parola hiç
-            // yazılmıyor ve yanıt "oluşturuldu" diyordu (madde 38). Parola `net user <ad> <parola>` ile ayarlanır;
-            // başarısızlık sessiz kalmaz. Geri alma bu hesabı silmez (hesabiBuCagriActi=false).
-            await Approve(cancellationToken);
-            var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
-            if (!passwordResult.Success)
-            {
-                throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
-            }
-        }
+        var parolaSonradanUygulanacak = !hesabiBuCagriActi && !request.KeepExistingPassword;
 
         // Hesap AÇILDIĞI ANDA parola süresi kapatılır: aksi hâlde makinenin MaxPasswordAge'i
         // (varsayılan 42 gün) hesaba işler ve FTP kırk iki gün sonra sessizce ölür.
@@ -707,6 +695,16 @@ public sealed partial class FtpService(
                     return liste.ToArray();
                 },
                 Approve, cancellationToken);
+            // VAR OLAN HESABIN YENİ PAROLASI EN SON ADIMDIR (madde 38/39): izin/ana dizin/kayıt adımlarından biri
+            // başarısız olursa eski parola yerinde kalır. Yedekten geri yükleme (KeepExistingPassword) parolaya dokunmaz.
+            if (parolaSonradanUygulanacak)
+            {
+                await Approve(cancellationToken);
+                var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
+                if (!passwordResult.Success)
+                    throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
+            }
+
             return new FtpUserDto
             {
                 UserName = record.UserName,
