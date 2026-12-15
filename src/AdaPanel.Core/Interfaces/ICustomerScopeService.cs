@@ -24,6 +24,12 @@ public sealed record CustomerScope(
     DateTime? SuspendedAtUtc = null,
     string SuspendReason = "")
 {
+    /// <summary>
+    /// Limitlerin kaynağı PLAN mı? Plan bağı VAR ve plan hâlâ duruyor (silinmiş planın son değerleri
+    /// kayıttadır ve düzenlenebilir). Sunucu (kullanıcı güncelleme) ve ekran aynı soruyu buradan sorar.
+    /// </summary>
+    public bool IsPlanManaged => PlanId.Length > 0 && PlanName.Length > 0;
+
     /// <summary>Abonelik şu an askıda mı (askı, giriş engelinden AYRI bir durumdur).</summary>
     public bool IsSuspended => SuspendedAtUtc is not null;
 

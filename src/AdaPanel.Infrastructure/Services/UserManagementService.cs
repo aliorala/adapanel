@@ -33,7 +33,8 @@ public sealed class UserManagementService(
     IServerOwnerService serverOwnerService,
     IResellerQuotaService resellerQuotas,
     ILicenseService? licenseService = null,
-    SubscriptionResourceSuspender? resourceSuspender = null) : IUserManagementService
+    SubscriptionResourceSuspender? resourceSuspender = null,
+    IServicePlanService? servicePlans = null) : IUserManagementService
 {
     /// <summary>
     /// Kullanıcı satırı + denetim kaydı TEK İŞLEMDE (G4 bakiyesi).
@@ -169,11 +170,37 @@ public sealed class UserManagementService(
             parentUserId = requestedParent;
         }
 
+        // PLAN BAĞI: plan seçildiyse limitlerin kaynağı plandır. Plan, kullanıcı satırı yazılmadan ÖNCE
+        // çözülür (olmayan/başkasının planı burada reddedilir; yarım müşteri kalmaz).
+        var requestedPlanId = (request.PlanId ?? string.Empty).Trim();
+        ServicePlanDto? plan = null;
+        if (requestedPlanId.Length > 0)
+        {
+            if (role != UserRole.Customer || parentUserId is not null)
+            {
+                throw new AppException("users.plan_not_applicable", 400, 400);
+            }
+
+            plan = await ResolvePlanAsync(requestedPlanId, actorIsReseller ? actorUserId : null, cancellationToken);
+        }
+
+        var maxSites = plan?.MaxSites ?? request.MaxSites;
+        var maxDiskMb = plan?.MaxDiskMb ?? request.MaxDiskMb;
+        var maxDatabases = plan?.MaxDatabases ?? request.MaxDatabases;
+        var maxMailboxes = plan?.MaxMailboxes ?? request.MaxMailboxes;
+        var maxScheduledTasks = plan?.MaxScheduledTasks ?? request.MaxScheduledTasks;
+
+        // DENETLE + YAZ TEK KİLİTTE (bayi başına): eşzamanlı iki müşteri oluşturma tavanın son payını
+        // birlikte alamaz. Pay, SetOwnerAsync ile görünür olana kadar tutulur.
+        using var tavanKilidi = actorIsReseller && role == UserRole.Customer && parentUserId is null
+            ? await ResellerQuotaGuard.EnterAsync(actorUserId, cancellationToken)
+            : null;
+
         if (parentUserId is null)
         {
-            await ValidateScopeAsync(role, request.AssignedSites, request.MaxSites,
+            await ValidateScopeAsync(role, request.AssignedSites, maxSites,
                 actorIsReseller ? actorUserId : null, cancellationToken);
-            await EnsureResellerQuotaAsync(actorIsReseller, role, actorUserId, Guid.Empty, request.MaxSites, request.MaxDiskMb, cancellationToken);
+            await EnsureResellerQuotaAsync(actorIsReseller, role, actorUserId, Guid.Empty, maxSites, maxDiskMb, cancellationToken);
         }
 
         // M4: YENİ abonelik (müşteri) lisans kapısından geçer. "Kısıtlı" durumda ya da SKU'nun
@@ -217,10 +244,18 @@ public sealed class UserManagementService(
         }
         else
         {
-            scope = await ApplyScopeAsync(user, request.AssignedSites, request.MaxSites, request.MaxDiskMb, request.MaxDatabases, request.MaxMailboxes, request.MaxScheduledTasks, cancellationToken);
+            scope = await ApplyScopeAsync(user, request.AssignedSites, maxSites, maxDiskMb, maxDatabases, maxMailboxes, maxScheduledTasks, cancellationToken);
             if (role == UserRole.Customer)
             {
                 await customerScopeService.SetOwnerAsync(user.Id, ownerId, cancellationToken);
+            }
+
+            if (plan is not null)
+            {
+                // Plan BAĞI kurulur: FTP, aylık trafik, geçerlilik süresi kayda yazılır; günlük yedek
+                // sınırı ve ileride plana yapılan değişiklikler bağ üzerinden okunur.
+                await customerScopeService.SetPlanAsync(user.Id, plan.Id, cancellationToken);
+                scope = await customerScopeService.GetScopeAsync(user.Id, cancellationToken);
             }
         }
 
@@ -228,6 +263,8 @@ public sealed class UserManagementService(
         {
             await atomic.CommitAsync(cancellationToken);
         }
+
+        tavanKilidi?.Dispose();
 
         if (request.SendWelcomeEmail)
         {
@@ -377,8 +414,30 @@ public sealed class UserManagementService(
         var existingParent = newRole == UserRole.Customer
             ? await customerScopeService.GetParentSubscriptionAsync(user.Id, cancellationToken)
             : null;
+        // Denetle + yaz tek kilitte (bayi başına); pay SetOwnerAsync/ApplyScopeAsync ile yazılana kadar tutulur.
+        using var tavanKilidi = actorIsReseller && newRole == UserRole.Customer && existingParent is null
+            ? await ResellerQuotaGuard.EnterAsync(actorUserId, cancellationToken)
+            : null;
+
         if (existingParent is null)
         {
+            // PLANA BAĞLI müşterinin limitlerinin kaynağı plandır. Formdaki değer farklıysa kayıt YAZILMAZ:
+            // eskiden değer kayda yazılıyor ama okuma planı öncelediği için hiçbir etkisi olmuyor, ekran
+            // yine de "kaydedildi" diyordu.
+            if (newRole == UserRole.Customer && user.Role == UserRole.Customer)
+            {
+                var mevcutKapsam = await customerScopeService.GetScopeAsync(userId, cancellationToken);
+                if (mevcutKapsam.IsPlanManaged &&
+                    (request.MaxSites != mevcutKapsam.MaxSites ||
+                     request.MaxDiskMb != mevcutKapsam.MaxDiskMb ||
+                     request.MaxDatabases != mevcutKapsam.MaxDatabases ||
+                     request.MaxMailboxes != mevcutKapsam.MaxMailboxes ||
+                     request.MaxScheduledTasks != mevcutKapsam.MaxScheduledTasks))
+                {
+                    throw new AppException("users.limits_plan_managed", 409, 409, mevcutKapsam.PlanName);
+                }
+            }
+
             await ValidateScopeAsync(newRole, request.AssignedSites, request.MaxSites,
                 actorIsReseller ? actorUserId : null, cancellationToken);
             await EnsureResellerQuotaAsync(actorIsReseller, newRole, actorUserId, userId, request.MaxSites, request.MaxDiskMb, cancellationToken);
@@ -458,6 +517,8 @@ public sealed class UserManagementService(
             {
                 await atomic.CommitAsync(cancellationToken);
             }
+
+            tavanKilidi?.Dispose();
         }
         catch
         {
@@ -512,6 +573,29 @@ public sealed class UserManagementService(
     /// G13: bayi müşteri açarken/güncellerken yeni limitler bayinin tavanına sığmalı. Daha önce yalnız
     /// abonelik/plan ucu (SubscriptionsController) denetliyordu; kullanıcı ucu tavanı deliyordu.
     /// </summary>
+    /// <summary>
+    /// Müşteri oluştururken seçilen planı çözer. Olmayan plan 404; bayi başkasının planını kullanamaz (403)
+    /// — abonelik ucundaki (<c>SubscriptionsController.EnsurePlanUsableAsync</c>) kuralla aynı.
+    /// </summary>
+    private async Task<ServicePlanDto> ResolvePlanAsync(string planId, Guid? resellerId, CancellationToken cancellationToken)
+    {
+        if (servicePlans is null)
+        {
+            throw new InvalidOperationException("Service plan service is not available.");
+        }
+
+        var plan = await servicePlans.GetPlanAsync(planId, cancellationToken)
+            ?? throw new AppException("plans.not_found", 404, 404);
+
+        if (resellerId is { } bayi && plan.OwnerId.Length > 0 &&
+            !string.Equals(plan.OwnerId, bayi.ToString("N"), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new AppException("users.forbidden", 403, 403);
+        }
+
+        return plan;
+    }
+
     private async Task EnsureResellerQuotaAsync(bool actorIsReseller, UserRole role, Guid resellerId, Guid targetCustomerId,
         int maxSites, int maxDiskMb, CancellationToken cancellationToken)
     {
@@ -1349,6 +1433,8 @@ public sealed class UserManagementService(
             LockedUntilUtc = user.LockedUntilUtc > DateTime.UtcNow ? user.LockedUntilUtc : null,
             CreatedAtUtc = user.CreatedAtUtc,
             AssignedSites = scope.Sites.ToArray(),
+            PlanId = scope.IsPlanManaged ? scope.PlanId : string.Empty,
+            PlanName = scope.IsPlanManaged ? scope.PlanName : string.Empty,
             MaxSites = scope.MaxSites,
             MaxDiskMb = scope.MaxDiskMb,
             MaxDatabases = scope.MaxDatabases,

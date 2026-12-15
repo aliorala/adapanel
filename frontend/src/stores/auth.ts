@@ -80,6 +80,9 @@ export type ManagedUser = {
   maxDatabases: number;
   maxMailboxes: number;
   maxScheduledTasks: number;
+  /** Bağlı plan (yalnız plan hâlâ varsa dolu): doluysa limitlerin kaynağı plandır, kullanıcı ekranından değişmez. */
+  planId?: string;
+  planName?: string;
   parentUserId: string | null;
   parentName: string;
   diskUsageMb: number;
@@ -129,6 +132,8 @@ type CreateUserPayload = {
   maxDatabases: number;
   maxMailboxes: number;
   maxScheduledTasks: number;
+  /** Boş/yok = özel limitler. Doluysa plan bağlanır ve planın limitleri uygulanır. */
+  planId?: string | null;
   parentUserId?: string | null;
   sendWelcomeEmail: boolean;
 };

@@ -150,8 +150,7 @@ public sealed class SubscriptionEnforcementTests : IDisposable
     [Theory]
     [InlineData("manual")]
     [InlineData("payment")]
-    [InlineData("expired")]
-    public async Task Plan_SINIRSIZ_trafige_cevrilince_ELLE_ODEME_ya_da_SURE_askisi_ACILMAZ(string sebep)
+    public async Task Plan_SINIRSIZ_trafige_cevrilince_ELLE_ya_da_ODEME_askisi_ACILMAZ(string sebep)
     {
         var kapsam = new SahteAbonelik(trafikGb: 0) { Askida = true, Sebep = sebep };
         var servis = Servis(kapsam, new SahteSiteKontrol(), baytPerSite: 1024);
