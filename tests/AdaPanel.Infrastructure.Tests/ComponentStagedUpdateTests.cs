@@ -53,8 +53,15 @@ public sealed class ComponentStagedUpdateTests : IDisposable
             restore ?? (() => Task.CompletedTask),
             default);
 
-    private void AssertOldVersionAndDataBack()
+    /// <param name="journalKept">Dosyalar geri konduktan sonra servis geri gelip ölçülene kadar günlük "files-restored" evresinde KALIR.</param>
+    private void AssertOldVersionAndDataBack(bool journalKept = false)
     {
+        if (journalKept)
+        {
+            Assert.Contains("files-restored", File.ReadAllText(Assert.Single(Directory.GetFiles(Journals, "*.json"))));
+            ComponentSwap.CompleteRecovery(Journals, "redis");
+        }
+
         Assert.Equal("OLD binary", Read(Install, "bin/redis-server.exe"));
         Assert.Equal("customer cache data", Read(Install, "data/dump.rdb"));
         Assert.Equal("customer journal", Read(Install, "data/nested/appendonly.aof"));
@@ -176,7 +183,7 @@ public sealed class ComponentStagedUpdateTests : IDisposable
         var recovered = ComponentSwap.RecoverAll(Journals);
 
         Assert.Equal(ComponentSwap.RecoveryOutcome.RolledBack, Assert.Single(recovered).Outcome);
-        AssertOldVersionAndDataBack();
+        AssertOldVersionAndDataBack(journalKept: true);
     }
 
     [Fact]
@@ -192,7 +199,7 @@ public sealed class ComponentStagedUpdateTests : IDisposable
         Assert.Equal("software.update_rollback_failed", error.MessageKey);
         Assert.False(outcome.PreviousRunning);
         Assert.Contains("old service would not start", error.Details);
-        AssertOldVersionAndDataBack();
+        AssertOldVersionAndDataBack(journalKept: true);
     }
 
     [Fact]
@@ -225,7 +232,7 @@ public sealed class ComponentStagedUpdateTests : IDisposable
         var result = Assert.Single(results);
         Assert.Equal(ComponentSwap.RecoveryOutcome.RolledBack, result.Outcome);
         Assert.True(result.RuntimeNeedsRepair);
-        AssertOldVersionAndDataBack();
+        AssertOldVersionAndDataBack(journalKept: true);
     }
 
     [Fact]
