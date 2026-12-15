@@ -37,7 +37,8 @@ public sealed class WinAcmeSslService(
     IConcurrencyLock? concurrencyLock = null,
     IMailService? mailService = null,
     MailEnableWebmail? mailEnableWebmail = null,
-    IFtpService? ftpService = null) : ISslService
+    IFtpService? ftpService = null,
+    SslBindingRepairService? bindingRepair = null) : ISslService
 {
     private const string StatePath = "config/ssl.json";
     private const string WebAdministrationAssemblyPath = "%windir%\\System32\\inetsrv\\Microsoft.Web.Administration.dll";
@@ -498,6 +499,8 @@ public sealed class WinAcmeSslService(
                 UnverifiedCount = dogrulamaYok.Unmeasured,
                 BindingDriftCount = bagYok.Drift,
                 BindingsMeasured = bagYok.Measured,
+                // win-acme yok: yenileme gecmisi okunamaz, tasima adimi OLCULEMEDI (basari degil).
+                BindingUpdateMeasured = false,
                 MailSynchronizationPerformed = mailService is not null,
                 MailCertificate = mailResult
             };
@@ -542,6 +545,15 @@ public sealed class WinAcmeSslService(
                 "win-acme cikti eksik; sayim kismi olabilir. Ayrintilar icin win-acme gunluklerini inceleyin." }
                 .Where(reason => !string.IsNullOrWhiteSpace(reason)));
         }
+
+        // YENILEME SONRASI BAGLAMA TASIMA -- reconcile/olcumden ONCE, olcum yeni durumu gorsun.
+        // Eski panel surumlerinin kurdugu win-acme kayitlarinda kurulum eklentisi "None": yenileme
+        // basarili olur, yeni sertifika depoya girer, IIS baglamasi eski parmak izinde kalir.
+        var rebind = await RebindStaleBindingsAsync(wacs, beforeMutation, cancellationToken);
+        if (rebind.Failures.Length > 0)
+            failureReason = string.Join("\n", new[] { failureReason }.Concat(rebind.Failures).Where(reason => !string.IsNullOrWhiteSpace(reason)));
+        if (rebind.Lines.Length > 0)
+            diagnostics = string.Join("\n", new[] { diagnostics }.Concat(rebind.Lines).Where(line => !string.IsNullOrWhiteSpace(line)));
 
         // Check managed web renewal plans too: a clean process exit does not prove these
         // hosts are still scheduled or installed in the intended IIS site.
@@ -609,9 +621,46 @@ public sealed class WinAcmeSslService(
             UnverifiedCount = dogrulama.Unmeasured,
             BindingDriftCount = bag.Drift,
             BindingsMeasured = bag.Measured,
+            BindingsUpdatedCount = rebind.Updated.Length,
+            BindingUpdateFailedCount = rebind.FailedCount,
+            BindingUpdateMeasured = rebind.Measured,
+            BindingUpdates = rebind.Updated,
             MailSynchronizationPerformed = mailService is not null,
             MailCertificate = syncedMail
         };
+    }
+
+    private sealed record RebindOutcome(bool Measured, string[] Updated, int FailedCount, string[] Failures, string[] Lines);
+
+    /// <summary>
+    /// win-acme kayitlarinin gecmisinden (N = son basarili, E = onceki parmak izleri) eski sertifikada
+    /// kalmis IIS baglamalarini yeni sertifikaya tasir. Karar <see cref="SslRenewalRebind"/>'da, uygulama
+    /// <see cref="SslBindingRepairService.RebindAfterRenewalAsync"/>'da (ortak mutasyon + geri alma).
+    /// DURAKLATILMIS kayit da dahildir: sertifika win-acme tarafindan ZATEN yenilenmistir, burada yeni
+    /// sertifika alinmaz; ayni soyun eski parmak izinden yeniye gecis, win-acme kurulum adiminin yapacagi
+    /// isin aynisidir. Yetki/iptal (beforeMutation) yutulmaz.
+    /// </summary>
+    private async Task<RebindOutcome> RebindStaleBindingsAsync(string wacs, Func<CancellationToken, Task>? beforeMutation, CancellationToken token)
+    {
+        if (bindingRepair is null) return new(false, [], 0, [], []);
+        IReadOnlyList<SslRenewalRebind.RenewalHistory> histories;
+        try
+        {
+            histories = SslRenewalRebind.ReadHistories(await RenewalRecordsAsync(wacs, false, token), production: true);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger.LogWarning(error, "win-acme yenileme kayitlari okunamadi; baglama tasima olculemedi.");
+            return new(false, [], 0, ["Baglama yeniden baglama olculemedi: win-acme yenileme kayitlari okunamadi."], []);
+        }
+        var result = await bindingRepair.RebindAfterRenewalAsync(histories, beforeMutation, token);
+        var updated = result.Updated.Select(item =>
+            $"Baglama yeni sertifikaya tasindi: {item.SiteName} {item.Information} {item.OldThumbprint.ToLowerInvariant()} -> {item.NewThumbprint.ToLowerInvariant()} ({item.Store})").ToArray();
+        foreach (var line in updated) logger.LogWarning("{Line}", line);
+        foreach (var failure in result.Failures) logger.LogWarning("{Failure}", failure);
+        foreach (var note in result.Notes) logger.LogInformation("{Note}", note);
+        return new(result.Measured, updated, result.Failures.Count(f => !f.StartsWith("Baglama yeniden baglama olculemedi", StringComparison.Ordinal)),
+            result.Failures.ToArray(), updated.Concat(result.Failures).Concat(result.Notes).ToArray());
     }
 
     /// <summary>

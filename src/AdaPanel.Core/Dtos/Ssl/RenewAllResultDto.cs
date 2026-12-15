@@ -91,4 +91,22 @@ public sealed class RenewAllResultDto
 
     /// <summary>IIS bağ listesi bu turda OKUNABİLDİ mi. false ise bağ sayıları anlamsızdır.</summary>
     public bool BindingsMeasured { get; set; }
+
+    /// <summary>
+    /// Yenileme sonrası, eski sertifikada kalmış IIS HTTPS bağlamasından yeni sertifikaya TAŞINAN
+    /// bağlama sayısı (geri okumayla doğrulanmış).
+    /// </summary>
+    public int BindingsUpdatedCount { get; set; }
+
+    /// <summary>Taşınmaya çalışılıp BAŞARISIZ olan bağlama sayısı. Sıfırdan büyükse başarı denmez.</summary>
+    public int BindingUpdateFailedCount { get; set; }
+
+    /// <summary>
+    /// false = bağlama taşıma adımı ÖLÇÜLEMEDİ (win-acme yok, kayıtlar ya da IIS envanteri okunamadı).
+    /// "Taşınacak bağlama yok" DEMEK DEĞİLDİR.
+    /// </summary>
+    public bool BindingUpdateMeasured { get; set; }
+
+    /// <summary>Denetim satırları: taşınan her bağlama için site, bağlama, eski ve yeni parmak izi.</summary>
+    public string[] BindingUpdates { get; set; } = [];
 }

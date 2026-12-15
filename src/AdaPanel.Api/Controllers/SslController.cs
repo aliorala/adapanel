@@ -256,7 +256,9 @@ public sealed class SslController(
             "ssl:*",
             $"Tum sertifikalar icin yenileme calistirildi. Olculdu={result.Measured}, " +
             $"yenilenen={result.RenewedCount}, dogrulanan={result.VerifiedCount}, " +
-            $"depoda-yok={result.MissingFromStoreCount}, dogrulanamayan={result.UnverifiedCount}" +
+            $"depoda-yok={result.MissingFromStoreCount}, dogrulanamayan={result.UnverifiedCount}, " +
+            $"baglama-tasinan={result.BindingsUpdatedCount}, baglama-tasima-hatasi={result.BindingUpdateFailedCount}" +
+            (result.BindingUpdates.Length == 0 ? "" : ". " + string.Join(" | ", result.BindingUpdates)) +
             (string.IsNullOrWhiteSpace(result.FailureReason) ? "." : $". Sebep: {result.FailureReason}"));
 
         return Ok(ApiResponse<RenewAllResultDto>.Ok(result, "ssl.renewed"));

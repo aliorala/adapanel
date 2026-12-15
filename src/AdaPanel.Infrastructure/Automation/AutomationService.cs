@@ -882,7 +882,8 @@ public sealed class AutomationService(
             // gorunur, gercekte hicbir sertifika yenilenmez ve bu ancak 90 gun sonra tum siteler
             // ayni anda dustugunde anlasilir.
             var verificationIncomplete = !result.BindingsMeasured || result.MissingFromStoreCount > 0 ||
-                result.UnverifiedCount > 0 || result.BindingDriftCount > 0 || !string.IsNullOrWhiteSpace(result.FailureReason);
+                result.UnverifiedCount > 0 || result.BindingDriftCount > 0 || result.BindingUpdateFailedCount > 0
+                || !string.IsNullOrWhiteSpace(result.FailureReason);
             state.LastSslStatus = !result.Measured ? "failed" : verificationIncomplete ? "completed_with_errors" : "completed";
             state.LastSslDetails = result.Measured
                 ? $"{result.RenewedCount} sertifika yenilendi.{mailSync}"
@@ -892,6 +893,10 @@ public sealed class AutomationService(
                 state.LastSslDetails += $"\nCertificate verification: verified={result.VerifiedCount}; " +
                     $"missing={result.MissingFromStoreCount}; unverified={result.UnverifiedCount}; " +
                     $"binding-drift={result.BindingDriftCount}; bindings-measured={(result.BindingsMeasured ? "true" : "false")}.";
+                state.LastSslDetails += $"\nBinding update: updated={result.BindingsUpdatedCount}; " +
+                    $"failed={result.BindingUpdateFailedCount}; measured={(result.BindingUpdateMeasured ? "true" : "false")}.";
+                // Denetim izi: otomatik tasinan her baglamanin eski ve yeni parmak izi gorunur.
+                foreach (var line in result.BindingUpdates) state.LastSslDetails += "\n" + line;
                 if (!string.IsNullOrWhiteSpace(result.FailureReason))
                     state.LastSslDetails += "\n" + SecretRedactor.Redact(result.FailureReason);
             }

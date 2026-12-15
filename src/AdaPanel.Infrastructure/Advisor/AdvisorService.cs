@@ -130,6 +130,9 @@ public sealed class AdvisorService(
                         Id = $"ssl-binding-drift:{SslStateReconciler.Key(cert)}",
                         Severity = "critical",
                         TitleKey = "advisor.ssl.bindingDrift",
+                        // Uyari IIS'teki baglamayi olcer; ziyaretcinin gordugunu degil (onde ayri bir
+                        // vekil/Nginx genel TLS'i sunuyor olabilir). Onem derecesi degismez.
+                        DetailKey = "advisor.ssl.bindingDrift.detail",
                         Detail = bagAyrinti,
                         ActionSection = "sites",
                         SslRepair = new(cert.SiteName, cert.HostName, cert.Port > 0 ? cert.Port : 443)
