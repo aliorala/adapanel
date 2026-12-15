@@ -130,6 +130,48 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         Assert.True(kapsam.Askida);
     }
 
+    [Fact]
+    public async Task Plan_SINIRSIZ_trafige_cevrilince_trafik_askisi_ACILIR()
+    {
+        // Trafik kotasi yuzunden askidaki abonelik; plan sonradan sinirsiz trafige (0) cevrildi.
+        // Eskiden kota 0 iken trafik dali hic calismiyordu: acacak kural kalmiyor, abonelik
+        // artik var olmayan bir sinir yuzunden sonsuza dek kapali kaliyordu.
+        var kapsam = new SahteAbonelik(trafikGb: 0) { Askida = true, Sebep = "traffic" };
+        var siteler = new SahteSiteKontrol();
+        var servis = Servis(kapsam, siteler, baytPerSite: 500L * 1024 * 1024 * 1024);
+
+        var degisim = Assert.Single(await servis.EnforceAllAsync());
+        Assert.Equal("resumed", degisim.Action);
+        Assert.Equal("traffic", degisim.Reason);
+        Assert.False(kapsam.Askida);
+        Assert.Contains("ornek-site", siteler.Baslatilanlar);
+    }
+
+    [Theory]
+    [InlineData("manual")]
+    [InlineData("payment")]
+    [InlineData("expired")]
+    public async Task Plan_SINIRSIZ_trafige_cevrilince_ELLE_ODEME_ya_da_SURE_askisi_ACILMAZ(string sebep)
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 0) { Askida = true, Sebep = sebep };
+        var servis = Servis(kapsam, new SahteSiteKontrol(), baytPerSite: 1024);
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.True(kapsam.Askida);
+        Assert.Equal(sebep, kapsam.Sebep);
+    }
+
+    [Fact]
+    public async Task Trafik_askisi_sinirsizda_acilir_ama_SURESI_DOLMUSSA_acilmaz()
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 0, bitis: DateTime.UtcNow.AddDays(-2)) { Askida = true, Sebep = "traffic" };
+        var servis = Servis(kapsam, new SahteSiteKontrol(), baytPerSite: 0);
+
+        Assert.True(kapsam.Askida);
+        var degisenler = await servis.EnforceAllAsync();
+        Assert.DoesNotContain(degisenler, degisim => degisim.Action == "resumed");
+    }
+
     /// <summary>
     /// ABONELİK EKRANI, DİSK SAYISININ EKSİK OLABİLECEĞİNİ SÖYLER — sayıyı tam gibi göstermez.
     /// </summary>
