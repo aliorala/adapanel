@@ -3,6 +3,7 @@ using AdaPanel.Core.Common;
 using AdaPanel.Core.Interfaces;
 using AdaPanel.Infrastructure.Files;
 using AdaPanel.Infrastructure.Support;
+using Microsoft.Extensions.Logging;
 
 namespace AdaPanel.Infrastructure.Security;
 
@@ -14,7 +15,8 @@ public sealed class CustomerScopeService(
     JsonFileStore fileStore,
     IServicePlanService servicePlans,
     IResellerQuotaService resellerQuotas,
-    IIisSiteService iisSiteService) : ICustomerScopeService
+    IIisSiteService iisSiteService,
+    Microsoft.Extensions.Logging.ILogger<CustomerScopeService>? logger = null) : ICustomerScopeService
 {
     private const string StatePath = "config/customer-scopes.json";
 
@@ -749,6 +751,9 @@ public sealed class CustomerScopeService(
         // Sahipsiz (yönetici sitesi) saymak kota ve yalıtım denetimlerini ATLATIRDI; yanlış kiracıyı
         // seçmek başkasının kotasını harcatırdı. Erişimi KAPATAN taraf seçilir: çağıran hata alır
         // (409, görünür) ve yönetici siteyi tek kapsama indirir.
+        logger?.LogWarning(
+            "Site sahibi belirsiz ({Site}): site {Count} ilgisiz hesabın kapsamında. Kiracı işlemleri durduruldu; yönetici siteyi tek hesaba atamalı.",
+            name, yapraklar.Count);
         throw new AppException("sites.owner_ambiguous", 409, 409, name);
     }
 

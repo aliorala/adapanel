@@ -7,6 +7,8 @@ using AdaPanel.Infrastructure.Audit;
 using AdaPanel.Infrastructure.Subscriptions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AdaPanel.Api.Controllers;
 
@@ -93,8 +95,15 @@ public sealed class ServicePlansController(
         // bozulmaz. Denetle + yaz aynı kilitte (bayi başına): eşzamanlı iki istek tavanı birlikte aşamaz.
         using var tavanKilidi = await ResellerQuotaGuard.EnterAllAsync(
             await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken), cancellationToken);
-        await ResellerQuotaGuard.EnsurePlanChangeFitsAsync(
-            resellerQuotas, customerScopes, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
+        if (User.IsInRole("Administrator"))
+        {
+            await EnsureAdminPlanChangeFitsAsync(id, request, cancellationToken);
+        }
+        else
+        {
+            await ResellerQuotaGuard.EnsurePlanChangeFitsAsync(
+                resellerQuotas, customerScopes, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
+        }
 
         // ÖNCEKİ değerler değişiklikten ÖNCE okunur: plan kaydı yalnız son hâli tutar, "neydi"
         // bilgisi güncellemeden sonra hiçbir yerde kalmaz. Faturalama uyuşmazlığının cevabı tam
@@ -134,6 +143,34 @@ public sealed class ServicePlansController(
             PlanSahibi(silinen));
 
         return Ok(ApiResponse<object>.Ok(new { }, "plans.deleted"));
+    }
+
+    /// <summary>
+    /// YÖNETİCİ plan büyütürken takılırsa hangi bayinin hangi sınırının aşıldığı yöneticiye söylenir
+    /// (bayiye yazılmış "yöneticinizden isteyin" metni yerine). Bayi adı yalnız yöneticiye gider; bayi/kiracı
+    /// bu yoldan geçmez.
+    /// </summary>
+    private async Task EnsureAdminPlanChangeFitsAsync(string id, ServicePlanRequest request, CancellationToken cancellationToken)
+    {
+        foreach (var bayi in await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken))
+        {
+            try
+            {
+                await ResellerQuotaGuard.EnsurePlanChangeFitsForAsync(
+                    resellerQuotas, customerScopes, bayi, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
+            }
+            catch (AppException exception) when (exception.MessageKey is "reseller.site_quota_exceeded" or "reseller.disk_quota_exceeded")
+            {
+                var site = exception.MessageKey == "reseller.site_quota_exceeded";
+                var tavan = await resellerQuotas.GetQuotaAsync(bayi, cancellationToken);
+                var ad = HttpContext.RequestServices?.GetService<AdaPanel.Data.Persistence.AdaPanelDbContext>() is { } db
+                    ? await db.Users.Where(user => user.Id == bayi).Select(user => user.UserName).FirstOrDefaultAsync(cancellationToken)
+                    : null;
+                throw new AppException(
+                    "plans.exceeds_reseller_quota", 409, 409,
+                    $"reseller: {ad ?? "?"} ({bayi:N}); limit: {(site ? $"sites {tavan?.MaxSites}" : $"disk {tavan?.MaxDiskMb} MB")}");
+            }
+        }
     }
 
     /// <summary>

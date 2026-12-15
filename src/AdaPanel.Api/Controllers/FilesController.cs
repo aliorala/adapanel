@@ -764,6 +764,6 @@ public sealed class FilesController(
             return null;
         }
 
-        return await customerScopes.GetSiteOwnerUserIdAsync(segments[1], cancellationToken);
+        return await CustomerAccess.ResolveSiteOwnerForActorAsync(customerScopes, User, segments[1], cancellationToken);
     }
 }

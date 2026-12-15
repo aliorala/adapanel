@@ -136,18 +136,31 @@ public static class ResellerQuotaGuard
     {
         foreach (var bayi in await ResellersUsingPlanAsync(scopes, planId, cancellationToken))
         {
-            var degisiklikler = new List<AllocationChange>();
-            foreach (var musteriId in await scopes.GetOwnedUserIdsAsync(bayi, cancellationToken))
-            {
-                var kapsam = await scopes.GetScopeAsync(musteriId, cancellationToken);
-                if (string.Equals(kapsam.PlanId, planId, StringComparison.OrdinalIgnoreCase))
-                {
-                    degisiklikler.Add(new AllocationChange(musteriId, newMaxSites, newMaxDiskMb));
-                }
-            }
-
-            await EnsureChangesFitAsync(quotas, scopes, bayi, degisiklikler, 0, cancellationToken);
+            await EnsurePlanChangeFitsForAsync(quotas, scopes, bayi, planId, newMaxSites, newMaxDiskMb, cancellationToken);
         }
+    }
+
+    /// <summary>Plan değişikliğinin TEK bir bayinin tavanına etkisi (yönetici ekranı hangi bayide takıldığını bilsin diye ayrı).</summary>
+    public static async Task EnsurePlanChangeFitsForAsync(
+        IResellerQuotaService quotas,
+        ICustomerScopeService scopes,
+        Guid resellerId,
+        string planId,
+        int newMaxSites,
+        int newMaxDiskMb,
+        CancellationToken cancellationToken = default)
+    {
+        var degisiklikler = new List<AllocationChange>();
+        foreach (var musteriId in await scopes.GetOwnedUserIdsAsync(resellerId, cancellationToken))
+        {
+            var kapsam = await scopes.GetScopeAsync(musteriId, cancellationToken);
+            if (string.Equals(kapsam.PlanId, planId, StringComparison.OrdinalIgnoreCase))
+            {
+                degisiklikler.Add(new AllocationChange(musteriId, newMaxSites, newMaxDiskMb));
+            }
+        }
+
+        await EnsureChangesFitAsync(quotas, scopes, resellerId, degisiklikler, 0, cancellationToken);
     }
 
     /// <summary>Verilen plana bağlı müşterilerin sahibi olan bayiler.</summary>

@@ -1759,7 +1759,18 @@ public sealed partial class BackupService(
         string siteName, BackupSiteRequest request, CancellationToken cancellationToken)
     {
         if (customerScopes is null) return string.Empty;
-        var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        Guid? owner;
+        try
+        {
+            owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
+        {
+            // Sahip belirsiz: arşiv kimseye etiketlenmez (yalnız yönetici görür); kiracıya AÇILMAZ ve sessiz değil.
+            logger?.LogWarning("Site sahibi belirsiz, yedek arşivi sahipsiz yazıldı (yalnız yönetici görür): {Site}", siteName);
+            return string.Empty;
+        }
+
         if (owner is null || owner == Guid.Empty) return string.Empty;
         var databases = (request.Databases ?? [])
             .Where(database => !string.IsNullOrWhiteSpace(database.Engine) && !string.IsNullOrWhiteSpace(database.DatabaseName))

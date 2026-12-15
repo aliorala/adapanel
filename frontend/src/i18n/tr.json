@@ -2045,6 +2045,7 @@
   "plans.updated": "Plan güncellendi.",
   "plans.deleted": "Plan silindi.",
   "plans.name_required": "Plan adı gerekli.",
+  "plans.exceeds_reseller_quota": "Plan değişikliği reddedildi: ona bağlı müşterilerin toplam payı bir bayinin tavanını aşıyor (bayi ve sınır aşağıda). Önce bayinin tavanını yükseltin ya da planı küçültün.",
   "plans.not_found": "Servis planı bulunamadı.",
   "users.plan_not_applicable": "Servis planı yalnızca bağımsız müşteri hesaplarına bağlanabilir.",
   "users.limits_plan_managed": "Bu müşteri bir servis planına bağlı: limitler plandan gelir ve buradan değiştirilemez. Limiti değiştirmek için planı düzenleyin ya da müşterinin Abonelik bölümünden plan bağını kaldırın.",
