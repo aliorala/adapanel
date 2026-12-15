@@ -1,3 +1,4 @@
+using AdaPanel.Core.Common;
 using System.Text.RegularExpressions;
 using AdaPanel.Core.Constants;
 using AdaPanel.Core.Dtos.Common;
@@ -64,6 +65,11 @@ public sealed partial class SetupService(
         if (!SecurePathPattern().IsMatch(secureEntryPath))
         {
             throw new InvalidOperationException("setup.invalid_secure_path");
+        }
+
+        if (SecureEntryPathRules.IsReserved(secureEntryPath))
+        {
+            throw new AppException("security.secure_path_reserved", 400, 400);
         }
 
         var adminUser = new PanelUser

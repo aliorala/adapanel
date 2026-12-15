@@ -3818,6 +3818,7 @@
   "ftp.site_configuration_failed": "IIS FTP sitesi veya kullanıcı izolasyonu yapılandırılamadı.",
   "ftp.feature_install_failed": "IIS FTP rolü (Web-Ftp-Server) otomatik kurulamadı. Sunucuya FTP rolünü kurup tekrar deneyin.",
   "security.configuration_failed": "Site güvenlik yapılandırması tamamlanamadı.",
+  "security.secure_path_reserved": "Bu ad panelin kendi yolları için ayrılmış (api, mcp, assets). Gizli giriş yolu olarak başka bir ad seçin.",
   "security.rate_limit_role_missing": "Hız sınırı yazılmadı: bu sunucuda IIS \"IP ve Etki Alanı Kısıtlamaları\" rolü (Web-IP-Security) kurulu değil. Yazılsaydı site 500.19 hatası verirdi. Rolü kurup tekrar deneyin.",
   "security.rate_limit_section_locked": "Hız sınırı yazılmadı: IIS'te bu bölüm (dynamicIpSecurity) site düzeyinde kilitli. Yazılsaydı site 500.19 hatası verirdi. Kilidi IIS Yöneticisi'nden (Yapılandırma Düzenleyicisi) açın ve tekrar deneyin.",
   "security.rate_limit_unmeasured": "Hız sınırı yazılmadı: IIS yapılandırması okunamadığı için bölümün yazılabilir olduğu doğrulanamadı.",

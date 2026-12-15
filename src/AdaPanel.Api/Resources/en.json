@@ -227,6 +227,7 @@
   "sites.defaults.partial": "Some site defaults could not be prepared.",
   "security.acl_failed": "The folder ACL could not be updated.",
   "security.configuration_failed": "The site security configuration could not be completed.",
+  "security.secure_path_reserved": "This name is reserved for the panel's own routes (api, mcp, assets). Choose a different secret entry path.",
   "security.rate_limit_role_missing": "The rate limit was not written: the IIS \"IP and Domain Restrictions\" role (Web-IP-Security) is not installed on this server. Writing it would make the site return a 500.19 error. Install the role and try again.",
   "security.rate_limit_section_locked": "The rate limit was not written: this IIS section (dynamicIpSecurity) is locked at the site level. Writing it would make the site return a 500.19 error. Unlock it in IIS Manager (Configuration Editor) and try again.",
   "security.rate_limit_unmeasured": "The rate limit was not written: the IIS configuration could not be read, so the section could not be confirmed as writable.",

@@ -57,6 +57,12 @@ public sealed partial class PanelSecurityService(
             throw new InvalidOperationException("security.invalid_secure_path");
         }
 
+        // "api", "mcp", "assets": middleware bu adları kendi işi için ayırır; gizli yol olurlarsa panel açılmaz (madde 54).
+        if (SecureEntryPathRules.IsReserved(secureEntryPath))
+        {
+            throw new AppException("security.secure_path_reserved", 400, 400);
+        }
+
         var normalizedIps = request.AllowedIpAddresses
             .Where(ip => !string.IsNullOrWhiteSpace(ip))
             .Select(NormalizeIpAddress)
@@ -109,7 +115,22 @@ public sealed partial class PanelSecurityService(
     public async Task<string> GetSecureEntryPathAsync(CancellationToken cancellationToken = default)
     {
         var configuredPath = await GetSettingAsync(PanelSettingKeys.SecureEntryPath, runtimeOptions.SecureEntryPath, cancellationToken);
-        return NormalizeSecurePath(configuredPath);
+        var normalized = NormalizeSecurePath(configuredPath);
+        if (SecureEntryPathRules.IsReserved(normalized))
+        {
+            // Eskiden kaydedilmiş ayrılmış ad: panel bununla AÇILAMAZ (kök adres /api'ye yönlenir). Kilitli
+            // bırakmak yerine güvenli varsayılana dönülür ve nedeni günlüğe yazılır; yönetici Ayarlar'dan yenisini seçer.
+            if (logger is not null && ShouldLogCorruption("reserved-entry:" + normalized, DateTime.UtcNow))
+            {
+                Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
+                    "Kayıtlı gizli giriş yolu '/{Path}' panelin ayırdığı bir ad (api, mcp, assets); panel güvenli varsayılan '/{Default}' ile açılıyor. Ayarlar > Güvenlik'ten yeni bir yol seçin.",
+                    normalized, SecureEntryPathRules.SafeDefault);
+            }
+
+            return SecureEntryPathRules.SafeDefault;
+        }
+
+        return normalized;
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> CorruptionLoggedAt = new();
