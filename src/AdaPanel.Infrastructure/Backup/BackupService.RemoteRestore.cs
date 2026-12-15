@@ -365,18 +365,21 @@ public sealed partial class BackupService
 
     private void TryRollbackSidelines(RestoreProgress durum)
     {
-        if (!durum.MutationStarted || durum.Sidelines.Count == 0) return;
+        if (!durum.MutationStarted) return;
         if (durum.DatabasesTouched)
         {
-            // Veritabanına yazılmış içerik dosyalarla birlikte geri alınamaz; yana alınan yer söylenir.
+            // Veritabanı içe aktarması BAŞLADIKTAN sonraki hata: dosyalar geri alınsa bile veritabanı kısmen
+            // yüklenmiş ve dosyalarla UYUMSUZ olabilir. Yana alınan klasör (varsa) silinmez. Sidelines boş olsa da söylenir.
             durum.Warnings.Add(new BackupRestoreWarningDto
             {
-                MessageKey = "backup.restore_rollback_failed",
-                Target = durum.PreservedPath,
-                Detail = "reason=database_import_started; sideline_kept=true"
+                MessageKey = "backup.restore_database_partial",
+                Target = string.IsNullOrWhiteSpace(durum.PreservedPath) ? string.Join(", ", durum.Sidelines.Select(item => item.Sideline)) : durum.PreservedPath,
+                Detail = $"database_import=started; files_rolled_back=false; sideline_kept={(durum.Sidelines.Count > 0).ToString().ToLowerInvariant()}"
             });
             return;
         }
+
+        if (durum.Sidelines.Count == 0) return;
 
         foreach (var (root, sideline) in durum.Sidelines.ToArray())
         {

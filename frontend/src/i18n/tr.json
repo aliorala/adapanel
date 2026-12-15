@@ -3787,6 +3787,7 @@
   "backup.restore_insufficient_disk": "Geçici klasörün diskinde yeterli boş yer yok; işlem başlamadan durduruldu. Canlı dosyalara DOKUNULMADI.",
   "backup.restore_rolled_back": "Geri yükleme yarıda kaldı ama sitenin eski içeriği yerine KONDU: {target}.",
   "backup.restore_rollback_failed": "Geri yükleme yarıda kaldı ve eski içerik yerine konamadı. Eski içerik şu klasörde duruyor, SİLMEYİN: {target}",
+  "backup.restore_database_partial": "Geri yükleme veritabanı içe aktarması BAŞLADIKTAN sonra yarıda kaldı. Veritabanı kısmen yüklenmiş olabilir ve dosyalarla UYUMSUZ olabilir; dosyalar otomatik geri alınmadı. Ne yapmalı: aynı yedeği yeniden geri yükleyin (veritabanı baştan yazılır); olmazsa veritabanını elle sıfırlayıp yeniden deneyin. Eski site dosyaları yana alındıysa şu klasörde durur, SİLMEYİN: {target}",
   "backup.subscription_site_incomplete": "Bu abonelik yedeğinde '{target}' sitesinin bazı dosyaları hiçbir halkada yok (eski zincir hatası); site eksik geri yüklenir.",
   "backup.verify.crc_not_checked": "Bu yedekte özet yok: arşiv sonuna kadar okundu ama sıkıştırılmış verinin CRC'si denetlenmedi. Yeni yedek alınca özetle doğrulanır.",
   "panel.backup.restore.remoteDownloadNotice": "Yerel dosya yok: yedek önce uzak kopyadan indirilip doğrulanacak; doğrulanamazsa canlı dosyalara dokunulmaz.",

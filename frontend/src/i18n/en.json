@@ -3787,6 +3787,7 @@
   "backup.restore_insufficient_disk": "There is not enough free space on the temp disk; stopped before starting. Live files were NOT touched.",
   "backup.restore_rolled_back": "The restore was interrupted but the site's previous content was put BACK: {target}.",
   "backup.restore_rollback_failed": "The restore was interrupted and the previous content could not be put back. It is kept in this folder, DO NOT delete it: {target}",
+  "backup.restore_database_partial": "The restore was interrupted AFTER the database import had started. The database may be partially loaded and may not match the files; files were not rolled back automatically. What to do: restore the same backup again (the database is rewritten from scratch); if that fails, reset the database by hand and retry. If the old site files were moved aside they are kept in this folder, DO NOT delete it: {target}",
   "backup.subscription_site_incomplete": "In this subscription backup some files of site '{target}' exist in no link (an old chain bug); the site is restored incomplete.",
   "backup.verify.crc_not_checked": "This backup has no hash: the archive was read to the end but the compressed data's CRC was not checked. It is verified by hash on the next new backup.",
   "panel.backup.restore.remoteDownloadNotice": "The local file is missing: the backup will first be downloaded from the remote copy and verified; live files are untouched if verification fails.",
