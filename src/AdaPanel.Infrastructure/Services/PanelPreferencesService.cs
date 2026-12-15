@@ -44,6 +44,7 @@ public sealed class PanelPreferencesService(
         // değişebilir, otomatik de çözülebilir; ikisinde de uyarının doğru olması gerekiyor.
         settings.ServerAddressExternallyReachable = PanelAddress.IsExternallyReachable(settings.ServerAddress);
         settings.RestartRequired = false;
+        settings.ActiveHttpsPort = defaults.ActiveHttpsPort;
         return settings;
     }
 
@@ -75,10 +76,12 @@ public sealed class PanelPreferencesService(
             LoginLockoutMinutes = request.LoginLockoutMinutes,
             DefaultRuntimeProfile = request.DefaultRuntimeProfile.Trim().ToLowerInvariant(),
             InstallRuntimeIfMissing = request.InstallRuntimeIfMissing,
+            // PORT BURADA YOK: tercih edilen port yeniden başlatmayla da uygulanmaz (servis --urls kazanır); "yeniden başlat" demek
+            // yöneticiyi boşuna bekletir. Gerçek durum HttpsPortNotApplied ile söylenir (madde 73).
             RestartRequired =
-                previous.PreferredHttpsPort != request.PreferredHttpsPort ||
                 previous.AllowHttpFallback != request.AllowHttpFallback ||
-                previous.LoginLockoutMinutes != request.LoginLockoutMinutes
+                previous.LoginLockoutMinutes != request.LoginLockoutMinutes,
+            ActiveHttpsPort = defaults.ActiveHttpsPort
         };
 
         // Kaydeden yönetici, yazdığı adresin dışarıdan açılıp açılmayacağını YANITTA görsün:

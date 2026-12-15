@@ -270,7 +270,7 @@ public sealed class MailListPublicController(
         var preferences = await preferencesService.GetAsync(cancellationToken);
         var baseUrl = PanelAddress.BuildBaseUrl(
             preferences.ServerAddress,
-            preferences.PreferredHttpsPort);
+            preferences.LinkPort);
 
         return $"{baseUrl}{PathOf("unsubscribe/confirm")}?token={{token}}";
     }

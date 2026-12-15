@@ -490,6 +490,9 @@
             <span class="field-label">{{ t("panel.form.port") }}</span>
             <input v-model.number="panelPreferences.preferredHttpsPort" type="number" min="1" max="65535" />
           </label>
+          <p v-if="panelPreferences.httpsPortNotApplied" class="meta" role="status" data-testid="https-port-not-applied">
+            {{ t("panel.settings.httpsPortNotApplied", { port: panelPreferences.activeHttpsPort }) }}
+          </p>
           <label class="stacked-field">
             <span class="field-label">{{ t("panel.settings.lockoutMinutes") }}</span>
             <input v-model.number="panelPreferences.loginLockoutMinutes" type="number" min="1" max="1440" />

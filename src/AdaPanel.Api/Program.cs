@@ -170,6 +170,11 @@ if (panelCertificate is null)
     builder.WebHost.UseUrls($"http://{listenerHost}:{fallbackPort}");
 }
 
+// Gerçekte dinlenen port (madde 73): ayardaki "tercih edilen port" servis komut satırındaki --urls portunu EZEMEZ;
+// e-posta bağlantıları ve ayar ekranı bu ölçülen değeri kullanır.
+var activeHttpsPort = ResolveListenerPort(builder.Configuration["ASPNETCORE_URLS"] ?? builder.Configuration["urls"], panelOptions.PreferredHttpsPort);
+builder.Services.PostConfigure<PanelRuntimeOptions>(options => options.ActiveHttpsPort = activeHttpsPort);
+
 builder.Services.AddDataProtection()
     .PersistKeysToFileSystem(new DirectoryInfo(keyDirectory))
     .SetApplicationName("AdaPanel")

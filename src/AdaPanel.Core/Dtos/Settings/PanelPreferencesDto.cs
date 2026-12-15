@@ -81,4 +81,17 @@ public sealed class PanelPreferencesDto
     public bool InstallRuntimeIfMissing { get; set; } = true;
 
     public bool RestartRequired { get; set; }
+
+    /// <summary>Panelin ŞU AN gerçekten dinlediği port (başlangıçta ölçülür). 0 = ölçülmedi.</summary>
+    public int ActiveHttpsPort { get; set; }
+
+    /// <summary>
+    /// Kayıtlı tercih edilen port, gerçekte dinlenen porttan FARKLI: ayar kaydedildi ama UYGULANMADI ve yeniden başlatma da uygulamaz
+    /// (servis komut satırındaki adres kazanır). Ölçülmediyse (ActiveHttpsPort = 0) false: ölçülmemiş şey "uygulanmadı" denilerek iddia edilmez.
+    /// </summary>
+    public bool HttpsPortNotApplied => ActiveHttpsPort > 0 && ActiveHttpsPort != PreferredHttpsPort;
+
+    /// <summary>E-posta bağlantılarında kullanılacak, ÇALIŞAN port: ölçülmüşse dinlenen port, değilse tercih.</summary>
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public int LinkPort => ActiveHttpsPort > 0 ? ActiveHttpsPort : PreferredHttpsPort;
 }

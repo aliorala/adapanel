@@ -267,7 +267,7 @@ public sealed class UserManagementService(
             var securePath = await securityService.GetSecureEntryPathAsync(cancellationToken);
             var panelName = string.IsNullOrWhiteSpace(preferences.PanelName) ? "AdaPanel" : preferences.PanelName;
             // Adres kurgusu TEK yerde (PanelAddress): aynı satırlar parola sıfırlama e-postasında da vardı.
-            var loginUrl = PanelAddress.BuildEntryUrl(preferences.ServerAddress, preferences.PreferredHttpsPort, securePath);
+            var loginUrl = PanelAddress.BuildEntryUrl(preferences.ServerAddress, preferences.LinkPort, securePath);
             var isTurkish = user.PreferredLanguage.StartsWith("tr", StringComparison.OrdinalIgnoreCase);
 
             var subject = isTurkish
