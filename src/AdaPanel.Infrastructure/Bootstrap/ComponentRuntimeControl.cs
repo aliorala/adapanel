@@ -64,3 +64,75 @@ internal static class ComponentRuntimeControl
         }
     }
 }
+
+internal enum RuntimeState { Missing, Stopped, Running, Transitioning }
+
+/// <summary>
+/// Servis/görev işlemlerinin TEK arayüzü. Kurtarma ve geri alma akışları buradan geçer; testler gerçek sc.exe/schtasks yerine
+/// sahte bir uygulama verir ve A-D engellerini gerçek akışla sınar.
+/// </summary>
+internal interface IComponentRuntimeOps
+{
+    Task StopAsync(string serviceName, string installDirectory, CancellationToken cancellationToken);
+    Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken cancellationToken);
+    /// <summary>Servis "Stopped" olana kadar bekler. Süre dolarsa false (kayda DOKUNULMAZ).</summary>
+    Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken cancellationToken);
+    /// <summary>VAR OLAN servis/görev kaydını başlatır (kaydı silmez, yeniden oluşturmaz).</summary>
+    Task StartExistingAsync(string serviceName, CancellationToken cancellationToken);
+    /// <summary>Kaydı yeniden oluşturur ve başlatır (kurulum sonrası adımlar). Yalnız kayıt gerçekten yoksa kullanılır.</summary>
+    Task RegisterAsync(Core.Dtos.Components.ComponentManifestItemDto component, string installDirectory, string password, CancellationToken cancellationToken);
+    /// <summary>Sağlığı ölçer; ölçülemezse istisna atar. <paramref name="strict"/>: Stalwart yönetim portu da zorunlu.</summary>
+    Task MeasureAsync(Core.Dtos.Components.ComponentManifestItemDto component, string installDirectory, string password, bool strict, CancellationToken cancellationToken);
+}
+
+internal sealed class WindowsComponentRuntimeOps(ComponentBootstrapper owner, ILogger logger) : IComponentRuntimeOps
+{
+    public Task StopAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
+        => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken);
+
+    public async Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(serviceName)) return RuntimeState.Missing;
+        var result = await ProcessRunner.RunPowerShellAsync($$"""
+            $ErrorActionPreference = 'SilentlyContinue'
+            $s = Get-Service -Name '{{PowerShellQuoting.Escape(serviceName)}}'
+            if ($s) { if ($s.Status -eq 'Running') { 'Running' } elseif ($s.Status -eq 'Stopped') { 'Stopped' } else { 'Transitioning' }; exit 0 }
+            $t = Get-ScheduledTask -TaskName '{{PowerShellQuoting.Escape(serviceName)}}'
+            if ($t) { if ($t.State -eq 'Running') { 'Running' } else { 'Stopped' }; exit 0 }
+            'Missing'
+            exit 0
+            """, cancellationToken);
+        var text = result.StandardOutput.Trim();
+        return text.Contains("Running", StringComparison.Ordinal) ? RuntimeState.Running
+            : text.Contains("Transitioning", StringComparison.Ordinal) ? RuntimeState.Transitioning
+            : text.Contains("Stopped", StringComparison.Ordinal) ? RuntimeState.Stopped
+            : RuntimeState.Missing;
+    }
+
+    public async Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var until = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            var state = await GetStateAsync(serviceName, cancellationToken);
+            if (state is RuntimeState.Stopped or RuntimeState.Missing) return true;
+            if (DateTime.UtcNow >= until) return false;
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+        }
+    }
+
+    public async Task StartExistingAsync(string serviceName, CancellationToken cancellationToken)
+    {
+        var service = await ProcessRunner.RunAsync("sc.exe", $"start \"{serviceName}\"", cancellationToken: cancellationToken);
+        if (service.Success) return;
+        var task = await ProcessRunner.RunAsync("schtasks.exe", $"/Run /TN \"{serviceName}\"", cancellationToken: cancellationToken);
+        if (!task.Success)
+            throw new AppException("software.process_failed", 500, 500, $"Could not start the existing registration of '{serviceName}'.");
+    }
+
+    public Task RegisterAsync(Core.Dtos.Components.ComponentManifestItemDto component, string installDirectory, string password, CancellationToken cancellationToken)
+        => owner.RegisterPostInstallAsync(component, installDirectory, password, cancellationToken);
+
+    public Task MeasureAsync(Core.Dtos.Components.ComponentManifestItemDto component, string installDirectory, string password, bool strict, CancellationToken cancellationToken)
+        => owner.MeasureRuntimeAsync(component, installDirectory, password, strict, cancellationToken);
+}

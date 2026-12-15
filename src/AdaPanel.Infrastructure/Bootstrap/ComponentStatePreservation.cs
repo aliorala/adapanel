@@ -31,18 +31,20 @@ internal sealed class ComponentStatePreservation
         if (entries.Count == 0) { if (File.Exists(journalPath)) File.Delete(journalPath); return; }
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(journalPath)!);
         var file = new JournalFile { Root = root, Entries = entries.Select(e => new JournalEntry { Saved = e.Saved, Target = e.Target, Directory = e.Directory }).ToList() };
-        var temp = journalPath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(file));
-        File.Move(temp, journalPath, overwrite: true);
+        JournalIo.WriteAtomic(journalPath, JsonSerializer.Serialize(file));
     }
 
     /// <summary>Açılışta: yarım kalmış kaldırma/kurulumun kenara aldığı veriyi yerine koyar. Koyamazsa günlüğü ve veriyi BIRAKIR.</summary>
-    internal static IReadOnlyList<(string Journal, bool Restored, string Message)> RecoverJournals(string journalRoot)
+    internal static IReadOnlyList<(string Journal, string ComponentId, bool Restored, string Message)> RecoverJournals(string journalRoot, Func<string, IDisposable?>? acquire = null)
     {
-        var results = new List<(string, bool, string)>();
+        var results = new List<(string, string, bool, string)>();
         if (!System.IO.Directory.Exists(journalRoot)) return results;
         foreach (var path in System.IO.Directory.EnumerateFiles(journalRoot, "*.json"))
         {
+            // Dosya adı "{bileşen}-{guid}.json": bileşen kilidi alınır (güncelleme/kaldırma ile çakışmasın).
+            var name = Path.GetFileNameWithoutExtension(path);
+            var id = name.Length > 33 ? name[..^33] : name;
+            using var lease = acquire?.Invoke(id);
             try
             {
                 var file = JsonSerializer.Deserialize<JournalFile>(File.ReadAllText(path)) ?? new JournalFile();
@@ -55,11 +57,11 @@ internal sealed class ComponentStatePreservation
                 }
                 state.Restore();
                 if (File.Exists(path)) File.Delete(path);
-                results.Add((path, true, $"Data set aside by an interrupted operation was put back under '{file.Root}'."));
+                results.Add((path, id, true, $"Data set aside by an interrupted operation was put back under '{file.Root}'."));
             }
             catch (Exception exception)
             {
-                results.Add((path, false, "Data set aside by an interrupted operation could not be put back; it was NOT deleted. " + exception.Message));
+                results.Add((path, id, false, "Data set aside by an interrupted operation could not be put back; it was NOT deleted. " + exception.Message));
             }
         }
         return results;

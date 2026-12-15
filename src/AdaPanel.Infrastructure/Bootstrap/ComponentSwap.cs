@@ -25,7 +25,9 @@ internal sealed class ComponentSwap
         public string PreviousDirectory { get; set; } = string.Empty;
         public string StagingDirectory { get; set; } = string.Empty;
         public string ServiceName { get; set; } = string.Empty;
-        /// <summary>staging, stopping (servis durdurulmaya başladı), swapping, activated, committed.</summary>
+        /// <summary>Güncelleme öncesi servis ÇALIŞIYOR muydu. false = bilerek kapalıydı: geri alma/onarım onu BAŞLATMAZ.</summary>
+        public bool ServiceWasRunning { get; set; } = true;
+        /// <summary>staging, stopping, swapping, activated, restore-partial (geri taşıma yarım), files-restored (dosyalar geri kondu, servis bekliyor), committed.</summary>
         public string Phase { get; set; } = "staging";
         public List<JournalMove> Moves { get; set; } = [];
     }
@@ -38,7 +40,7 @@ internal sealed class ComponentSwap
 
     internal enum RecoveryOutcome { Nothing, RolledBack, Finalized, Failed }
 
-    internal sealed record RecoveryResult(string ComponentId, RecoveryOutcome Outcome, string Message, bool RuntimeNeedsRepair, string InstallDirectory = "");
+    internal sealed record RecoveryResult(string ComponentId, RecoveryOutcome Outcome, string Message, bool RuntimeNeedsRepair, string InstallDirectory = "", bool ServiceWasRunning = true, bool InPlaceRepair = false);
 
     private readonly string journalPath;
     private readonly JournalState state;
@@ -69,7 +71,7 @@ internal sealed class ComponentSwap
         => Path.Combine(journalRoot, componentId.Trim().ToLowerInvariant() + ".json");
 
     /// <summary>Günlüğü açar ve boş bir hazırlık klasörü ayırır. Yarım kalmış bir günlük varsa REDDEDER.</summary>
-    internal static ComponentSwap Begin(string journalRoot, string componentId, string installDirectory, string serviceName = "")
+    internal static ComponentSwap Begin(string journalRoot, string componentId, string installDirectory, string serviceName = "", bool serviceWasRunning = true)
     {
         Directory.CreateDirectory(journalRoot);
         var path = JournalPathFor(journalRoot, componentId);
@@ -81,6 +83,7 @@ internal sealed class ComponentSwap
         {
             ComponentId = componentId,
             ServiceName = serviceName,
+            ServiceWasRunning = serviceWasRunning,
             InstallDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)),
             PreviousDirectory = PreviousPathFor(installDirectory),
             StagingDirectory = StagingPathFor(installDirectory),
@@ -154,7 +157,19 @@ internal sealed class ComponentSwap
     {
         ReverseMoves(state, journalPath);
         if (Directory.Exists(state.StagingDirectory)) Directory.Delete(state.StagingDirectory, recursive: true);
-        File.Delete(journalPath);
+        // Günlük BURADA SİLİNMEZ: dosyalar geri kondu ama servis henüz geri gelip ölçülmedi. Panel ölürse sonraki açılış
+        // dosyaları ikinci kez taşımadan servisi geri getirmeyi sürdürür. Silmek için <see cref="Complete"/>.
+        state.Phase = "files-restored";
+        Save();
+    }
+
+    /// <summary>Servis geri geldi ve ölçüldü (ya da geri alınacak servis yok): günlük silinir.</summary>
+    internal void Complete() => File.Delete(journalPath);
+
+    internal static void CompleteRecovery(string journalRoot, string componentId)
+    {
+        var path = JournalPathFor(journalRoot, componentId);
+        if (File.Exists(path)) File.Delete(path);
     }
 
     private void MoveEntry(string from, string to)
@@ -168,12 +183,7 @@ internal sealed class ComponentSwap
     private void Save() => Persist(state, journalPath);
 
     private static void Persist(JournalState state, string journalPath)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(journalPath)!);
-        var temp = journalPath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(state, JsonOptions));
-        File.Move(temp, journalPath, overwrite: true);
-    }
+        => JournalIo.WriteAtomic(journalPath, JsonSerializer.Serialize(state, JsonOptions));
 
     private static string Resolve(string root, string relative)
     {
@@ -192,8 +202,14 @@ internal sealed class ComponentSwap
     /// </summary>
     private static void ReverseMoves(JournalState state, string journalPath)
     {
-        // HEPSİ YA DA HİÇBİRİ: geri taşınacak her yol önce kilit için sınanır; biri kilitliyse hiçbirine dokunulmaz.
-        ProbeLocks(state);
+        // HEPSİ YA DA HİÇBİRİ: geri taşınacak her yol önce kilit için sınanır (kısa aralıklarla yinelenir: antivirüs/indeksleyici
+        // gibi geçici kilitler kalksın); biri hâlâ kilitliyse hiçbirine dokunulmaz.
+        for (var attempt = 1; ; attempt++)
+        {
+            try { ProbeLocks(state); break; }
+            catch (FilesInUseException) when (attempt < ProbeAttempts) { Thread.Sleep(ProbeDelay); }
+        }
+
         var errors = new List<Exception>();
         foreach (var move in Enumerable.Reverse(state.Moves).ToArray())
         {
@@ -201,6 +217,13 @@ internal sealed class ComponentSwap
             {
                 var toExists = Directory.Exists(move.To) || File.Exists(move.To);
                 var fromExists = Directory.Exists(move.From) || File.Exists(move.From);
+                if (!toExists && !fromExists && string.Equals(move.From, state.StagingDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Hazırlık klasörünün yerine konması hiç gerçekleşmedi (yok): geri alınacak bir şey yok.
+                    state.Moves.Remove(move);
+                    Persist(state, journalPath);
+                    continue;
+                }
                 if (!toExists && !fromExists)
                     throw new IOException($"Neither '{move.From}' nor '{move.To}' exists; the entry could not be located.");
                 if (toExists && fromExists)
@@ -224,10 +247,22 @@ internal sealed class ComponentSwap
         }
 
         if (errors.Count > 0)
+        {
+            // Yarım durum günlükte AÇIKÇA yazılır: ilk klasör geri konduysa kalan taşımalar günlükte durur.
+            state.Phase = "restore-partial";
+            Persist(state, journalPath);
+        }
+        if (errors.Count > 0)
             throw new AggregateException(
                 $"Component folders could not be restored. The previous version and data remain at '{state.PreviousDirectory}' " +
                 $"(and the journal is kept for recovery).", errors);
     }
+
+    /// <summary>Kilit sınamasının deneme sayısı ve aralığı (testler kısaltır).</summary>
+    internal static int ProbeAttempts = 5;
+    internal static TimeSpan ProbeDelay = TimeSpan.FromSeconds(2);
+
+    internal sealed class FilesInUseException(string message) : IOException(message);
 
     private static void ProbeLocks(JournalState state)
     {
@@ -250,7 +285,7 @@ internal sealed class ComponentSwap
         }
 
         if (locked.Count > 0)
-            throw new IOException("Files are in use, so nothing was moved. Close what uses them and recovery is retried: " + string.Join("; ", locked));
+            throw new FilesInUseException("Files are in use, so nothing was moved. Close what uses them and recovery is retried: " + string.Join("; ", locked));
     }
 
     private static string? FinalizeCommitted(JournalState state, string journalPath)
@@ -269,9 +304,12 @@ internal sealed class ComponentSwap
     }
 
     /// <summary>
-    /// Açılışta çağrılır: yarım kalmış her değişimi toparlar (eski sürüm geri gelir) ya da başarısızsa AÇIKÇA raporlar.
+    /// Açılışta çağrılır: yarım kalmış her değişimi toparlar. Sıra: bileşen kilidi -> servis/görev durdur -> kilit sına (yinelemeli)
+    /// -> HEPSİ geri taşı -> günlük "files-restored". Günlük, servis geri gelip ölçülene kadar (<see cref="CompleteRecovery"/>) SİLİNMEZ.
+    /// Kilit yüzünden vazgeçilirse sonuç <c>InPlaceRepair</c> taşır: yerinde duran sürümün servisi yeniden kaydedilip başlatılmalıdır.
     /// </summary>
-    internal static IReadOnlyList<RecoveryResult> RecoverAll(string journalRoot, Action<JournalState>? stopRuntime = null)
+    internal static IReadOnlyList<RecoveryResult> RecoverAll(
+        string journalRoot, Action<JournalState>? stopRuntime = null, Func<string, IDisposable?>? acquire = null)
     {
         var results = new List<RecoveryResult>();
         if (!Directory.Exists(journalRoot)) return results;
@@ -288,6 +326,7 @@ internal sealed class ComponentSwap
             }
             if (state is null) continue;
 
+            using var lease = acquire?.Invoke(state.ComponentId);
             try
             {
                 if (state.Phase == "committed")
@@ -299,23 +338,73 @@ internal sealed class ComponentSwap
                     continue;
                 }
 
+                if (state.Phase == "staging")
+                {
+                    if (Directory.Exists(state.StagingDirectory)) Directory.Delete(state.StagingDirectory, recursive: true);
+                    File.Delete(path);
+                    results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.RolledBack,
+                        "The update was interrupted while the new version was still being prepared; the running version was not touched.",
+                        false, state.InstallDirectory));
+                    continue;
+                }
+
+                if (state.Phase == "files-restored")
+                {
+                    // Dosyalar zaten geri konmuştu: İKİNCİ KEZ TAŞINMAZ, yalnız servis geri getirme sürdürülür.
+                    results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.RolledBack,
+                        $"The previous version's files were already put back at '{state.InstallDirectory}'; restoring its service is resumed.",
+                        true, state.InstallDirectory, state.ServiceWasRunning));
+                    continue;
+                }
+
                 // Önce servis/görev durdurulur: çalışan süreç dosyaları kilitler ve eski servis yeni klasörden çalışıyor olabilir.
-                if (state.Phase != "staging") stopRuntime?.Invoke(state);
-                ReverseMoves(state, path);
+                stopRuntime?.Invoke(state);
+                try
+                {
+                    ReverseMoves(state, path);
+                }
+                catch (FilesInUseException exception)
+                {
+                    // Servis durduruldu ama hiçbir şey taşınamadı: YERİNDE duran sürümün servisi geri getirilmeli; günlük kalır.
+                    results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.Failed,
+                        $"The interrupted update could not be undone because files are in use; {exception.Message} The version in place is restarted and the undo is retried at the next start.",
+                        true, state.InstallDirectory, state.ServiceWasRunning, InPlaceRepair: true));
+                    continue;
+                }
+
                 if (Directory.Exists(state.StagingDirectory)) Directory.Delete(state.StagingDirectory, recursive: true);
-                File.Delete(path);
+                state.Phase = "files-restored";
+                Persist(state, path);
                 results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.RolledBack,
                     $"The component update was interrupted; the previous version and its data were put back at '{state.InstallDirectory}'.",
-                    state.Phase != "staging", state.InstallDirectory));
+                    true, state.InstallDirectory, state.ServiceWasRunning));
             }
             catch (Exception exception)
             {
                 results.Add(new RecoveryResult(state.ComponentId, RecoveryOutcome.Failed,
                     $"The component update was interrupted and could not be undone automatically. The previous version and data are " +
-                    $"at '{state.PreviousDirectory}' (journal: '{path}'). Nothing was deleted. {exception.Message}", state.Phase != "staging", state.InstallDirectory));
+                    $"at '{state.PreviousDirectory}' (journal: '{path}', phase: {state.Phase}). Nothing was deleted. {exception.Message}",
+                    false, state.InstallDirectory, state.ServiceWasRunning));
             }
         }
 
         return results;
+    }
+}
+
+/// <summary>Günlük yazımı: geçici dosya + diske boşaltma (Flush(true)) + atomik taşıma. Güç kesilse yarım günlük görünmez.</summary>
+internal static class JournalIo
+{
+    internal static void WriteAtomic(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            var bytes = new System.Text.UTF8Encoding(false).GetBytes(text);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(flushToDisk: true);
+        }
+        File.Move(temp, path, overwrite: true);
     }
 }

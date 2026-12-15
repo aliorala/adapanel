@@ -1,6 +1,7 @@
 using AdaPanel.Core.Enums;
 using AdaPanel.Core.Interfaces;
 using AdaPanel.Data.Persistence;
+using AdaPanel.Infrastructure.Nginx;
 using AdaPanel.Infrastructure.Options;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -36,16 +37,29 @@ internal sealed class ComponentSwapRecoveryWorker(
         }
     }
 
+    private sealed class Lease(params IDisposable?[] parts) : IDisposable
+    {
+        public void Dispose() { foreach (var part in parts.Reverse()) part?.Dispose(); }
+    }
+
     internal async Task RecoverAsync(
         CancellationToken stoppingToken,
-        Func<string, CancellationToken, Task>? repair = null,
-        Action<ComponentSwap.JournalState>? stopRuntime = null)
+        Func<string, bool, CancellationToken, Task>? repair = null,
+        IComponentRuntimeOps? runtime = null)
     {
         var dataRoot = Environment.ExpandEnvironmentVariables(runtimeOptions.Value.DataRoot);
-        var removalResults = ComponentStatePreservation.RecoverJournals(Path.Combine(dataRoot, "config", "component-removals"));
+        var swapRoot = Path.Combine(dataRoot, "config", "component-swaps");
+
+        // Dosyaları geri taşıyan kısım bileşen kilidini (Nginx'te kendi kilidini de) alır: kurulum/kaldırma ile çakışmasın.
+        IDisposable? Acquire(string id)
+            => new Lease(NginxLifecycle.EnterForComponentAsync(id, stoppingToken).GetAwaiter().GetResult(),
+                ComponentBootstrapper.EnterComponentAsync(id, stoppingToken).GetAwaiter().GetResult());
+
+        var removalResults = ComponentStatePreservation.RecoverJournals(Path.Combine(dataRoot, "config", "component-removals"), Acquire);
         var results = ComponentSwap.RecoverAll(
-            Path.Combine(dataRoot, "config", "component-swaps"),
-            stopRuntime ?? (state => ComponentRuntimeControl.StopAsync(state.ServiceName, state.InstallDirectory, logger, stoppingToken).GetAwaiter().GetResult()));
+            swapRoot,
+            state => (runtime ?? new WindowsComponentRuntimeOps(null!, logger)).StopAsync(state.ServiceName, state.InstallDirectory, stoppingToken).GetAwaiter().GetResult(),
+            Acquire);
         if (removalResults.Count == 0 && results.Count == 0) return;
 
         using var scope = scopeFactory.CreateScope();
@@ -53,10 +67,25 @@ internal sealed class ComponentSwapRecoveryWorker(
         var audit = scope.ServiceProvider.GetRequiredService<IAuditService>();
         var bootstrapper = repair is null ? scope.ServiceProvider.GetRequiredService<IComponentBootstrapper>() as ComponentBootstrapper : null;
 
-        foreach (var (journal, restored, message) in removalResults)
+        foreach (var (journal, componentId, restored, message) in removalResults)
         {
-            if (restored) logger.LogWarning("{Message}", message); else logger.LogError("{Message} ({Journal})", message, journal);
-            await audit.WriteAsync(restored ? "software.remove.recovered" : "software.remove.recovery_failed", "software", message, null, null, stoppingToken);
+            var text = message;
+            if (restored)
+            {
+                // Kaldırma yarıda ölmüştü: veri geri kondu ama servis/program yarım silinmiş olabilir. Kayıt "Kurulu" KALMAZ.
+                var removalRow = await db.InstalledComponents.FirstOrDefaultAsync(item => item.ComponentId == componentId, stoppingToken);
+                if (removalRow is not null)
+                {
+                    text += " The removal was interrupted, so the component is marked as needing attention: reinstall it from the Software page (the kept data is reused).";
+                    removalRow.Status = ComponentInstallStatus.Failed;
+                    removalRow.LastError = text;
+                    removalRow.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(stoppingToken);
+                }
+            }
+
+            if (restored) logger.LogWarning("{Message}", text); else logger.LogError("{Message} ({Journal})", text, journal);
+            await audit.WriteAsync(restored ? "software.remove.recovered" : "software.remove.recovery_failed", "software", text, null, null, stoppingToken);
         }
 
         foreach (var result in results)
@@ -64,28 +93,45 @@ internal sealed class ComponentSwapRecoveryWorker(
             var failed = result.Outcome == ComponentSwap.RecoveryOutcome.Failed;
             var message = result.Message;
             var row = await db.InstalledComponents.FirstOrDefaultAsync(item => item.ComponentId == result.ComponentId, stoppingToken);
+            var needsRepair = (result.Outcome == ComponentSwap.RecoveryOutcome.RolledBack && result.RuntimeNeedsRepair) || result.InPlaceRepair;
 
-            if (result.Outcome == ComponentSwap.RecoveryOutcome.RolledBack && result.RuntimeNeedsRepair &&
-                row is not null && (repair is not null || bootstrapper is not null) && Directory.Exists(result.InstallDirectory))
+            if (needsRepair && (row is null || !Directory.Exists(result.InstallDirectory)))
             {
-                // Eski klasör geri geldi; servis/görev yeni sürüm için silinmiş ya da yeniden yazılmış olabilir.
+                // Geri konacak kurulum yok (başarısız ilk kurulum): servis geri getirilecek bir şey de yok.
+                ComponentSwap.CompleteRecovery(swapRoot, result.ComponentId);
+            }
+            else if (needsRepair)
+            {
                 try
                 {
-                    await (repair ?? bootstrapper!.RepairAfterInterruptedUpdateAsync)(result.ComponentId, stoppingToken);
-                    message += " The previous version was restarted and its health was measured.";
-                    if (row.Status != ComponentInstallStatus.Installed || row.LastError.Length > 0)
+                    await (repair ?? bootstrapper!.RepairAfterInterruptedUpdateAsync)(result.ComponentId, result.ServiceWasRunning, stoppingToken);
+                    if (result.InPlaceRepair)
                     {
-                        row.Status = ComponentInstallStatus.Installed;
-                        row.LastError = string.Empty;
-                        row.UpdatedAtUtc = DateTime.UtcNow;
-                        await db.SaveChangesAsync(stoppingToken);
+                        // Geri alma kilit yüzünden yapılamadı: yerindeki sürüm çalışıyor, günlük sonraki açılışta yeniden dener.
+                        message += " The version in place was restarted and measured.";
+                        row!.Status = ComponentInstallStatus.Installed;
+                        row.LastError = message;
                     }
+                    else
+                    {
+                        ComponentSwap.CompleteRecovery(swapRoot, result.ComponentId);
+                        message += result.ServiceWasRunning
+                            ? " The previous version was restarted and its health was measured."
+                            : " The previous version was left stopped, as it was before the update.";
+                        failed = false;
+                        row!.Status = ComponentInstallStatus.Installed;
+                        row.LastError = string.Empty;
+                    }
+
+                    row.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(stoppingToken);
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
                     failed = true;
-                    message += $" The previous version could not be restarted or measured: {exception.Message}";
-                    row.Status = ComponentInstallStatus.Failed;
+                    // Günlük KALIR: sonraki açılış dosyaları ikinci kez taşımadan servisi geri getirmeyi sürdürür.
+                    message += $" Files were put back, but the service could not be verified: {exception.Message}";
+                    row!.Status = ComponentInstallStatus.Failed;
                     row.LastError = message;
                     row.UpdatedAtUtc = DateTime.UtcNow;
                     await db.SaveChangesAsync(stoppingToken);
