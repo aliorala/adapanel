@@ -197,6 +197,17 @@ public sealed class BackupTestRestoreTests : IDisposable
     }
 
     [Fact]
+    public async Task AHealthyPostgreSqlDumpPassesAndATruncatedOneFails()
+    {
+        const string head = "--\n-- PostgreSQL database dump\n--\nCREATE TABLE public.t (id integer);\nCOPY public.t (id) FROM stdin;\n1\n\\.\n";
+        var path = Path.Combine(root, "pg.sql");
+        await File.WriteAllTextAsync(path, head + "--\n-- PostgreSQL database dump complete\n--\n");
+        Assert.Equal("passed", (await Run(path)).Outcome);
+        await File.WriteAllTextAsync(path, head);
+        Assert.Equal("failed", (await Run(path)).Outcome);
+    }
+
+    [Fact]
     public async Task AnUnrecognisedFileIsNotTestedRatherThanPassed()
     {
         var path = Path.Combine(root, "mystery.bin");
