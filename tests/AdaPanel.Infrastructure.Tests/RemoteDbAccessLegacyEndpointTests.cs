@@ -113,6 +113,36 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
         Assert.Equal("anywhere", state.Users["mariadb|rsmc"].Mode);
     }
 
+    // ---- Live data: rule = Any, rsmc_alarmm and iptvhub "%", top-level enabled=false / allowedIp="".
+    [Fact]
+    public async Task LiveData_ReadingAndListingChangeNeitherTheAnyRuleNorTheTwoRecordsAndTheScreenShowsTheWallNotTheOldFlag()
+    {
+        await files.WriteAsync("config/remote-db.json", new RemoteDbAccessService.RemoteDbState
+        {
+            Enabled = false,
+            AllowedIp = "",
+            Users = new Dictionary<string, RemoteDbAccessService.RemoteUserAccessState>
+            {
+                ["mariadb|rsmc_alarmm"] = new() { Mode = "anywhere", Origins = ["%"] },
+                ["mariadb|iptvhub"] = new() { Mode = "anywhere", Origins = ["%"] }
+            }
+        });
+        firewall.Rule = ["Any"];
+        var before = await File.ReadAllTextAsync(Path.Combine(root, "config", "remote-db.json"));
+
+        var shown = await Service().GetAsync();
+
+        // The legacy top-level flag says "off"; the wall says "Any": the screen must report the wall.
+        Assert.True(shown.Enabled);
+        Assert.True(shown.AnywhereOpen);
+        Assert.Equal(["Any"], shown.FirewallAddresses);
+        Assert.Equal(["iptvhub", "rsmc_alarmm"], shown.Sources.Select(x => x.UserName).OrderBy(x => x));
+        Assert.All(shown.Sources, x => Assert.Equal("anywhere", x.Mode));
+        Assert.Equal(["Any"], firewall.Rule);
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
+        Assert.Equal(before, await File.ReadAllTextAsync(Path.Combine(root, "config", "remote-db.json")));
+    }
+
     [Fact]
     public void AuditTextNamesTheAppliedAddressesNotTheRequestedOnes()
     {
@@ -126,6 +156,21 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
         Assert.Contains("rule now allows: Any", text);
         Assert.Contains("rsmc [anywhere: %]", text);
         Assert.DoesNotContain("203.0.113.9", text);
+    }
+
+    [Fact]
+    public async Task CloseThatLandedMeanwhileStopsTheOlderRequestFromWritingTheRule()
+    {
+        var wall = new RemoteFirewall(firewall.Run);
+        var snapshot = RemoteFirewall.Snapshot(3306);
+        // A slower open/user-setting/cleanup request already read its records; then someone closes.
+        await new RemoteFirewall(firewall.Run).RemoveAsync(3306, default);
+        var error = await Assert.ThrowsAsync<AppException>(() => wall.SyncAsync(3306, ["198.51.100.7"], default, snapshot));
+        Assert.Equal("database.remote_closed_meanwhile", error.MessageKey);
+        Assert.Null(firewall.Rule);
+        // A request that starts after the close is not stale.
+        await wall.SyncAsync(3306, ["198.51.100.7"], default, RemoteFirewall.Snapshot(3306));
+        Assert.Equal(["198.51.100.7"], firewall.Rule);
     }
 
     public void Dispose() => Directory.Delete(root, true);
@@ -144,21 +189,30 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
         public List<string>? Rule;
         public bool Garbage;
         public bool FailWrites;
+        public Func<Task>? OnRead;
         public List<string> Scripts { get; } = [];
 
-        public Task<CommandResult> Run(string script, CancellationToken token)
+        public async Task<CommandResult> Run(string script, CancellationToken token)
         {
             Scripts.Add(script);
-            if (Garbage) return Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = "???" });
+            var result = Execute(script);
+            // The reader already got its answer; the "meanwhile" action happens after it.
+            if (script.Contains("ADAPANEL-KURAL") && OnRead is not null) await OnRead();
+            return result;
+        }
+
+        private CommandResult Execute(string script)
+        {
+            if (Garbage) return new CommandResult { ExitCode = 0, StandardOutput = "???" };
             if (script.Contains("ADAPANEL-KURAL"))
-                return Task.FromResult(new CommandResult { StandardOutput = Rule is null ? "ADAPANEL-KURAL-YOK" : "ADAPANEL-KURAL=" + string.Join(";", Rule) });
+                return new CommandResult { StandardOutput = Rule is null ? "ADAPANEL-KURAL-YOK" : "ADAPANEL-KURAL=" + string.Join(";", Rule) };
             if (FailWrites && (script.Contains("New-NetFirewallRule") || script.Contains("Remove-NetFirewallRule")))
-                return Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "access denied" });
+                return new CommandResult { ExitCode = 1, StandardError = "access denied" };
             if (script.Contains("New-NetFirewallRule"))
                 Rule = [.. Regex.Match(script, @"-RemoteAddress (\S+)").Groups[1].Value.Split(',')];
             else if (script.Contains("Remove-NetFirewallRule"))
                 Rule = null;
-            return Task.FromResult(new CommandResult());
+            return new CommandResult();
         }
     }
 }

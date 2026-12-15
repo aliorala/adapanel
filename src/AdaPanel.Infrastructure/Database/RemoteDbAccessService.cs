@@ -91,6 +91,8 @@ internal sealed partial class RemoteDbAccessService(
         // snapshot. Serialize the complete operation with all account/resource mutations.
         using var mutation = await DatabaseLifecycle.EnterEngineAsync(engineKey, cancellationToken);
         var profile = await DatabaseProfiles.ResolveAsync(dbContext, secretProtector, dbEngine, cancellationToken);
+        // Before anything the firewall write is based on is read: a close that lands later cancels this write.
+        var wallSnapshot = RemoteFirewall.Snapshot(profile.Port);
         var facts = await ReadFactsAsync(provider, profile, [userName], cancellationToken);
         if (!facts.TryGetValue(userName, out var userFacts) || userFacts.Hosts.Count + userFacts.Databases.Count == 0)
         {
@@ -107,7 +109,7 @@ internal sealed partial class RemoteDbAccessService(
 
         if (request.ApplyFirewall)
         {
-            await SyncFirewallAsync(profile.EngineKey, profile.Port, state, cancellationToken);
+            await SyncFirewallAsync(profile.EngineKey, profile.Port, state, wallSnapshot, cancellationToken);
         }
 
         var serverHost = (await preferencesService.GetAsync(cancellationToken)).ServerAddress;
@@ -324,8 +326,8 @@ internal sealed partial class RemoteDbAccessService(
     /// Hiç kimsenin uzak erişimi yoksa kural KALDIRILIR. Böylece "son uzak kullanıcıyı kapattım
     /// ama port hâlâ açık" durumu oluşamaz.
     /// </remarks>
-    private Task SyncFirewallAsync(string engineKey, int port, RemoteDbState state, CancellationToken cancellationToken)
-        => Firewall.SyncAsync(port, CollectFirewallAddresses(engineKey, state), cancellationToken);
+    private Task SyncFirewallAsync(string engineKey, int port, RemoteDbState state, long snapshot, CancellationToken cancellationToken)
+        => Firewall.SyncAsync(port, CollectFirewallAddresses(engineKey, state), cancellationToken, snapshot);
 
     internal static IReadOnlyList<string> CollectFirewallAddresses(string engineKey, RemoteDbState state)
     {
@@ -433,6 +435,7 @@ internal sealed partial class RemoteDbAccessService(
         }
 
         using var mutation = await DatabaseLifecycle.EnterEngineAsync("mariadb", cancellationToken);
+        var wallSnapshot = RemoteFirewall.Snapshot(LegacyMariaDbPort);
         var state = await ReadStateAsync(cancellationToken);
         var addresses = CollectFirewallAddresses("mariadb", state);
         if (addresses.Count == 0)
@@ -445,7 +448,7 @@ internal sealed partial class RemoteDbAccessService(
             throw new AppException("database.remote_anywhere_not_confirmed", 400, 400);
         }
 
-        await SyncFirewallAsync("mariadb", LegacyMariaDbPort, state, cancellationToken);
+        await SyncFirewallAsync("mariadb", LegacyMariaDbPort, state, wallSnapshot, cancellationToken);
         return await GetAsync(cancellationToken);
     }
 

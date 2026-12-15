@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using AdaPanel.Core.Common;
 using AdaPanel.Infrastructure.Support;
@@ -20,33 +21,71 @@ internal sealed partial class RemoteFirewall(Func<string, CancellationToken, Tas
     /// </summary>
     internal static string RuleName(int port) => $"AdaPanel RemoteDB {port}";
 
-    /// <summary>Rewrites the rule for exactly <paramref name="addresses"/>; an empty list removes it.</summary>
-    internal async Task SyncAsync(int port, IReadOnlyList<string> addresses, CancellationToken cancellationToken)
+    // Short wall lock, separate from the engine lease: closing must never wait for a long import, yet a
+    // slower open/user-setting/cleanup request must not write a rule AFTER a close that came in meanwhile.
+    private static readonly SemaphoreSlim WallGate = new(1, 1);
+    private static readonly ConcurrentDictionary<int, long> Closes = new();
+
+    /// <summary>Take BEFORE reading the records a later <see cref="SyncAsync"/> is based on.</summary>
+    internal static long Snapshot(int port) => Closes.TryGetValue(port, out var count) ? count : 0;
+
+    /// <summary>
+    /// Rewrites the rule for exactly <paramref name="addresses"/>; an empty list removes it. If a close
+    /// happened after <paramref name="snapshot"/> was taken the stale request writes nothing and says so.
+    /// </summary>
+    internal async Task SyncAsync(int port, IReadOnlyList<string> addresses, CancellationToken cancellationToken, long? snapshot = null)
     {
-        if (addresses.Count == 0)
+        await WallGate.WaitAsync(cancellationToken);
+        try
         {
-            await RemoveAsync(port, cancellationToken);
-            return;
+            if (snapshot is not null && Snapshot(port) != snapshot)
+            {
+                throw new AppException("database.remote_closed_meanwhile", 409, 409);
+            }
+
+            if (addresses.Count == 0)
+            {
+                await RemoveCoreAsync(port, cancellationToken);
+                return;
+            }
+
+            var script =
+                $"$ErrorActionPreference = 'Stop'; " +
+                $"Remove-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue | Out-Null; " +
+                $"New-NetFirewallRule -DisplayName '{RuleName(port)}' -Direction Inbound -Action Allow -Protocol TCP " +
+                $"-LocalPort {port} -RemoteAddress {string.Join(",", addresses)} -Profile Any | Out-Null";
+
+            var result = await run(script, cancellationToken);
+            if (!result.Success)
+            {
+                throw new AppException("database.remote_firewall_failed", 500, 500, result.StandardError);
+            }
         }
-
-        var script =
-            $"$ErrorActionPreference = 'Stop'; " +
-            $"Remove-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue | Out-Null; " +
-            $"New-NetFirewallRule -DisplayName '{RuleName(port)}' -Direction Inbound -Action Allow -Protocol TCP " +
-            $"-LocalPort {port} -RemoteAddress {string.Join(",", addresses)} -Profile Any | Out-Null";
-
-        var result = await run(script, cancellationToken);
-        if (!result.Success)
+        finally
         {
-            throw new AppException("database.remote_firewall_failed", 500, 500, result.StandardError);
+            WallGate.Release();
         }
     }
 
     /// <summary>
     /// Closing is checked as strictly as opening: a rule that could not be removed (group policy, other
     /// profile, no permission) must not be reported as closed. A missing rule is not an error.
+    /// Every successful close is counted so stale writers can recognise it.
     /// </summary>
     internal async Task RemoveAsync(int port, CancellationToken cancellationToken)
+    {
+        await WallGate.WaitAsync(cancellationToken);
+        try
+        {
+            await RemoveCoreAsync(port, cancellationToken);
+        }
+        finally
+        {
+            WallGate.Release();
+        }
+    }
+
+    private async Task RemoveCoreAsync(int port, CancellationToken cancellationToken)
     {
         var script =
             $"$ErrorActionPreference = 'Stop'; " +
@@ -59,6 +98,8 @@ internal sealed partial class RemoteFirewall(Func<string, CancellationToken, Tas
         {
             throw new AppException("database.remote_firewall_failed", 500, 500, result.StandardError);
         }
+
+        Closes.AddOrUpdate(port, 1, (_, count) => count + 1);
     }
 
     /// <summary>The addresses the rule REALLY allows right now. Unknown is not closed: a warning key is returned.</summary>
