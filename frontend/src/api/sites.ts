@@ -135,6 +135,8 @@ export type SiteDeletionPlan = {
   hasReverseProxy: boolean;
   hasDiskQuota: boolean;
   hasGitDeployment: boolean;
+  hasAppRuntime: boolean;
+  dockerContainers: string[];
   customerAssignments: number;
   // Sitenin klasöründen çalışan zamanlanmış görev sayısı; site silinse de tetiklenmeye
   // devam edecekleri için kaldırılırlar.

@@ -344,7 +344,8 @@ import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import PasswordField from "../components/PasswordField.vue";
 import type { SiteBindingPayload, SiteDefaultsResult, SiteRecord, SitePreview } from "../api/sites";
-import { getSiteDeletionPlan, getSitePreview } from "../api/sites";
+import { getSitePreview } from "../api/sites";
+import { loadSiteDeletionImpact } from "../composables/siteDeletionImpact";
 import { getPanelPreferences } from "../api/panelSettings";
 import { useConfirm } from "../components/ConfirmDialog.vue";
 import TablePager from "../components/TablePager.vue";
@@ -781,51 +782,17 @@ async function handleStopSite(siteName: string) {
 
 async function handleDeleteSite(siteName: string) {
   // profesyonel paneller gibi: silmeden önce siteye bağlı tüm kaynakları göster, sonra cascade sil.
-  let lines: string[] = [];
-  try {
-    const plan = await getSiteDeletionPlan(siteName);
-    const items: string[] = [];
-    if (plan.mailDomains.length) {
-      items.push(`${t("panel.sites.deletePlan.mail")}: ${plan.mailDomains.join(", ")}`);
-    }
-    if (plan.databases.length) {
-      items.push(`${t("panel.sites.deletePlan.databases")}: ${plan.databases.join(", ")}`);
-    }
-    if (plan.ftpUsers.length) {
-      items.push(`${t("panel.sites.deletePlan.ftp")}: ${plan.ftpUsers.join(", ")}`);
-    }
-    if (plan.hasDnsZone) {
-      items.push(t("panel.sites.deletePlan.dns"));
-    }
-    if (plan.hasReverseProxy) {
-      items.push(t("panel.sites.deletePlan.proxy"));
-    }
-    if (plan.hasDiskQuota) {
-      items.push(t("panel.sites.deletePlan.quota"));
-    }
-    if (plan.hasGitDeployment) {
-      items.push(t("panel.sites.deletePlan.git"));
-    }
-    if (plan.customerAssignments > 0) {
-      items.push(`${t("panel.sites.deletePlan.customers")}: ${plan.customerAssignments}`);
-    }
-    // Zamanlanmış görevler ayrıca yazılır: bunlar site silinse de tetiklenmeye devam eden
-    // gerçek Windows görevleridir, yani kullanıcının en çok şaşıracağı kalem budur.
-    if (plan.scheduledTasks > 0) {
-      items.push(`${t("panel.sites.deletePlan.scheduledTasks")}: ${plan.scheduledTasks}`);
-    }
-    items.push(`${t("panel.sites.deletePlan.files")}: ${plan.applicationRootPath || plan.physicalPath}`);
-    lines = items;
-  } catch {
+  // Liste site panosuyla AYNI modülden gelir (composables/siteDeletionImpact.ts).
+  const lines = await loadSiteDeletionImpact(siteName, t);
+  if (!lines) {
     /*
-     * Plan OKUNAMADI — bu, "silinecek bir şey yok" DEMEK DEĞİLDİR.
-     *
-     * Eskiden liste sessizce BOŞ kalıyordu ve kullanıcı, etkilenecek kalem olmadığını sanarak
-     * site adını yazıp onaylıyordu; oysa silme yine de veritabanlarını, posta alanlarını ve
-     * zamanlanmış görevleri düşürüyordu. Onay diyaloğunun boş "etkilenecekler" kutusu burada
-     * YALAN söylüyordu. Artık listenin okunamadığı açıkça yazılır.
+     * Plan OKUNAMADI — bu, "silinecek bir şey yok" DEMEK DEĞİLDİR. Onay diyaloğu boş ya da
+     * "okunamadı" yazan bir kutuyla açılırsa kullanıcı etkilenen kaynak olmadığını sanıp site
+     * adını yazar; oysa silme veritabanlarını, posta alanlarını ve zamanlanmış görevleri düşürür.
+     * Bu yüzden onay HİÇ açılmaz.
      */
-    lines = [t("panel.sites.deletePlan.unavailable")];
+    showNotice(t("panel.sites.deletePlan.unavailableBlocked"), true);
+    return;
   }
 
   // Yüksek riskli onay: kullanıcı devam etmek için site adını birebir yazmalı.
