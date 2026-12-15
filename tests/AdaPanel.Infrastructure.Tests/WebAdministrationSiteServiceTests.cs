@@ -1,3 +1,4 @@
+using AdaPanel.Core.Common;
 using System.Runtime.InteropServices;
 using AdaPanel.Core.Dtos.Sites;
 using AdaPanel.Core.Interfaces;
@@ -101,6 +102,51 @@ public sealed class WebAdministrationSiteServiceTests
     {
         Assert.False(WebAdministrationSiteService.IsSystemSite(
             CreateSite("adapanel.host", "*:80:www.adapanel.host")));
+    }
+
+    // 44: başka sitenin bağlamasıyla çakışan ekleme reddedilir; hata iletisi sahibi söylemez.
+    [Theory]
+    [InlineData("http", "*", 80, "musteri-a.com", true)]
+    [InlineData("http", "*", 80, "MUSTERI-A.COM", true)]
+    [InlineData("http", "10.0.0.5", 80, "musteri-a.com", true)]
+    [InlineData("http", "*", 81, "musteri-a.com", false)]
+    [InlineData("http", "*", 80, "baska.com", false)]
+    [InlineData("https", "*", 80, "musteri-a.com", false)]
+    public void Binding_owned_by_another_site_is_rejected_without_naming_the_owner(string protocol, string ip, int port, string host, bool conflict)
+    {
+        var other = new BindingSite("gizli-site-adi-A", new FakeProtocolBinding("http", "*:80:musteri-a.com"));
+        var own = new BindingSite("kendi", new FakeProtocolBinding("http", "*:80:kendi.com"));
+        var sites = new object[] { other, own };
+
+        if (!conflict)
+        {
+            WebAdministrationSiteService.EnsureNoForeignBindingConflict(sites, "kendi", protocol, ip, port, host);
+            return;
+        }
+
+        var error = Assert.Throws<AppException>(() =>
+            WebAdministrationSiteService.EnsureNoForeignBindingConflict(sites, "kendi", protocol, ip, port, host));
+        Assert.Equal("sites.binding_conflict", error.MessageKey);
+        Assert.DoesNotContain("gizli-site-adi-A", error.Message + error.MessageKey + error.Details, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_sites_own_bindings_do_not_count_as_a_foreign_conflict()
+    {
+        var own = new BindingSite("kendi", new FakeProtocolBinding("http", "*:80:kendi.com"));
+        WebAdministrationSiteService.EnsureNoForeignBindingConflict(new object[] { own }, "KENDI", "http", "*", 80, "kendi.com");
+    }
+
+    private sealed class BindingSite(string name, params FakeProtocolBinding[] bindings)
+    {
+        public string Name { get; } = name;
+        public IReadOnlyCollection<FakeProtocolBinding> Bindings { get; } = bindings;
+    }
+
+    private sealed class FakeProtocolBinding(string protocol, string information)
+    {
+        public string Protocol { get; } = protocol;
+        public string BindingInformation { get; } = information;
     }
 
     private static SiteDto CreateSite(string name, params string[] bindingInformations)
