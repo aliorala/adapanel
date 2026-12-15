@@ -348,7 +348,7 @@
          Kota/askı işlemleri kullanıcı düzenlemenin parçasıdır; ayrı bir ekrana göndermek
          yöneticiyi iki yer arasında gezdirirdi. -->
     <div v-if="selectedUserId && selectedUserIsCustomer" class="form-surface">
-      <SubscriptionCard :user-id="selectedUserId" manageable />
+      <SubscriptionCard :user-id="selectedUserId" manageable @changed="onSubscriptionChanged" />
     </div>
 
     <!-- BAYİ TAVANI (yalnız yönetici): bayinin müşterilerine dağıtabileceği toplam site / disk. 0 = sınırsız.
@@ -1056,13 +1056,38 @@ function selectUser(user: ManagedUser) {
   selectedUserForm.isActive = user.isActive;
 }
 
+/**
+ * Güncelleme isteği. Plana bağlı müşteride limit alanları GÖNDERİLMEZ (limit plandan gelir): sunucu gönderilmeyen
+ * alanı "değiştirme isteği yok" sayar; eski ekran değeri yüzünden yanlış reddetme olmaz.
+ */
+function updatePayload() {
+  const { maxSites, maxDiskMb, maxDatabases, maxMailboxes, maxScheduledTasks, ...rest } = selectedUserForm;
+  const base = { ...rest, ownerId: selectedUserForm.ownerId || null };
+  return selectedPlanName.value
+    ? base
+    : { ...base, maxSites, maxDiskMb, maxDatabases, maxMailboxes, maxScheduledTasks };
+}
+
+/** Abonelik kartında plan/süre/askı değişti: kullanıcı kaydı ve form SUNUCUDAN tazelenir. */
+async function onSubscriptionChanged() {
+  try {
+    await authStore.fetchUsers();
+    const fresh = authStore.users.find((user) => user.id === selectedUserId.value);
+    if (fresh) {
+      selectUser(fresh);
+    }
+  } catch (error) {
+    notify(resolveApiMessage(error), true);
+  }
+}
+
 async function saveUserChanges() {
   if (!selectedUserId.value) {
     return;
   }
 
   try {
-    await authStore.updateUser(selectedUserId.value, { ...selectedUserForm, ownerId: selectedUserForm.ownerId || null });
+    await authStore.updateUser(selectedUserId.value, updatePayload());
     if (selectedUserId.value === authStore.session?.user?.id) {
       await authStore.fetchSession();
     }

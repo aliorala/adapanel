@@ -1,4 +1,5 @@
 using AdaPanel.Api.Extensions;
+using AdaPanel.Api.Security;
 using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Users;
@@ -81,6 +82,9 @@ public sealed class ServicePlansController(
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<ServicePlanDto>>> UpdateAsync(string id, [FromBody] ServicePlanRequest request, CancellationToken cancellationToken)
     {
+        // SABİT KİLİT SIRASI: önce PLAN, sonra bayiler (kimlik sırasıyla). Plan bağlayan/oluştururken bağlayan
+        // yollar da aynı sırayı izler; plan bu kilit İÇİNDE okunur ve yazılır.
+        using var planKilidi = await ResellerQuotaGuard.EnterPlanAsync(id, cancellationToken);
         await EnsureYonetilebilirAsync(id, cancellationToken);
 
         if (User.IsInRole("Reseller"))
@@ -125,7 +129,16 @@ public sealed class ServicePlansController(
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<object>>> DeleteAsync(string id, CancellationToken cancellationToken)
     {
+        using var planKilidi = await ResellerQuotaGuard.EnterPlanAsync(id, cancellationToken);
         await EnsureYonetilebilirAsync(id, cancellationToken);
+
+        // Plan silinince bağlı müşterilerin ESKİ (bağlama anından kalma) kayıt değerleri geçerli olurdu: tavan
+        // sessizce delinir ya da müşteri küçülürdü. Silmeden ÖNCE o an geçerli (plandan gelen) limitler kayda
+        // yazılır; böylece toplam değişmez ve ayrıca denetim gerekmez. Bayi kilitleri yine alınır (denetle-yaz
+        // sırasındaki öteki yollarla çakışmasın).
+        using var tavanKilidi = await ResellerQuotaGuard.EnterAllAsync(
+            await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken), cancellationToken);
+        await customerScopes.FreezePlanLimitsAsync(id, cancellationToken);
 
         // Silmeden önce okunur: silinen planın adı/limitleri sonradan hiçbir yerden öğrenilemez,
         // oysa o plana bağlı abonelikler kayıtta bu plan kimliğiyle anılır.
@@ -147,29 +160,16 @@ public sealed class ServicePlansController(
 
     /// <summary>
     /// YÖNETİCİ plan büyütürken takılırsa hangi bayinin hangi sınırının aşıldığı yöneticiye söylenir
-    /// (bayiye yazılmış "yöneticinizden isteyin" metni yerine). Bayi adı yalnız yöneticiye gider; bayi/kiracı
-    /// bu yoldan geçmez.
+    /// (bayiye yazılmış "yöneticinizden isteyin" metni yerine). Bayi adı yalnız yöneticiye gider.
     /// </summary>
     private async Task EnsureAdminPlanChangeFitsAsync(string id, ServicePlanRequest request, CancellationToken cancellationToken)
     {
         foreach (var bayi in await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken))
         {
-            try
-            {
-                await ResellerQuotaGuard.EnsurePlanChangeFitsForAsync(
-                    resellerQuotas, customerScopes, bayi, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
-            }
-            catch (AppException exception) when (exception.MessageKey is "reseller.site_quota_exceeded" or "reseller.disk_quota_exceeded")
-            {
-                var site = exception.MessageKey == "reseller.site_quota_exceeded";
-                var tavan = await resellerQuotas.GetQuotaAsync(bayi, cancellationToken);
-                var ad = HttpContext.RequestServices?.GetService<AdaPanel.Data.Persistence.AdaPanelDbContext>() is { } db
-                    ? await db.Users.Where(user => user.Id == bayi).Select(user => user.UserName).FirstOrDefaultAsync(cancellationToken)
-                    : null;
-                throw new AppException(
-                    "plans.exceeds_reseller_quota", 409, 409,
-                    $"reseller: {ad ?? "?"} ({bayi:N}); limit: {(site ? $"sites {tavan?.MaxSites}" : $"disk {tavan?.MaxDiskMb} MB")}");
-            }
+            await ResellerQuotaGuard.AdminViewAsync(
+                () => ResellerQuotaGuard.EnsurePlanChangeFitsForAsync(
+                    resellerQuotas, customerScopes, bayi, id, request.MaxSites, request.MaxDiskMb, cancellationToken),
+                resellerQuotas, bayi, ResellerCeiling.NameOf(HttpContext), "plans.exceeds_reseller_quota", cancellationToken);
         }
     }
 

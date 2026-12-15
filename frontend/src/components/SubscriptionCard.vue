@@ -133,6 +133,12 @@ const props = withDefaults(
   { userId: "", manageable: false }
 );
 
+/**
+ * Plan bağı / süre / askı DEĞİŞİNCE bildirir: limitleri aboneliğe bağlı olan kardeş ekranlar (kullanıcı formu)
+ * eski değerle kalmasın, sonraki kaydı "limitler plandan gelir" diye yanlışlıkla reddetmesin.
+ */
+const emit = defineEmits<{ (event: "changed"): void }>();
+
 const { t } = useI18n();
 const { confirm } = useConfirm();
 
@@ -246,6 +252,7 @@ async function calistir(islem: () => Promise<SubscriptionUsage>) {
     usage.value = await islem();
     selectedPlanId.value = usage.value.planId;
     expiryInput.value = expiryDay(usage.value.expiresAtUtc);
+    emit("changed");
   } catch (err) {
     error.value = resolveApiMessage(err);
     // Başarısız işlemde seçim GERİ ALINIR: aksi halde ekran, sunucuda olmayan bir durumu gösterirdi.

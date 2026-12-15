@@ -773,6 +773,19 @@ public sealed class CustomerScopeService(
                    ?? throw new AppException("plans.not_found", 404, 404);
         }
 
+        // BAĞI ÇÖZERKEN o an GEÇERLİ olan (plandan gelen) limitler kayda yazılır: kayıttaki değer bağlama
+        // anından kalmadır ve plan sonradan değiştiyse eskidir; onu geçerli kılmak toplamı sessizce değiştirirdi
+        // (tavan delinir ya da müşteri küçülürdü). Plan silinmişse kayıttaki son değer zaten geçerlidir.
+        ServicePlanDto? eskiPlan = null;
+        if (plan is null)
+        {
+            var onceki = ResolveEffective(await LoadAsync(cancellationToken), userId);
+            if (!string.IsNullOrWhiteSpace(onceki?.PlanId))
+            {
+                eskiPlan = await servicePlans.GetPlanAsync(onceki!.PlanId!, cancellationToken);
+            }
+        }
+
         await fileStore.UpdateAsync(StatePath, NewState(), existing =>
         {
             var state = Wrap(existing);
@@ -783,26 +796,57 @@ public sealed class CustomerScopeService(
                 state[key] = entry;
             }
 
+            if (eskiPlan is not null && string.Equals(entry.PlanId, eskiPlan.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                KopyalaLimitler(entry, eskiPlan);
+            }
+
             entry.PlanId = plan is null ? null : plan.Id;
 
             if (plan is not null)
             {
                 // Bağ kurulurken kayda da yazıyoruz: plan sonradan SİLİNİRSE limitler sıfırlanıp
                 // abonelik sessizce "sınırsız" hâle gelmesin (bkz. GetScopeAsync).
-                entry.MaxSites = plan.MaxSites;
-                entry.MaxDiskMb = plan.MaxDiskMb;
-                entry.MaxDatabases = plan.MaxDatabases;
-                entry.MaxMailboxes = plan.MaxMailboxes;
-                entry.MaxScheduledTasks = plan.MaxScheduledTasks;
-                entry.MaxFtpUsers = plan.MaxFtpUsers;
-                entry.MaxTrafficGbPerMonth = plan.MaxTrafficGbPerMonth;
+                KopyalaLimitler(entry, plan);
 
                 // Süre YALNIZCA daha önce belirlenmemişse hesaplanır. Aksi hâlde plan her
                 // güncellendiğinde müşterinin bitiş tarihi ileri kayar ve süre fiilen işlemezdi.
                 if (plan.ValidityDays > 0 && entry.ExpiresAtUtc is null)
                 {
-                    entry.ExpiresAtUtc = SubscriptionExpiry.TodayStoredValue(DateTime.UtcNow).AddDays(plan.ValidityDays);
+                    entry.ExpiresAtUtc = SubscriptionExpiry.AddDaysClamped(SubscriptionExpiry.TodayStoredValue(DateTime.UtcNow), plan.ValidityDays);
                 }
+            }
+
+            return state;
+        }, cancellationToken);
+    }
+
+    private static void KopyalaLimitler(ScopeEntry entry, ServicePlanDto plan)
+    {
+        entry.MaxSites = plan.MaxSites;
+        entry.MaxDiskMb = plan.MaxDiskMb;
+        entry.MaxDatabases = plan.MaxDatabases;
+        entry.MaxMailboxes = plan.MaxMailboxes;
+        entry.MaxScheduledTasks = plan.MaxScheduledTasks;
+        entry.MaxFtpUsers = plan.MaxFtpUsers;
+        entry.MaxTrafficGbPerMonth = plan.MaxTrafficGbPerMonth;
+    }
+
+    /// <inheritdoc />
+    public async Task FreezePlanLimitsAsync(string planId, CancellationToken cancellationToken = default)
+    {
+        var plan = await servicePlans.GetPlanAsync(planId, cancellationToken);
+        if (plan is null)
+        {
+            return;
+        }
+
+        await fileStore.UpdateAsync(StatePath, NewState(), existing =>
+        {
+            var state = Wrap(existing);
+            foreach (var entry in state.Values.Where(item => string.Equals(item.PlanId, planId, StringComparison.OrdinalIgnoreCase)))
+            {
+                KopyalaLimitler(entry, plan);
             }
 
             return state;

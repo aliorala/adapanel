@@ -91,8 +91,16 @@ public sealed class SubscriptionsController(
 
         // DENETLE + YAZ TEK KİLİTTE: iki eşzamanlı plan bağlama tavanın son payını ikisi de boş
         // görürse toplam tavanı aşardı. Kilit bayi başına (ResellerQuotaGuard.EnterAsync).
-        using var tavanKilidi = CustomerAccess.IsReseller(User)
-            ? await ResellerQuotaGuard.EnterAsync(User.GetRequiredUserId(), cancellationToken)
+        // SABİT SIRA: önce plan(lar) (bağlanacak + çözülecekse mevcut), sonra bayi. Plan bu kilit İÇİNDE okunur:
+        // denetim ile yazma arasında plan büyüyemez.
+        var mevcutPlan = (await customerScopes.GetScopeAsync(userId, cancellationToken)).PlanId;
+        using var planKilidi = await ResellerQuotaGuard.EnterPlansAsync([request.PlanId, mevcutPlan], cancellationToken);
+        // Yönetici de bayinin müşterisine plan bağlarken AYNI tavana ve AYNI kilide tabidir (sahibi bayi).
+        var tavanBayisi = CustomerAccess.IsReseller(User)
+            ? User.GetRequiredUserId()
+            : await customerScopes.GetOwnerAsync(userId, cancellationToken);
+        using var tavanKilidi = tavanBayisi is { } kilitBayi
+            ? await ResellerQuotaGuard.EnterAsync(kilitBayi, cancellationToken)
             : null;
         await EnsurePlanUsableAsync(userId, request.PlanId, cancellationToken);
 
@@ -339,34 +347,50 @@ public sealed class SubscriptionsController(
     /// </remarks>
     private async Task EnsurePlanUsableAsync(Guid customerId, string? planId, CancellationToken cancellationToken)
     {
-        if (!CustomerAccess.IsReseller(User))
+        var bayiMi = CustomerAccess.IsReseller(User);
+        var bayiId = bayiMi ? User.GetRequiredUserId() : await customerScopes.GetOwnerAsync(customerId, cancellationToken);
+        if (bayiId is not { } tavanBayi)
         {
-            return;
+            return; // sahibi bayi olmayan müşteri (yönetici doğrudan): tavan yok
         }
 
-        var bayiId = User.GetRequiredUserId();
+        async Task DenetleAsync(int maxSites, int maxDiskMb)
+        {
+            Task Kontrol() => ResellerQuotaGuard.EnsureAllocationFitsAsync(
+                resellerQuotas, customerScopes, tavanBayi, customerId, maxSites, maxDiskMb, cancellationToken);
+            if (bayiMi)
+            {
+                await Kontrol();
+            }
+            else
+            {
+                await ResellerQuotaGuard.AdminViewAsync(
+                    Kontrol, resellerQuotas, tavanBayi, ResellerCeiling.NameOf(HttpContext), ResellerCeiling.AdminKey, cancellationToken);
+            }
+        }
 
         if (string.IsNullOrWhiteSpace(planId))
         {
-            // Plan bağını KALDIRMAK, müşteriyi kayıttaki özel limitlere döndürür; tavan denetimi
-            // o değerlerle yapılır.
+            // Bağı KALDIRMAK: SetPlanAsync kayda o an geçerli (plandan gelen) limitleri yazar, yani çözüldükten
+            // sonra geçerli olacak değer = şu anki etkin değer. Aynı kilitte yine denetlenir.
             var mevcut = await customerScopes.GetScopeAsync(customerId, cancellationToken);
-            await ResellerQuotaGuard.EnsureAllocationFitsAsync(
-                resellerQuotas, customerScopes, bayiId, customerId, mevcut.MaxSites, mevcut.MaxDiskMb, cancellationToken);
+            await DenetleAsync(mevcut.MaxSites, mevcut.MaxDiskMb);
             return;
         }
 
         var plan = await servicePlans.GetPlanAsync(planId, cancellationToken)
             ?? throw new Core.Common.AppException("plans.not_found", 404, 404);
 
-        var benim = bayiId.ToString("N");
-        if (plan.OwnerId.Length > 0 && !string.Equals(plan.OwnerId, benim, StringComparison.OrdinalIgnoreCase))
+        if (bayiMi)
         {
-            throw new Core.Common.AppException("users.forbidden", 403, 403);
+            var benim = tavanBayi.ToString("N");
+            if (plan.OwnerId.Length > 0 && !string.Equals(plan.OwnerId, benim, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Core.Common.AppException("users.forbidden", 403, 403);
+            }
         }
 
-        await ResellerQuotaGuard.EnsureAllocationFitsAsync(
-            resellerQuotas, customerScopes, bayiId, customerId, plan.MaxSites, plan.MaxDiskMb, cancellationToken);
+        await DenetleAsync(plan.MaxSites, plan.MaxDiskMb);
     }
 }
 

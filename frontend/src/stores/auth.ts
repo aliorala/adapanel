@@ -145,11 +145,12 @@ type UpdateUserPayload = {
   preferredLanguage: string;
   isActive: boolean;
   assignedSites: string[];
-  maxSites: number;
-  maxDiskMb: number;
-  maxDatabases: number;
-  maxMailboxes: number;
-  maxScheduledTasks: number;
+  /** Plana bağlı müşteride gönderilmez (limit plandan gelir). */
+  maxSites?: number;
+  maxDiskMb?: number;
+  maxDatabases?: number;
+  maxMailboxes?: number;
+  maxScheduledTasks?: number;
 };
 
 type AccountStore = { session: CurrentSession | null; twoFactorSetup: TwoFactorSetup | null };

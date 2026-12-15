@@ -354,6 +354,13 @@ public sealed class SubscriptionResourceSuspender(
                             owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
                         }
                     }
+                    catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
+                    {
+                        // Sahip BELİRSİZ: kimin sitesi olduğu bilinmiyor; başkasının sitesini açmamak için ATLANIR
+                        // (kayıt korunur, yönetici siteyi tek hesaba atayınca açılır) ve günlüğe uyarı yazılır.
+                        logger.LogWarning("Askı kaldırma: '{Site}' sahibi belirsiz; site başlatılmadı (yönetici siteyi tek hesaba atamalı).", siteName);
+                        continue;
+                    }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
                         logger.LogWarning(exception, "Askı kaldırma: '{Site}' sahibi okunamadı; site yine de başlatılıyor.", siteName);

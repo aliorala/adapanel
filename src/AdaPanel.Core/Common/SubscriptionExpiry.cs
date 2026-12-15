@@ -30,11 +30,35 @@ public static class SubscriptionExpiry
     };
 
     /// <summary>Kayıtlı değerin Türkiye takvimindeki günü (saat 00:00).</summary>
-    public static DateTime DateOf(DateTime expiresAtUtc) => (AsUtc(expiresAtUtc) + TurkeyOffset).Date;
+    /// <remarks>Uç değerler (Min/Max) istisnasız çalışır: taşan toplama sınıra sıkıştırılır.</remarks>
+    public static DateTime DateOf(DateTime expiresAtUtc)
+    {
+        var utc = AsUtc(expiresAtUtc);
+        return utc > DateTime.MaxValue - TurkeyOffset ? DateTime.MaxValue.Date : (utc + TurkeyOffset).Date;
+    }
 
     /// <summary>Aboneliğin kapanacağı an (UTC): bitiş gününü izleyen günün Türkiye 00:00'ı.</summary>
     public static DateTime EndInstantUtc(DateTime expiresAtUtc)
-        => DateTime.SpecifyKind(DateOf(expiresAtUtc).AddDays(1) - TurkeyOffset, DateTimeKind.Utc);
+    {
+        var gun = DateOf(expiresAtUtc);
+        // En son günün sonu temsil edilemez: "hiç bitmeyen" sayılır (en büyük an).
+        return gun >= DateTime.MaxValue.Date
+            ? DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc)
+            : DateTime.SpecifyKind(gun.AddDays(1) - TurkeyOffset, DateTimeKind.Utc);
+    }
+
+    /// <summary>Kayıt biçimindeki güne gün ekler; taşarsa sınıra sıkıştırır (istisna atmaz).</summary>
+    public static DateTime AddDaysClamped(DateTime value, int days)
+    {
+        try
+        {
+            return value.AddDays(days);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTime.SpecifyKind(days > 0 ? DateTime.MaxValue.Date : DateTime.MinValue, DateTimeKind.Utc);
+        }
+    }
 
     public static bool IsExpired(DateTime? expiresAtUtc, DateTime nowUtc)
         => expiresAtUtc is { } bitis && AsUtc(nowUtc) >= EndInstantUtc(bitis);

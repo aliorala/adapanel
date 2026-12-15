@@ -31,6 +31,9 @@ public static class ResellerQuotaGuard
     /// yalnız okunabilirlik ve testlerin başvurusu için var.
     /// </para>
     /// </summary>
+    /// <summary>YÖNETİCİ işleminde tavan aşıldı (iletide hangi bayi ve hangi sınır olduğu yazar).</summary>
+    public const string AdminCeilingKey = "reseller.ceiling_exceeded_admin";
+
     public const string SiteQuotaKey = "reseller.site_quota_exceeded";
 
     /// <summary>Bayi disk tavanı aşıldı (gerekçe: <see cref="SiteQuotaKey"/>).</summary>
@@ -227,6 +230,10 @@ public static class ResellerQuotaGuard
         var diskSinirsiz = false;
         var siteArtis = extraOwnSites > 0;
         var diskArtis = false;
+        // Sınırsızdan sayıya geçiş: SINIRSIZLIĞI azaltır (artış sayılmaz, "sınırsız pay var" gerekçesiyle reddedilmez)
+        // ama ölçülen toplamı büyütür; yeni toplam tavanı aşıyorsa yine reddedilir.
+        var siteOlcuArtisi = false;
+        var diskOlcuArtisi = false;
 
         foreach (var musteriId in sahip)
         {
@@ -238,6 +245,8 @@ public static class ResellerQuotaGuard
             {
                 siteArtis |= Increases(site, isNew: false, degisim.NewMaxSites);
                 diskArtis |= Increases(disk, isNew: false, degisim.NewMaxDiskMb);
+                siteOlcuArtisi |= site <= 0 && degisim.NewMaxSites > 0;
+                diskOlcuArtisi |= disk <= 0 && degisim.NewMaxDiskMb > 0;
                 site = degisim.NewMaxSites;
                 disk = degisim.NewMaxDiskMb;
             }
@@ -257,12 +266,14 @@ public static class ResellerQuotaGuard
 
         siteToplam += (await scopes.GetAssignedSitesAsync(resellerId, cancellationToken)).Count + extraOwnSites;
 
-        if (tavan.MaxSites > 0 && siteArtis && (siteSinirsiz || siteToplam > tavan.MaxSites))
+        if (tavan.MaxSites > 0
+            && ((siteArtis && (siteSinirsiz || siteToplam > tavan.MaxSites)) || (siteOlcuArtisi && siteToplam > tavan.MaxSites)))
         {
             throw new AppException("reseller.site_quota_exceeded", 403, 403);
         }
 
-        if (tavan.MaxDiskMb > 0 && diskArtis && (diskSinirsiz || diskToplam > tavan.MaxDiskMb))
+        if (tavan.MaxDiskMb > 0
+            && ((diskArtis && (diskSinirsiz || diskToplam > tavan.MaxDiskMb)) || (diskOlcuArtisi && diskToplam > tavan.MaxDiskMb)))
         {
             throw new AppException("reseller.disk_quota_exceeded", 403, 403);
         }
@@ -291,8 +302,13 @@ public static class ResellerQuotaGuard
             return true;
         }
 
-        var oldUnlimited = oldMax <= 0;
-        return newMax <= 0 ? !oldUnlimited : newMax > (oldUnlimited ? 0 : oldMax);
+        // Sınırsızdan (0) sayıya geçiş HER ZAMAN azalıştır; sınırsıza geçiş ise (sınırlıdan) artıştır.
+        if (oldMax <= 0)
+        {
+            return false;
+        }
+
+        return newMax <= 0 || newMax > oldMax;
     }
 
     // --- Eşzamanlılık: bayi başına tek yazar ---
@@ -307,22 +323,37 @@ public static class ResellerQuotaGuard
     /// ikisi de boş görür ve toplam tavanı aşar. Kilit BAYİ başınadır: farklı bayiler birbirini
     /// beklemez. Tek süreç içinde çalışır (panel tek IIS sürecidir).
     /// </remarks>
-    public static async Task<IDisposable> EnterAsync(Guid resellerId, CancellationToken cancellationToken = default)
-    {
-        var kilit = Kilitler.GetOrAdd(resellerId, _ => new SemaphoreSlim(1, 1));
-        await kilit.WaitAsync(cancellationToken);
-        return new Lease(kilit);
-    }
+    public static Task<IDisposable> EnterAsync(Guid resellerId, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+        => AcquireAsync(Kilitler.GetOrAdd(resellerId, _ => new SemaphoreSlim(1, 1)), DateTime.UtcNow + (timeout ?? BeklemeSiniri), cancellationToken);
 
-    /// <summary>Birden çok bayinin kilidi; kimlik sırasıyla alınır (kilitlenme olmasın).</summary>
-    public static async Task<IDisposable> EnterAllAsync(IEnumerable<Guid> resellerIds, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Kilit beklemesinin üst sınırı. Klon/site kurulumu sürerken bekleyen istek sonsuza dek asılı kalmaz:
+    /// süre dolunca anlaşılır bir 409 (<c>quota.busy</c>) alır. Testler kısaltabilir.
+    /// </summary>
+    public static TimeSpan BeklemeSiniri { get; set; } = TimeSpan.FromSeconds(30);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> PlanKilitleri
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// PLAN başına kilit: planı OKUYAN-sonra-yazan işlemler (bağlama, oluştururken bağlama, plan güncelleme/silme)
+    /// planın okunduğu andan yazıldığı ana kadar planın değişmediğini bu kilitle garanti eder.
+    /// SABİT SIRA: önce plan, sonra bayi (kimlik sırasıyla). Başka sıra kilitlenme doğurur.
+    /// </summary>
+    public static Task<IDisposable> EnterPlanAsync(string planId, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+        => AcquireAsync(PlanKilitleri.GetOrAdd((planId ?? string.Empty).Trim(), _ => new SemaphoreSlim(1, 1)), DateTime.UtcNow + (timeout ?? BeklemeSiniri), cancellationToken);
+
+    /// <summary>Birden çok plan kilidi (ör. bağ değişirken eski + yeni plan), kimlik sırasıyla.</summary>
+    public static async Task<IDisposable> EnterPlansAsync(IEnumerable<string?> planIds, CancellationToken cancellationToken = default)
     {
+        var sinir = DateTime.UtcNow + BeklemeSiniri;
         var alinan = new List<IDisposable>();
         try
         {
-            foreach (var id in resellerIds.Distinct().OrderBy(id => id))
+            foreach (var id in planIds.Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id!.Trim())
+                         .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
             {
-                alinan.Add(await EnterAsync(id, cancellationToken));
+                alinan.Add(await AcquireAsync(PlanKilitleri.GetOrAdd(id, _ => new SemaphoreSlim(1, 1)), sinir, cancellationToken));
             }
         }
         catch
@@ -336,6 +367,85 @@ public static class ResellerQuotaGuard
         }
 
         return new Lease(alinan);
+    }
+
+    private static async Task<IDisposable> AcquireAsync(SemaphoreSlim kilit, DateTime sinirUtc, CancellationToken cancellationToken)
+    {
+        var kalan = sinirUtc - DateTime.UtcNow;
+        if (kalan < TimeSpan.Zero)
+        {
+            kalan = TimeSpan.Zero;
+        }
+
+        if (!await kilit.WaitAsync(kalan, cancellationToken))
+        {
+            throw new AppException("quota.busy", 409, 409);
+        }
+
+        return new Lease(kilit);
+    }
+
+    /// <summary>
+    /// Birden çok bayinin kilidi; kimlik sırasıyla alınır (kilitlenme olmasın). Toplam bekleme tek süre sınırına bağlıdır.
+    /// </summary>
+    /// <remarks>
+    /// "Tut ve bekle" YOK: sıradaki kilit kısa sürede alınamazsa o ana dek alınanlar BIRAKILIR, meşgul kilit
+    /// hiçbir şey tutmadan beklenir ve baştan denenir. Aksi hâlde uzun süren bir klon yüzünden bu istek, ilgisiz
+    /// bir bayinin kilidini tutarak onu da bekletirdi.
+    /// </remarks>
+    public static async Task<IDisposable> EnterAllAsync(IEnumerable<Guid> resellerIds, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+    {
+        var sinir = DateTime.UtcNow + (timeout ?? BeklemeSiniri);
+        var kilitler = resellerIds.Distinct().OrderBy(id => id)
+            .Select(id => Kilitler.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
+        var dilim = TimeSpan.FromMilliseconds(100);
+
+        while (true)
+        {
+            var alinan = new List<IDisposable>();
+            SemaphoreSlim? mesgul = null;
+            try
+            {
+                foreach (var kilit in kilitler)
+                {
+                    if (alinan.Count == 0)
+                    {
+                        alinan.Add(await AcquireAsync(kilit, sinir, cancellationToken));
+                    }
+                    else if (await kilit.WaitAsync(dilim, cancellationToken))
+                    {
+                        alinan.Add(new Lease(kilit));
+                    }
+                    else
+                    {
+                        mesgul = kilit;
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                foreach (var lease in alinan)
+                {
+                    lease.Dispose();
+                }
+
+                throw;
+            }
+
+            if (mesgul is null)
+            {
+                return new Lease(alinan);
+            }
+
+            foreach (var lease in alinan)
+            {
+                lease.Dispose();
+            }
+
+            // Hiçbir şey TUTMADAN meşgul kilidin boşalmasını bekle (süre sınırı içinde), sonra baştan dene.
+            (await AcquireAsync(mesgul, sinir, cancellationToken)).Dispose();
+        }
     }
 
     private sealed class Lease : IDisposable
@@ -363,6 +473,33 @@ public static class ResellerQuotaGuard
                     lease.Dispose();
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Denetimi YÖNETİCİ için çalıştırır: tavan aşılırsa hata, yöneticiye hangi bayinin hangi sınırının
+    /// aşıldığını söyler (bayi adı yalnız bu yoldan çıkar; bayi/kiracı yolları kendi iletisini alır).
+    /// </summary>
+    public static async Task AdminViewAsync(
+        Func<Task> check,
+        IResellerQuotaService quotas,
+        Guid resellerId,
+        Func<Guid, CancellationToken, Task<string?>> nameOf,
+        string messageKey,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await check();
+        }
+        catch (AppException exception) when (exception.MessageKey is SiteQuotaKey or DiskQuotaKey)
+        {
+            var site = exception.MessageKey == SiteQuotaKey;
+            var tavan = await quotas.GetQuotaAsync(resellerId, cancellationToken);
+            var ad = await nameOf(resellerId, cancellationToken);
+            throw new AppException(
+                messageKey, 409, 409,
+                $"reseller: {ad ?? "?"} ({resellerId:N}); limit: {(site ? $"sites {tavan?.MaxSites}" : $"disk {tavan?.MaxDiskMb} MB")}");
         }
     }
 

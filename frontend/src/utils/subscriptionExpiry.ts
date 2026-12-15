@@ -12,7 +12,12 @@ export function expiryDay(iso: string | null | undefined): string {
   if (!iso) return "";
   const at = new Date(iso);
   if (Number.isNaN(at.getTime())) return "";
-  return new Date(at.getTime() + TURKEY_OFFSET_MS).toISOString().slice(0, 10);
+  const shifted = new Date(at.getTime() + TURKEY_OFFSET_MS);
+  // Uç değerler (sunucudaki Min/Max ile aynı): yıl 9999'u aşan/0001'in altına inen gün sınıra sıkıştırılır;
+  // aksi hâlde toISOString "+010000-..." gibi tarih alanına yazılamayan bir biçim üretir.
+  if (Number.isNaN(shifted.getTime()) || shifted.getUTCFullYear() > 9999) return "9999-12-31";
+  if (shifted.getUTCFullYear() < 1) return "0001-01-01";
+  return shifted.toISOString().slice(0, 10);
 }
 
 /** `<input type="date">` değerinden kayıt biçimi: günün 00:00 UTC'si (sunucunun eski kayıtlarıyla aynı). */

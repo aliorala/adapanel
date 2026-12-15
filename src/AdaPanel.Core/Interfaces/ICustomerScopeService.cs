@@ -175,6 +175,13 @@ public interface ICustomerScopeService
     /// </remarks>
     Task SetPlanAsync(Guid userId, string? planId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Verilen plana bağlı bütün aboneliklerin kaydına planın O ANKİ limitlerini yazar (bağ kalır). Plan
+    /// silinmeden önce çağrılır: silinen planın yerine kayıttaki ESKİ (bağlama anından kalma) değerler
+    /// geçerli olurdu, yani kimse bilmeden toplam değişirdi. Varsayılan: işlem yok (yalnız test sahtelerinde).
+    /// </summary>
+    Task FreezePlanLimitsAsync(string planId, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     /// <summary>Aboneliğin bitiş tarihini elle ayarlar (null = süresiz).</summary>
     Task SetExpiryAsync(Guid userId, DateTime? expiresAtUtc, CancellationToken cancellationToken = default);
 
