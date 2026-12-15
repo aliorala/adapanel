@@ -9,7 +9,25 @@ type ApiEnvelope<T> = {
   code: number;
 };
 
-export type ComponentRemovalResult = { componentId: string; warnings: string[] };
+export type ComponentRemovalResult = { componentId: string; warnings: string[]; dataDeleted?: boolean; dataPaths?: string[] };
+
+/** Kaldırmadan önce: verinin nerede kalacağı, hangi kaynakların hizmeti duracağı ve onay için yazılacak ad. */
+export type ComponentRemovalImpact = {
+  componentId: string;
+  displayName: string;
+  holdsData: boolean;
+  dataKind: string;
+  dataPaths: string[];
+  externalDataPaths: string[];
+  confirmationName: string;
+  affectedDatabases: string[];
+  affectedMailDomains: string[];
+  /** false: listeler eksik olabilir; boş liste "etkilenen yok" DEMEZ. */
+  affectedMeasured: boolean;
+};
+
+/** Veriyi silmek AYRI ve açık bir istektir; sunucu bileşen adını da denetler. Varsayılan: veri korunur. */
+export type ComponentRemovalOptions = { deleteData?: boolean; confirmName?: string };
 
 export type ComponentManifestItem = {
   id: string;
@@ -165,8 +183,35 @@ export async function installSoftwareDefaults(expectedIds?: readonly string[]): 
   return results;
 }
 
-export async function removeSoftwareComponent(componentId: string): Promise<ComponentRemovalResult> {
-  const response = await apiClient.delete<ApiEnvelope<unknown>>(`/software/${encodeURIComponent(componentId)}`);
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+}
+
+export async function getComponentRemovalImpact(componentId: string): Promise<ComponentRemovalImpact> {
+  const response = await apiClient.get<ApiEnvelope<unknown>>(`/software/${encodeURIComponent(componentId)}/removal-impact`);
+  const data = response.data?.data as Partial<ComponentRemovalImpact> | null;
+  if (response.data?.success !== true || !data || data.componentId !== componentId || typeof data.holdsData !== "boolean") {
+    throw new UserFacingError("panel.software.resultUnconfirmed");
+  }
+  return {
+    componentId,
+    displayName: typeof data.displayName === "string" ? data.displayName : componentId,
+    holdsData: data.holdsData,
+    dataKind: typeof data.dataKind === "string" ? data.dataKind : "",
+    dataPaths: stringList(data.dataPaths),
+    externalDataPaths: stringList(data.externalDataPaths),
+    confirmationName: typeof data.confirmationName === "string" && data.confirmationName ? data.confirmationName : componentId,
+    affectedDatabases: stringList(data.affectedDatabases),
+    affectedMailDomains: stringList(data.affectedMailDomains),
+    affectedMeasured: data.affectedMeasured !== false
+  };
+}
+
+export async function removeSoftwareComponent(componentId: string, options: ComponentRemovalOptions = {}): Promise<ComponentRemovalResult> {
+  const url = `/software/${encodeURIComponent(componentId)}`;
+  const response = options.deleteData
+    ? await apiClient.delete<ApiEnvelope<unknown>>(url, { params: { deleteData: true, confirmName: options.confirmName ?? "" } })
+    : await apiClient.delete<ApiEnvelope<unknown>>(url);
   const envelope = response.data;
   const result = envelope?.data as Partial<ComponentRemovalResult> | null;
   if (envelope?.success !== true || !result || result.componentId !== componentId ||
@@ -174,7 +219,13 @@ export async function removeSoftwareComponent(componentId: string): Promise<Comp
       result.warnings.some(warning => typeof warning !== "string" || !warning.trim())))) {
     throw new UserFacingError("panel.software.resultUnconfirmed");
   }
-  return { componentId, warnings: [...(result.warnings ?? [])] };
+  const dataPaths = stringList(result.dataPaths);
+  return {
+    componentId,
+    warnings: [...(result.warnings ?? [])],
+    ...(result.dataDeleted === true ? { dataDeleted: true } : {}),
+    ...(dataPaths.length ? { dataPaths } : {})
+  };
 }
 
 /**

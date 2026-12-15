@@ -3,7 +3,7 @@ import { toRaw } from "vue";
 import { CanceledError } from "axios";
 import { apiClient, getSessionEpoch } from "../api/client";
 import type { OperationProgress } from "./setup";
-import { installSoftwareComponent, installSoftwareDefaults, measuredSoftwareCatalog, removeSoftwareComponent, type ComponentInstallResult, type ComponentRemovalResult, type SoftwareCatalog } from "../api/software";
+import { installSoftwareComponent, installSoftwareDefaults, measuredSoftwareCatalog, removeSoftwareComponent, type ComponentInstallResult, type ComponentRemovalOptions, type ComponentRemovalResult, type SoftwareCatalog } from "../api/software";
 export type { ComponentInstallResult, ComponentManifestItem, InstalledComponent, SoftwareCatalog } from "../api/software";
 import { UserFacingError } from "../utils/apiError";
 
@@ -226,12 +226,12 @@ export const useSoftwareStore = defineStore("software", {
         if (ownsBusy(request, "installingDefaults")) this.installingDefaults = false;
       }
     },
-    async removeComponent(componentId: string) {
+    async removeComponent(componentId: string, options?: ComponentRemovalOptions) {
       const request = beginRequest(this, "removingComponentId", true);
       this.removingComponentId = componentId;
 
       try {
-        const result = await removeSoftwareComponent(componentId);
+        const result = await removeSoftwareComponent(componentId, options);
         finishCatalogWrite(request);
         try {
           await this.fetchCatalog();
