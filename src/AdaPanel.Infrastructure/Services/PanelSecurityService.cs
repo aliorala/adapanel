@@ -106,11 +106,11 @@ public sealed partial class PanelSecurityService(
         {
             allowedIpAddresses = await GetAllowedIpAddressesAsync(cancellationToken);
         }
-        catch (InvalidOperationException exception)
+        catch (StoredAllowListCorruptException exception)
         {
             // Saklı liste BOZUK (geçersiz adres). Her isteği 500'e düşürmek de, kısıtı sessizce kaldırmak da
             // yanlış: GÜVENLİ YÖNDE KAPALI kalırız (kimseyi içeri almayız) ve nedeni ile çıkış yolunu söyleriz.
-            if (logger is not null && ShouldLogCorruption(exception.Message, DateTime.UtcNow)) Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, exception,
+            if (logger is not null && ShouldLogCorruption(exception.StoredValue, DateTime.UtcNow)) Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, exception,
                 "Panel IP izin listesi bozuk (geçersiz adres): bütün adresler reddediliyor. Çıkış yolu: sunucuda " +
                 "'config\\recover-access.flag' dosyasını oluşturup servisi yeniden başlatın; bayrak izin listesini temizler.");
             return false;
@@ -143,11 +143,26 @@ public sealed partial class PanelSecurityService(
     private async Task<string[]> GetAllowedIpAddressesAsync(CancellationToken cancellationToken)
     {
         var rawValue = await GetSettingAsync(PanelSettingKeys.AllowedIpAddresses, string.Empty, cancellationToken);
-        return rawValue
-            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-            .Select(NormalizeIpAddress)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        try
+        {
+            return rawValue
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Select(NormalizeIpAddress)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (InvalidOperationException exception)
+        {
+            // YALNIZ liste ayrıştırma hatası "bozuk liste" sayılır (veritabanı hataları buraya düşmez).
+            throw new StoredAllowListCorruptException(rawValue, exception);
+        }
+    }
+
+    /// <summary>Saklı IP izin listesi ayrıştırılamadı. <see cref="InvalidOperationException"/>'dan türer: diğer çağıranlar değişmez.</summary>
+    private sealed class StoredAllowListCorruptException(string storedValue, Exception inner)
+        : InvalidOperationException(inner.Message, inner)
+    {
+        public string StoredValue { get; } = storedValue;
     }
 
     private async Task<string> GetSettingAsync(string key, string fallbackValue, CancellationToken cancellationToken)

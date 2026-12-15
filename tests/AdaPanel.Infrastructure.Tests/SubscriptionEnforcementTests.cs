@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
+using UsageTrafficCache = AdaPanel.Infrastructure.Subscriptions.SubscriptionEnforcementService.UsageTrafficCache;
 
 namespace AdaPanel.Infrastructure.Tests;
 
@@ -249,6 +250,7 @@ public sealed class SubscriptionEnforcementTests : IDisposable
     [Fact]
     public async Task Kullanim_ekrani_trafik_olcumunu_KISA_ONBELLEKTEN_okur_gunluk_her_acilista_okunmaz()
     {
+        UsageTrafficCache.Clear();
         var sayac = new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true });
         var servis = new SubscriptionEnforcementService(
             new SahteAbonelik(trafikGb: 2), sayac, new SahteSiteKontrol(), new RecordingAuditService(), dbContext,
@@ -260,17 +262,137 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         Assert.Equal(1, sayac.Cagri);
     }
 
-    private sealed class SayanTrafikIstatistik(SiteTrafficDto trafik) : IWebStatisticsService
+    private SubscriptionEnforcementService YeniServis(IWebStatisticsService istatistik)
+        => new(new SahteAbonelik(trafikGb: 2), istatistik, new SahteSiteKontrol(), new RecordingAuditService(), dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+    [Fact]
+    public async Task Onbellek_iki_AYRI_servis_ve_istatistik_nesnesi_arasinda_paylasilir()
     {
-        private int cagri;
-        public int Cagri => cagri;
+        // Servisler Scoped: her istek yeni nesne üretir. Anahtarda nesne kimliği olursa önbellek hiç tutmaz.
+        UsageTrafficCache.Clear();
+        var sayac = new int[1];
+        var bir = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+        var iki = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+
+        await bir.GetUsageAsync(Musteri);
+        await iki.GetUsageAsync(Musteri);
+
+        Assert.Equal(1, sayac[0]);
+    }
+
+    [Fact]
+    public async Task Eszamanli_iki_cagri_tek_okuma_yapar()
+    {
+        UsageTrafficCache.Clear();
+        var sayac = new int[1];
+        var bir = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+        var iki = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+
+        await Task.WhenAll(bir.GetUsageAsync(Musteri), iki.GetUsageAsync(Musteri));
+
+        Assert.Equal(1, sayac[0]);
+    }
+
+    [Fact]
+    public async Task Ilk_cagiran_iptal_edilince_ikincisi_sonucu_alir_okuma_surer()
+    {
+        var anahtar = "iptal-" + Guid.NewGuid();
+        var kapi = new TaskCompletionSource();
+        var okuma = 0;
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            Interlocked.Increment(ref okuma);
+            await kapi.Task.WaitAsync(token);
+            return (42, true);
+        }
+
+        using var ilkIptal = new CancellationTokenSource();
+        var ilk = UsageTrafficCache.GetAsync(anahtar, Olc, ilkIptal.Token);
+        var ikinci = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None);
+        ilkIptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ilk);
+
+        kapi.SetResult();
+        Assert.Equal((42L, true), await ikinci);
+        Assert.Equal(1, okuma);
+    }
+
+    [Fact]
+    public async Task Tum_bekleyenler_vazgecince_okuma_DURDURULUR()
+    {
+        var anahtar = "vazgec-" + Guid.NewGuid();
+        var baslayan = new TaskCompletionSource();
+        var durdu = new TaskCompletionSource();
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            baslayan.SetResult();
+            try { await Task.Delay(Timeout.Infinite, token); }
+            catch (OperationCanceledException) { durdu.SetResult(); throw; }
+            return (0, true);
+        }
+
+        using var iptal = new CancellationTokenSource();
+        var cagri = UsageTrafficCache.GetAsync(anahtar, Olc, iptal.Token);
+        await baslayan.Task;
+        iptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cagri);
+
+        await durdu.Task.WaitAsync(TimeSpan.FromSeconds(5)); // arka planda sonuna kadar okumaz
+    }
+
+    [Fact]
+    public async Task Suren_okuma_gecerlilik_suresini_asarsa_bile_YENI_okuma_baslatmaz()
+    {
+        var anahtar = "uzun-" + Guid.NewGuid();
+        var kapi = new TaskCompletionSource();
+        var okuma = 0;
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            Interlocked.Increment(ref okuma);
+            await kapi.Task.WaitAsync(token);
+            return (7, true);
+        }
+
+        var kisa = TimeSpan.FromMilliseconds(1);
+        var ilk = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        await Task.Delay(60); // süre, okuma bitmeden çoktan geçti
+        var ikinci = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        kapi.SetResult();
+        await Task.WhenAll(ilk, ikinci);
+        Assert.Equal(1, okuma);
+
+        // Süre BİTİŞTEN başlar: bittikten sonra süre dolunca yeni okuma yapılır.
+        await Task.Delay(30);
+        await UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        Assert.Equal(2, okuma);
+    }
+
+    [Fact]
+    public async Task Iki_farkli_musteri_karismaz()
+    {
+        var siteler = new[] { "ornek" };
+        var a = UsageTrafficCache.KeyFor(Guid.NewGuid(), siteler);
+        var b = UsageTrafficCache.KeyFor(Guid.NewGuid(), siteler);
+        Assert.NotEqual(a, b);
+
+        var sonucA = await UsageTrafficCache.GetAsync(a, _ => Task.FromResult((100L, true)), CancellationToken.None);
+        var sonucB = await UsageTrafficCache.GetAsync(b, _ => Task.FromResult((200L, true)), CancellationToken.None);
+        Assert.Equal(100L, sonucA.Bytes);
+        Assert.Equal(200L, sonucB.Bytes);
+    }
+
+    private sealed class SayanTrafikIstatistik(SiteTrafficDto trafik, int[]? paylasilanSayac = null) : IWebStatisticsService
+    {
+        private readonly int[] sayac = paylasilanSayac ?? new int[1];
+        public int Cagri => sayac[0];
 
         public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
         {
-            Interlocked.Increment(ref cagri);
+            Interlocked.Increment(ref sayac[0]);
             await Task.Delay(30, cancellationToken);
             return trafik;
         }

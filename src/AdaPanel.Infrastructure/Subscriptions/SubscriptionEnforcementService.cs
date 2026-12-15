@@ -6,6 +6,7 @@ using AdaPanel.Data.Persistence;
 using AdaPanel.Infrastructure.Support;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace AdaPanel.Infrastructure.Subscriptions;
@@ -33,7 +34,8 @@ public sealed class SubscriptionEnforcementService(
     AdaPanelDbContext dbContext,
     ILogger<SubscriptionEnforcementService> logger,
     IHttpContextAccessor? httpContextAccessor = null,
-    SubscriptionResourceSuspender? resourceSuspender = null) : ISubscriptionEnforcementService
+    SubscriptionResourceSuspender? resourceSuspender = null,
+    IServiceScopeFactory? scopeFactory = null) : ISubscriptionEnforcementService
 {
     // Doğrudan kurulan (test) örneklerde de aynı mantık çalışsın: FTP/cron servisi yoksa o türler
     // "desteklenmiyor" olarak KAYDEDİLİR (sessiz geçilmez).
@@ -44,24 +46,99 @@ public sealed class SubscriptionEnforcementService(
     /// <summary>Kullanım ekranı trafik ölçümü için süreç geneli kısa önbellek (tek uçuş).</summary>
     internal static class UsageTrafficCache
     {
-        internal static TimeSpan Ttl = TimeSpan.FromSeconds(60);
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTime ExpiresUtc, string Key, Lazy<Task<(long, bool)>> Value)> Entries = new();
+        internal static readonly TimeSpan DefaultTtl = TimeSpan.FromSeconds(60);
+        private static readonly object Gate = new();
+        private static readonly Dictionary<string, Entry> Entries = new();
 
-        public static async Task<(long Bytes, bool Measured)> GetAsync(
-            Guid userId, object source, IReadOnlyCollection<string> sites, Func<Task<(long Bytes, bool Measured)>> measure, CancellationToken cancellationToken)
+        private sealed class Entry
         {
-            var key = string.Join('|', sites.OrderBy(site => site, StringComparer.OrdinalIgnoreCase)) + "@" + DateTime.UtcNow.ToString("yyyy-MM-dd") + "#" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(source);
-            var now = DateTime.UtcNow;
-            var entry = Entries.AddOrUpdate(
-                userId,
-                _ => (now + Ttl, key, new Lazy<Task<(long, bool)>>(() => measure())),
-                (_, existing) => existing.ExpiresUtc > now && existing.Key == key
-                    ? existing
-                    : (now + Ttl, key, new Lazy<Task<(long, bool)>>(() => measure())));
-            return await entry.Value.Value.WaitAsync(cancellationToken);
+            public required Task<(long Bytes, bool Measured)> Task { get; init; }
+            public required CancellationTokenSource Cts { get; init; }
+            public int Waiters;
+            public DateTime? CompletedUtc;
         }
 
-        internal static void Clear() => Entries.Clear();
+        /// <summary>Anahtar: müşteri + site kümesi + gün. NESNE KİMLİĞİ YOK: servisler Scoped, her istek yeni nesne üretir.</summary>
+        internal static string KeyFor(Guid userId, IEnumerable<string> sites)
+            => userId.ToString("N") + "|" + string.Join('|', sites.OrderBy(site => site, StringComparer.OrdinalIgnoreCase))
+               + "@" + DateTime.UtcNow.ToString("yyyy-MM-dd");
+
+        /// <summary>
+        /// Süren okuma HER ZAMAN paylaşılır; biten okuma, BİTİŞİNDEN itibaren <paramref name="ttl"/> süre geçerlidir.
+        /// Ölçüm çağıranın iptal belirtecine değil ortak bir belirtece bağlıdır: tüm bekleyenler vazgeçerse okuma durdurulur
+        /// (kopan isteklerin arka planda sonuna kadar okuması gerilemesi olmasın), biri bekliyorsa sürer.
+        /// </summary>
+        internal static async Task<(long Bytes, bool Measured)> GetAsync(
+            string key, Func<CancellationToken, Task<(long Bytes, bool Measured)>> measure, CancellationToken cancellationToken, TimeSpan? ttl = null)
+        {
+            var geçerlilik = ttl ?? DefaultTtl;
+            Entry entry;
+            lock (Gate)
+            {
+                if (!Entries.TryGetValue(key, out var existing)
+                    || (existing.CompletedUtc is { } done && DateTime.UtcNow - done >= geçerlilik))
+                {
+                    var cts = new CancellationTokenSource();
+                    var created = new Entry { Cts = cts, Task = null! };
+                    existing = new Entry
+                    {
+                        Cts = cts,
+                        Task = RunAsync(key, measure, cts, () => created)
+                    };
+                    created = existing;
+                    Entries[key] = existing;
+                }
+
+                existing.Waiters++;
+                entry = existing;
+            }
+
+            try
+            {
+                return await entry.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                lock (Gate)
+                {
+                    entry.Waiters--;
+                    if (entry.Waiters <= 0 && !entry.Task.IsCompleted)
+                    {
+                        entry.Cts.Cancel();
+                        if (Entries.TryGetValue(key, out var current) && ReferenceEquals(current, entry)) Entries.Remove(key);
+                    }
+                }
+
+                throw;
+            }
+        }
+
+        private static async Task<(long Bytes, bool Measured)> RunAsync(
+            string key, Func<CancellationToken, Task<(long Bytes, bool Measured)>> measure, CancellationTokenSource cts, Func<Entry> self)
+        {
+            await Task.Yield(); // Entries yazılıp self atanana kadar bekle
+            try
+            {
+                var result = await measure(cts.Token);
+                lock (Gate) { self().CompletedUtc = DateTime.UtcNow; }
+                return result;
+            }
+            catch
+            {
+                // Başarısız/iptal edilmiş okuma ÖNBELLEKLENMEZ.
+                lock (Gate)
+                {
+                    if (Entries.TryGetValue(key, out var current) && ReferenceEquals(current, self())) Entries.Remove(key);
+                }
+
+                throw;
+            }
+        }
+
+        internal static void Clear()
+        {
+            lock (Gate) { Entries.Clear(); }
+        }
     }
 
     /// <inheritdoc />
@@ -72,8 +149,19 @@ public sealed class SubscriptionEnforcementService(
 
         // Kullanım EKRANI için ölçüm: kısa önbellek + tek uçuş (aynı abonelik için eşzamanlı/ardışık açılışlar
         // bütün ayın günlüğünü yeniden okutmasın). Zorlama (EnforceAllAsync) önbellek KULLANMAZ.
+        var siteler = scope.Sites.ToArray();
         var (bayt, olculebildi) = await UsageTrafficCache.GetAsync(
-            userId, webStatistics, scope.Sites, () => TrafikOlcAsync(scope.Sites, CancellationToken.None), cancellationToken);
+            UsageTrafficCache.KeyFor(userId, siteler),
+            async token =>
+            {
+                // Paylaşılan okuma, ilk çağıranın isteği bitince kapanan Scoped bağımlılıklara (DbContext, IIS) DOKUNMAZ:
+                // kendi kapsamını açar. Kapsam fabrikası yoksa (doğrudan kurulan test örneği) verilen servis kullanılır.
+                if (scopeFactory is null) return await TrafikOlcAsync(siteler, token);
+                await using var kapsam = scopeFactory.CreateAsyncScope();
+                var istatistik = kapsam.ServiceProvider.GetRequiredService<IWebStatisticsService>();
+                return await TrafikOlcAsync(siteler, token, istatistik);
+            },
+            cancellationToken);
 
         // DİSK DE TRAFİK GİBİ: sayının yanında "ölçülebildi mi" de taşınır. Bu ekran müşterinin
         // kotasına ne kadar kaldığını okuduğu yerdir; kesilmiş bir ölçümü tam değer gibi yazmak,
@@ -119,16 +207,19 @@ public sealed class SubscriptionEnforcementService(
     /// </remarks>
     private async Task<(long Bytes, bool Measured)> TrafikOlcAsync(
         IReadOnlyCollection<string> siteler,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IWebStatisticsService? kaynak = null)
     {
-        var (bayt, olculdu, _) = await TrafikOlcDetayAsync(siteler, cancellationToken);
+        var (bayt, olculdu, _) = await TrafikOlcDetayAsync(siteler, cancellationToken, kaynak);
         return (bayt, olculdu);
     }
 
     private async Task<(long Bytes, bool Measured, IReadOnlyList<string> Reasons)> TrafikOlcDetayAsync(
         IReadOnlyCollection<string> siteler,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IWebStatisticsService? kaynak = null)
     {
+        var istatistik = kaynak ?? webStatistics;
         if (siteler.Count == 0)
         {
             // Sitesi olmayan aboneliğin trafiği gerçekten sıfırdır — bu ölçülmüş bir sıfırdır.
@@ -149,7 +240,7 @@ public sealed class SubscriptionEnforcementService(
             try
             {
                 // Satır sınırsız, akışla toplam; ölçülemeyen kısım bayrakla gelir (alt sınır).
-                var trafik = await webStatistics.GetSiteTrafficAsync(site, gun, cancellationToken);
+                var trafik = await istatistik.GetSiteTrafficAsync(site, gun, cancellationToken);
                 toplam += trafik.Bytes;
                 if (!trafik.Measured)
                 {

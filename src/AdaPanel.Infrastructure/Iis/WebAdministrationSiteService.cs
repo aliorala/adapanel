@@ -126,7 +126,7 @@ public sealed partial class WebAdministrationSiteService(
 
             EnsureApplicationPool(serverManager, appPoolName);
             SetSiteDefaults(site, request.AutoStart, appPoolName);
-            EnsureTrafficLogField(site, normalizedName);
+            EnsureTrafficLogField(site, normalizedName, SiteLogFields.ReadCentralMode(serverManager));
 
             return new SiteDto
             {
@@ -166,7 +166,7 @@ public sealed partial class WebAdministrationSiteService(
     public Task<string> GetTrafficLogStateAsync(string siteName, CancellationToken cancellationToken = default)
     {
         return ExecuteReadAsync(
-            serverManager => SiteLogFields.Read(FindSite(GetSitesCollection(serverManager), siteName)).ToString(),
+            serverManager => SiteLogFields.Read(FindSite(GetSitesCollection(serverManager), siteName), SiteLogFields.ReadCentralMode(serverManager)).ToString(),
             "sites.read_failed", cancellationToken);
     }
 
@@ -175,11 +175,11 @@ public sealed partial class WebAdministrationSiteService(
     /// OLUŞMASINI engellemez (alan sonradan açılabilir) ama başarısızlık günlüğe yazılır ve ölçüm
     /// "ölçülemedi" olarak yüzeye çıkar. VAR OLAN sitelere bu yoldan dokunulmaz (bkz. EnableTrafficLogFieldAsync).
     /// </summary>
-    private void EnsureTrafficLogField(object site, string siteName)
+    private void EnsureTrafficLogField(object site, string siteName, string? centralMode)
     {
         try
         {
-            SiteLogFields.EnsureBytesSent(site);
+            SiteLogFields.EnsureBytesSent(site, centralMode);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -196,8 +196,9 @@ public sealed partial class WebAdministrationSiteService(
         return ExecuteWriteAsync(serverManager =>
         {
             var site = FindSite(GetSitesCollection(serverManager), siteName);
-            var before = SiteLogFields.Read(site);
-            var changed = SiteLogFields.EnsureBytesSent(site);
+            var central = SiteLogFields.ReadCentralMode(serverManager);
+            var before = SiteLogFields.Read(site, central);
+            var changed = SiteLogFields.EnsureBytesSent(site, central);
             return new SiteLogFieldRepairResult(siteName, before.ToString(), changed);
         }, "sites.write_failed", cancellationToken);
     }

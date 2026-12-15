@@ -30,8 +30,35 @@ internal static class SiteLogFields
         Unknown
     }
 
-    public static State Read(object site)
+    /// <summary>
+    /// Sunucu geneli günlük kipi: <c>system.applicationHost/log</c> bölümünün <c>centralLogFileMode</c> değeri
+    /// (<c>Site</c>, <c>CentralW3C</c>, <c>CentralBinary</c>). Sitenin kendi LogFile nesnesinde BULUNMAZ.
+    /// Okunamazsa null döner ve çağıran "ölçülemedi" (Unknown) sonucu alır.
+    /// </summary>
+    public static string? ReadCentralMode(object serverManager)
     {
+        try
+        {
+            var configuration = serverManager.GetType().GetMethod("GetApplicationHostConfiguration", Type.EmptyTypes)?.Invoke(serverManager, null);
+            var section = configuration?.GetType().GetMethod("GetSection", [typeof(string)])?.Invoke(configuration, ["system.applicationHost/log"]);
+            var value = section?.GetType().GetMethod("GetAttributeValue", [typeof(string)])?.Invoke(section, ["centralLogFileMode"]);
+            return value?.ToString();
+        }
+        catch (Exception exception) when (exception is TargetInvocationException or MissingMemberException or InvalidCastException or ArgumentException or AmbiguousMatchException)
+        {
+            return null;
+        }
+    }
+
+    /// <param name="site">IIS site nesnesi.</param>
+    /// <param name="centralMode"><see cref="ReadCentralMode"/> sonucu; null (okunamadı) ise durum Unknown olur.</param>
+    public static State Read(object site, string? centralMode)
+    {
+        if (centralMode is null)
+        {
+            return State.Unknown;
+        }
+
         try
         {
             var logFile = Get(site, "LogFile");
@@ -42,8 +69,7 @@ internal static class SiteLogFields
             }
 
             // Merkezî günlük (tüm siteler tek dosyada): site klasöründe satır yoktur, site başına ölçüm yapılamaz.
-            var central = GetOrNull(logFile, "CentralLogFileMode")?.ToString();
-            if (central is not null && !string.Equals(central, "Site", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(centralMode, "Site", StringComparison.OrdinalIgnoreCase))
             {
                 return State.LoggingUnavailable;
             }
@@ -68,9 +94,9 @@ internal static class SiteLogFields
     /// Günlük kapalı/W3C dışıysa dokunmaz ve false döner: orada bir alan eklemek sonucu değiştirmez ve
     /// kullanıcının bilerek kapattığı günlüğü açmak panelin kararı değildir.
     /// </summary>
-    public static bool EnsureBytesSent(object site)
+    public static bool EnsureBytesSent(object site, string? centralMode)
     {
-        if (Read(site) != State.BytesFieldMissing)
+        if (Read(site, centralMode) != State.BytesFieldMissing)
         {
             return false;
         }

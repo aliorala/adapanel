@@ -125,6 +125,21 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
         Assert.False((await WebStatisticsService.ReadTrafficAsync("site", 31, Path.Combine(dir, "yok"))).Measured);
     }
 
+    [Theory]
+    [InlineData("LoggingUnavailable", false)]
+    [InlineData("Ok", true)]
+    [InlineData("Unknown", true)]
+    public async Task ExistingOldFiles_DoNotMakeATotalMeasured_WhenLoggingWasTurnedOffMidMonth(string state, bool measured)
+    {
+        Write("u_ex1.log", WithBytes(3, 100, Today));
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir, CancellationToken.None, _ => Task.FromResult(state));
+
+        Assert.Equal(300, trafik.Bytes); // eski dosyaların alt sınırı yine de toplanır
+        Assert.Equal(measured, trafik.Measured);
+        if (!measured) Assert.Contains(SiteTrafficDto.ReasonCodes.LoggingUnavailable, trafik.Reasons);
+    }
+
     [Fact]
     public async Task SameDayCopies_AreCountedOnce_AndOnlyLogExtensionsCount()
     {
@@ -172,7 +187,6 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
     {
         public bool Enabled { get; set; } = true;
         public string LogFormat { get; set; } = "W3C";
-        public string CentralLogFileMode { get; set; } = "Site";
         public SahteBayraklar LogExtFileFlags { get; set; } = SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.UriStem;
     }
 
@@ -186,11 +200,11 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
     {
         var site = new SahteSite();
 
-        Assert.True(SiteLogFields.EnsureBytesSent(site));
+        Assert.True(SiteLogFields.EnsureBytesSent(site, "Site"));
 
         Assert.Equal(SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.UriStem | SahteBayraklar.BytesSent, site.LogFile.LogExtFileFlags);
-        Assert.Equal(SiteLogFields.State.Ok, SiteLogFields.Read(site));
-        Assert.False(SiteLogFields.EnsureBytesSent(site)); // ikinci çağrı değişiklik yapmaz
+        Assert.Equal(SiteLogFields.State.Ok, SiteLogFields.Read(site, "Site"));
+        Assert.False(SiteLogFields.EnsureBytesSent(site, "Site")); // ikinci çağrı değişiklik yapmaz
     }
 
     [Theory]
@@ -203,23 +217,63 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
         site.LogFile.LogFormat = format;
         var before = site.LogFile.LogExtFileFlags;
 
-        Assert.False(SiteLogFields.EnsureBytesSent(site));
+        Assert.False(SiteLogFields.EnsureBytesSent(site, "Site"));
 
         Assert.Equal(before, site.LogFile.LogExtFileFlags);
-        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site));
+        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site, "Site"));
+    }
+
+    // Sunucu geneli kip system.applicationHost/log bölümündedir (sitenin LogFile'ında DEĞİL).
+    public sealed class SahteBolum(string? deger, bool patlat = false)
+    {
+        public object GetAttributeValue(string ad)
+        {
+            if (patlat) throw new InvalidOperationException("okunamadı");
+            Assert.Equal("centralLogFileMode", ad);
+            return deger!;
+        }
+    }
+
+    public sealed class SahteYapilandirma(SahteBolum bolum)
+    {
+        public SahteBolum GetSection(string yol)
+        {
+            Assert.Equal("system.applicationHost/log", yol);
+            return bolum;
+        }
+    }
+
+    public sealed class SahteYonetici(SahteBolum bolum)
+    {
+        public SahteYapilandirma GetApplicationHostConfiguration() => new(bolum);
+    }
+
+    [Theory]
+    [InlineData("Site", "Ok")]
+    [InlineData("CentralW3C", "LoggingUnavailable")]
+    [InlineData("CentralBinary", "LoggingUnavailable")]
+    public void CentralMode_IsReadFromTheServerWideSection(string mod, string beklenen)
+    {
+        var yonetici = new SahteYonetici(new SahteBolum(mod));
+        var site = new SahteSite();
+        site.LogFile.LogExtFileFlags |= SahteBayraklar.BytesSent;
+
+        Assert.Equal(mod, SiteLogFields.ReadCentralMode(yonetici));
+        Assert.Equal(beklenen, SiteLogFields.Read(site, SiteLogFields.ReadCentralMode(yonetici)).ToString());
     }
 
     [Fact]
-    public void CentralLogging_IsUnavailablePerSite()
+    public void UnreadableCentralMode_IsUnknown_NotOk()
     {
-        var site = new SahteSite();
-        site.LogFile.CentralLogFileMode = "CentralW3C";
-        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site));
+        var yonetici = new SahteYonetici(new SahteBolum(null, patlat: true));
+        Assert.Null(SiteLogFields.ReadCentralMode(yonetici));
+        Assert.Null(SiteLogFields.ReadCentralMode(new object()));
+        Assert.Equal(SiteLogFields.State.Unknown, SiteLogFields.Read(new SahteSite(), SiteLogFields.ReadCentralMode(yonetici)));
     }
 
     [Fact]
     public void UnexpectedIisObject_IsReportedUnknown_NotOk()
     {
-        Assert.Equal(SiteLogFields.State.Unknown, SiteLogFields.Read(new object()));
+        Assert.Equal(SiteLogFields.State.Unknown, SiteLogFields.Read(new object(), "Site"));
     }
 }

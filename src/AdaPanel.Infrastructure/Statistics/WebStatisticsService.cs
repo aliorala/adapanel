@@ -41,8 +41,9 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     /// <item>Okunamayan dosya, başlığı (<c>#Fields</c>) olmayan dosya ve <c>sc-bytes</c> alanı OLMAYAN günlük
     /// "ölçülemedi"dir, sıfır DEĞİLDİR; toplam bu durumda okunabilen kısmın ALT SINIRIDIR.</item>
     /// </list>
-    /// IIS günlük DİZİNİ hiç yoksa (site hiç istek almamış ya da günlük yazılmıyor) sonuç ölçülmüş sıfırdır;
-    /// ikisi bu katmandan ayırt edilemez, günlük ayarı ayrıca Danışman'da denetlenir.
+    /// Dizin/dosya hiç yoksa sitenin IIS GÜNLÜK AYARINA bakılır: açık + W3C + site başına ise ölçülmüş sıfır
+    /// (site istek almamış), kapalı/merkezî/okunamıyorsa "ölçülemedi". Dosya BULUNSA da ayar kapalı ya da merkezî ise
+    /// (ay ortasında kapatılmış olabilir) sonuç eksiktir: eski dosyalar ölçümü "tam" göstermez.
     /// </summary>
     internal static async Task<SiteTrafficDto> ReadTrafficAsync(
         string siteName, int days, string logsDirectory, CancellationToken cancellationToken = default,
@@ -70,17 +71,15 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             return result;
         }
 
+        var state = "Unknown";
+        if (logState is not null)
+        {
+            try { state = await logState(cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { state = "Unknown"; }
+        }
+
         if (files.Length == 0)
         {
-            // Dizin/dosya YOK: ya site hiç istek almadı (ölçülmüş sıfır) ya da günlük yazılmıyor (ölçülemedi).
-            // Ayrımı sitenin GÜNLÜK AYARI yapar: açık + W3C + site başına ise sıfır, kapalı/merkezî/okunamıyorsa ölçülemedi.
-            var state = "Unknown";
-            if (logState is not null)
-            {
-                try { state = await logState(cancellationToken); }
-                catch (Exception exception) when (exception is not OperationCanceledException) { state = "Unknown"; }
-            }
-
             if (state is not ("Ok" or "BytesFieldMissing"))
             {
                 result.Measured = false;
@@ -91,6 +90,12 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         }
 
         var reasons = new HashSet<string>(StringComparer.Ordinal);
+        if (state == "LoggingUnavailable")
+        {
+            // Dosyalar var ama günlük şu an kapalı/W3C dışı/merkezî: toplam yalnız eski dosyaların ALT SINIRIDIR.
+            reasons.Add(SiteTrafficDto.ReasonCodes.LoggingUnavailable);
+        }
+
         long total = 0;
         foreach (var file in files)
         {
