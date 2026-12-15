@@ -1231,6 +1231,8 @@ onBeforeUnmount(() => {
   resetDashboardCounts();
   installPollController?.abort();
   stopRefreshLoop();
+  // Askı tazeleme zamanlayıcısının SAHİBİ bu görünüm: başlatan (loadDashboardData) da burası, o yüzden ayrılırken durdurur.
+  subscriptionStore.stopAutoRefresh();
   setSessionExpiredHandler(null);
 });
 
