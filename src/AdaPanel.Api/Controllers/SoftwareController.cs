@@ -90,12 +90,19 @@ public sealed class SoftwareController(
                 ipAddress,
                 CancellationToken.None,
                 force: request.Force)
-            : await componentBootstrapper.InstallAsync(
-                request.ComponentId,
-                actorUserId,
-                ipAddress,
-                request.Force,
-                CancellationToken.None);
+            : request.AllowMajorUpgrade && request.Force
+                // Kullanıcı ana sürüm uyarısını AÇIKÇA onayladı (madde 70); yalnız bu yol onaylı geçişe izin verir.
+                ? await componentBootstrapper.InstallConfirmedMajorUpgradeAsync(
+                    request.ComponentId,
+                    actorUserId,
+                    ipAddress,
+                    CancellationToken.None)
+                : await componentBootstrapper.InstallAsync(
+                    request.ComponentId,
+                    actorUserId,
+                    ipAddress,
+                    request.Force,
+                    CancellationToken.None);
 
         return Ok(ApiResponse<ComponentInstallResultDto>.Ok(result, result.Message));
     }

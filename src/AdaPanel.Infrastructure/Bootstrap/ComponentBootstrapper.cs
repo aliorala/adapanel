@@ -355,12 +355,28 @@ public sealed class ComponentBootstrapper(
             JsonSerializer.Serialize(configuration, SerializerOptions));
     }
 
-    public async Task<ComponentInstallResultDto> InstallAsync(
+    public Task<ComponentInstallResultDto> InstallAsync(
         string componentId,
         Guid? actorUserId,
         string? ipAddress,
         bool force = false,
         CancellationToken cancellationToken = default)
+        => InstallCoreAsync(componentId, actorUserId, ipAddress, force, allowMajorUpgrade: false, cancellationToken);
+
+    public Task<ComponentInstallResultDto> InstallConfirmedMajorUpgradeAsync(
+        string componentId,
+        Guid? actorUserId,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+        => InstallCoreAsync(componentId, actorUserId, ipAddress, force: true, allowMajorUpgrade: true, cancellationToken);
+
+    private async Task<ComponentInstallResultDto> InstallCoreAsync(
+        string componentId,
+        Guid? actorUserId,
+        string? ipAddress,
+        bool force,
+        bool allowMajorUpgrade,
+        CancellationToken cancellationToken)
     {
         var manifest = await LoadManifestAsync(cancellationToken);
         var component = manifest.FirstOrDefault(item => string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase));
@@ -382,7 +398,8 @@ public sealed class ComponentBootstrapper(
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 forceInstall: force,
-                cancellationToken);
+                cancellationToken,
+                allowMajorUpgrade);
             operationProgress.Complete();
             return result;
         }
@@ -444,7 +461,8 @@ public sealed class ComponentBootstrapper(
         HashSet<string> completed,
         HashSet<string> visiting,
         bool forceInstall,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowMajorUpgrade = false)
     {
         if (completed.Contains(component.Id))
         {
@@ -508,7 +526,8 @@ public sealed class ComponentBootstrapper(
                 component,
                 actorUserId,
                 ipAddress,
-                cancellationToken);
+                cancellationToken,
+                allowMajorUpgrade);
             completed.Add(component.Id);
             return result;
         }
@@ -913,7 +932,8 @@ public sealed class ComponentBootstrapper(
         ComponentManifestItemDto component,
         Guid? actorUserId,
         string? ipAddress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowMajorUpgrade = false)
     {
         // Own the Nginx files through preservation, extraction, activation and rollback.
         // Other components and IIS operations do not share this lifecycle gate.
@@ -951,6 +971,8 @@ public sealed class ComponentBootstrapper(
         // HİÇBİR ŞEYE dokunmadan, anlaşılır bir hatayla durdurulur.
         // Kayıt var ama parolası boşsa (ör. korunan veriyle başarısız bir kurulum parolasız "Failed" kayıt bıraktı)
         // korunan durum dosyası YİNE okunur; aksi halde parola sonsuza dek kaybolurdu.
+        // ANA SÜRÜM ATLAMASI açık onay ister (madde 70): hiçbir şeye dokunulmadan, indirmeden ve servisi durdurmadan ÖNCE.
+        EnsureMajorUpgradeConfirmed(component, previous, allowMajorUpgrade);
         var (existingPassword, preservedState) = ResolveReinstallCredential(component.Id, previous);
         EnsurePreservedDataUsable(component, preservedState);
         if (HasPendingRecovery(component.Id))
@@ -1277,6 +1299,21 @@ public sealed class ComponentBootstrapper(
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Kurulu sürümden daha YÜKSEK ana sürüm (ilk sayı) hedefleniyorsa ve kullanıcı açıkça onaylamadıysa reddeder.
+    /// Her iki sürüm de ölçülebilir olmalı; ölçülemeyen karşılaştırma engel değildir (zaten güncelleme önerilmez).
+    /// Yalnız panelin yönettiği kurulu kayıt sayılır: sistemde algılanan bileşenleri panel güncellemez.
+    /// </summary>
+    internal static void EnsureMajorUpgradeConfirmed(ComponentManifestItemDto target, InstalledComponent? installed, bool confirmed)
+    {
+        if (confirmed || installed is not { Status: ComponentInstallStatus.Installed }) return;
+        var from = ParseVersionParts(installed.Version);
+        var to = ParseVersionParts(target.Version);
+        if (from is null || to is null || to[0] <= from[0]) return;
+        throw new AppException("software.major_upgrade_confirmation_required", 409, 409,
+            $"Component={target.Id}\r\nInstalled={installed.Version}\r\nAvailable={target.Version}");
     }
 
     /// <summary>Both versions must be measurable; an unknown version never satisfies an update target.</summary>

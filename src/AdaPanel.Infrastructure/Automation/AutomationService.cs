@@ -1247,6 +1247,12 @@ public sealed class AutomationService(
                                 $"(status: {result.Status}, version: {result.Version}, measured: {result.VersionMeasured}). {result.Message}");
                         }
                     }
+                    catch (AppException exception) when (exception.MessageKey == "software.major_upgrade_confirmation_required")
+                    {
+                        // Ana sürüm atlaması otomatik yapılmaz (madde 70): hata değil, ONAY BEKLİYOR; "bekleyen" listesinde kalır.
+                        summary.AppendLine($"{component.ComponentId}: {component.Version} -> {component.AvailableVersion} is a major version change; it was NOT applied automatically. Confirm it on the Software page.");
+                        logger.LogInformation("Otomatik güncelleme ana sürüm atlaması nedeniyle atlandı: {ComponentId}", component.ComponentId);
+                    }
                     catch (Exception exception)
                     {
                         hasError = true;
