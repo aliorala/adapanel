@@ -27,7 +27,7 @@ public sealed class PanelPreferencesConcurrencyTests : IDisposable
             {
                 PanelName = "Fixture", DefaultLanguage = "en", ThemeMode = "light", UiDensity = "compact",
                 DefaultSiteRoot = marker, DefaultBackupRoot = Path.Combine(root, "backups"),
-                ServerAddress = "panel.example.test", PreferredHttpsPort = 9443, LoginLockoutMinutes = 15,
+                ServerAddress = "panel.example.test", PreferredHttpsPort = 8888, LoginLockoutMinutes = 20,
                 DefaultRuntimeProfile = "auto"
             };
             saving = new PanelPreferencesService(store, options).UpdateAsync(request);
@@ -40,7 +40,7 @@ public sealed class PanelPreferencesConcurrencyTests : IDisposable
         var result = await saving!;
         Assert.Equal("new.example.test", result.PanelHostName);
         Assert.Equal("Fixture", result.PanelName);
-        Assert.Equal(9443, result.PreferredHttpsPort);
+        Assert.Equal(20, result.LoginLockoutMinutes);
         var persisted = await new PanelPreferencesService(store, options).GetAsync();
         Assert.Equal("new.example.test", persisted.PanelHostName);
         Assert.Equal("Fixture", persisted.PanelName);
@@ -63,7 +63,7 @@ public sealed class PanelPreferencesConcurrencyTests : IDisposable
                 throw new UnauthorizedAccessException("Controlled save failure");
             File.Replace(source, target, null);
         }};
-        var request = new UpdatePanelPreferencesRequest { PanelName = "New", PreferredHttpsPort = 9443,
+        var request = new UpdatePanelPreferencesRequest { PanelName = "New", PreferredHttpsPort = 8890, LoginLockoutMinutes = 20,
             DefaultSiteRoot = Path.Combine(root, "sites"), DefaultBackupRoot = Path.Combine(root, "backups") };
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new PanelPreferencesService(store, options).UpdateAsync(request));
         var saved = await initial.ReadAsync(preferences, new PanelPreferencesDto());
@@ -72,7 +72,8 @@ public sealed class PanelPreferencesConcurrencyTests : IDisposable
         Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(original, actual));
         await new PanelPreferencesService(initial, options).UpdateAsync(request);
         actual = await initial.ReadAsync(runtime, new System.Text.Json.Nodes.JsonObject());
-        Assert.Equal(9443, (int)actual["Panel"]!["PreferredHttpsPort"]!);
+        Assert.Equal(20, (int)actual["Panel"]!["LoginLockoutMinutes"]!);
+        Assert.Equal(8890, (int)actual["Panel"]!["PreferredHttpsPort"]!);
         Assert.Equal("keep", (string?)actual["Panel"]!["Custom"]);
         Assert.Equal(9, (int)actual["Other"]!["Keep"]!);
     }
@@ -99,14 +100,14 @@ public sealed class PanelPreferencesConcurrencyTests : IDisposable
             File.WriteAllText(path, edited.ToJsonString());
             throw new UnauthorizedAccessException("Controlled post-commit error");
         }};
-        var request = new UpdatePanelPreferencesRequest { PanelName = "New", PreferredHttpsPort = 9443,
+        var request = new UpdatePanelPreferencesRequest { PanelName = "New", PreferredHttpsPort = 8888, LoginLockoutMinutes = 20,
             DefaultSiteRoot = Path.Combine(root, "sites"), DefaultBackupRoot = Path.Combine(root, "backups") };
         var save = new PanelPreferencesService(store, options).UpdateAsync(request);
         if (preferencesCommitted) Assert.Equal("New", (await save).PanelName);
         else await Assert.ThrowsAsync<UnauthorizedAccessException>(() => save);
         var persisted = await initial.ReadAsync(runtime, new System.Text.Json.Nodes.JsonObject());
         Assert.Equal(7, (int)persisted["IndependentEdit"]!);
-        Assert.Equal(preferencesCommitted ? 9443 : (int?)null, (int?)persisted["Panel"]?["PreferredHttpsPort"]);
+        Assert.Equal(preferencesCommitted ? 20 : (int?)null, (int?)persisted["Panel"]?["LoginLockoutMinutes"]);
         Assert.Equal(preferencesCommitted ? "New" : "Previous", (await initial.ReadAsync(prefs, new PanelPreferencesDto())).PanelName);
     }
 

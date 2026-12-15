@@ -37,6 +37,8 @@ public sealed partial class SetupService(
         var preferredPort = int.TryParse(preferredPortText, out var parsedPort)
             ? parsedPort
             : runtimeOptions.PreferredHttpsPort;
+        // Port kurulumda belirlenir (madde 73): gerçek dinlenen port ölçülmüşse sihirbaz O'nu gösterir.
+        if (runtimeOptions.ActiveHttpsPort > 0) preferredPort = runtimeOptions.ActiveHttpsPort;
 
         return new SetupStatusDto
         {
@@ -84,6 +86,12 @@ public sealed partial class SetupService(
         };
 
         adminUser.PasswordHash = passwordHasher.HashPassword(adminUser, request.Password);
+
+        if (runtimeOptions.ActiveHttpsPort > 0 && request.PreferredHttpsPort != runtimeOptions.ActiveHttpsPort)
+        {
+            throw new AppException("settings.https_port_fixed", 400, 400,
+                $"Requested={request.PreferredHttpsPort}\r\nActive={runtimeOptions.ActiveHttpsPort}");
+        }
 
         await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
 

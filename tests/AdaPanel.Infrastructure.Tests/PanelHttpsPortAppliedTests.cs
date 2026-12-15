@@ -44,45 +44,50 @@ public sealed class PanelHttpsPortAppliedTests : IDisposable
     };
 
     [Fact]
-    public async Task A_saved_port_that_differs_from_the_listening_port_is_reported_as_not_applied_and_links_keep_the_working_port()
+    public async Task The_port_is_fixed_at_install_time_a_different_port_is_rejected_and_the_same_value_is_accepted()
     {
         var service = Create(activePort: 8890);
 
-        var saved = await service.UpdateAsync(Request(9443));
-        var read = await service.GetAsync();
+        var error = await Assert.ThrowsAsync<AdaPanel.Core.Common.AppException>(() => service.UpdateAsync(Request(9443)));
+        Assert.Equal("settings.https_port_fixed", error.MessageKey);
 
-        foreach (var dto in new[] { saved, read })
-        {
-            Assert.Equal(9443, dto.PreferredHttpsPort);
-            Assert.Equal(8890, dto.ActiveHttpsPort);
-            Assert.True(dto.HttpsPortNotApplied);
-            Assert.Equal(8890, dto.LinkPort);
-            Assert.Equal("https://panel.ornek.com:8890", PanelAddress.BuildBaseUrl(dto.ServerAddress, dto.LinkPort));
-        }
-        // Port degisikligi "yeniden baslat" demez: yeniden baslatma da uygulamaz.
-        Assert.False(saved.RestartRequired);
-    }
-
-    [Fact]
-    public async Task When_the_listening_port_was_not_measured_nothing_is_claimed_and_the_preference_is_used()
-    {
-        var service = Create(activePort: 0);
-
-        var saved = await service.UpdateAsync(Request(9443));
-
-        Assert.False(saved.HttpsPortNotApplied);
-        Assert.Equal(9443, saved.LinkPort);
-    }
-
-    [Fact]
-    public async Task Matching_ports_report_applied()
-    {
-        var service = Create(activePort: 8890);
-
+        // Eski istemci GET'in dondurdugu (gercek) portu aynen geri yollar: kabul edilir.
         var saved = await service.UpdateAsync(Request(8890));
+        Assert.Equal(8890, saved.PreferredHttpsPort);
+        Assert.Equal(8890, saved.ActiveHttpsPort);
+    }
 
-        Assert.False(saved.HttpsPortNotApplied);
-        Assert.Equal(8890, saved.LinkPort);
+    [Fact]
+    public async Task A_stale_never_applied_value_on_disk_is_not_shown_the_real_port_is()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(
+            new PanelRuntimeOptions { DataRoot = root, PreferredHttpsPort = 8890, ActiveHttpsPort = 8890 });
+        var store = new JsonFileStore(options);
+        await store.WriteAsync("config/panel-preferences.json", new PanelPreferencesDto { PreferredHttpsPort = 9443, ServerAddress = "panel.ornek.com" });
+
+        var read = await new PanelPreferencesService(store, options).GetAsync();
+
+        Assert.Equal(8890, read.PreferredHttpsPort);
+    }
+
+    [Fact]
+    public void Link_priority_is_public_host_then_explicit_measured_port_then_preference()
+    {
+        // 1) Panel alan adi (IIS ters vekil, 443) tanimliysa onu kullanir; ic port yazilmaz.
+        var proxied = new PanelPreferencesDto { ServerAddress = "203.0.113.5", PanelHostName = "panel.ornek.com", PreferredHttpsPort = 8890, ActiveHttpsPort = 8890 };
+        Assert.Equal("https://panel.ornek.com", PanelAddress.BuildBaseUrl(proxied.LinkServerAddress, proxied.LinkPort));
+
+        // 2) Tanim yok: olculen ic port.
+        var plain = new PanelPreferencesDto { ServerAddress = "203.0.113.5", PreferredHttpsPort = 9443, ActiveHttpsPort = 8890 };
+        Assert.Equal("https://203.0.113.5:8890", PanelAddress.BuildBaseUrl(plain.LinkServerAddress, plain.LinkPort));
+
+        // 3) Adreste acik port yazili (NAT / port yonlendirme, eski kayit): o kazanir.
+        var nat = new PanelPreferencesDto { ServerAddress = "203.0.113.5:9443", PreferredHttpsPort = 8890, ActiveHttpsPort = 8890 };
+        Assert.Equal("https://203.0.113.5:9443", PanelAddress.BuildBaseUrl(nat.LinkServerAddress, nat.LinkPort));
+
+        // 4) Olculmediyse kayitli tercih.
+        var unmeasured = new PanelPreferencesDto { ServerAddress = "203.0.113.5", PreferredHttpsPort = 9443, ActiveHttpsPort = 0 };
+        Assert.Equal("https://203.0.113.5:9443", PanelAddress.BuildBaseUrl(unmeasured.LinkServerAddress, unmeasured.LinkPort));
     }
 
     [Fact]
@@ -100,6 +105,7 @@ public sealed class PanelHttpsPortAppliedTests : IDisposable
             var path = ScriptTestHost.ScriptPath(file.Item1, file.Item2, file.Item3, file.Item4);
             var text = File.ReadAllText(path);
             Assert.Contains("LinkPort", text);
+            Assert.Contains("LinkServerAddress", text);
             Assert.DoesNotContain("preferences.PreferredHttpsPort", text);
         }
     }

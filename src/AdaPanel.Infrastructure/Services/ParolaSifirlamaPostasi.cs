@@ -105,7 +105,7 @@ public static class ParolaSifirlamaPostasi
             var securePath = await securityService.GetSecureEntryPathAsync(cancellationToken);
             var panelName = string.IsNullOrWhiteSpace(preferences.PanelName) ? "AdaPanel" : preferences.PanelName;
             // Adres kurgusu TEK yerde (PanelAddress): aynı üç satır hoş geldin e-postasında da vardı.
-            var resetUrl = PanelAddress.BuildEntryUrl(preferences.ServerAddress, preferences.LinkPort, securePath)
+            var resetUrl = PanelAddress.BuildEntryUrl(preferences.LinkServerAddress, preferences.LinkPort, securePath)
                 + $"?resetToken={Uri.EscapeDataString(token)}";
             var isTurkish = user.PreferredLanguage.StartsWith("tr", StringComparison.OrdinalIgnoreCase);
 

@@ -85,13 +85,18 @@ public sealed class PanelPreferencesDto
     /// <summary>Panelin ŞU AN gerçekten dinlediği port (başlangıçta ölçülür). 0 = ölçülmedi.</summary>
     public int ActiveHttpsPort { get; set; }
 
-    /// <summary>
-    /// Kayıtlı tercih edilen port, gerçekte dinlenen porttan FARKLI: ayar kaydedildi ama UYGULANMADI ve yeniden başlatma da uygulamaz
-    /// (servis komut satırındaki adres kazanır). Ölçülmediyse (ActiveHttpsPort = 0) false: ölçülmemiş şey "uygulanmadı" denilerek iddia edilmez.
-    /// </summary>
-    public bool HttpsPortNotApplied => ActiveHttpsPort > 0 && ActiveHttpsPort != PreferredHttpsPort;
+    // E-POSTA BAĞLANTISI ÖNCELİK SIRASI — TEK YER (madde 73). Dışarıya AÇIK adres/port TANIMLIYSA o kullanılır; yalnız böyle bir
+    // tanım yoksa panelin ölçülen iç portu:
+    //   1) Panel alan adı (PanelPublicAccessService: IIS ters vekil, 443) tanımlıysa  -> https://<alan adı>  (443)
+    //   2) Adreste açık port yazılıysa (eski kayıt, NAT/port yönlendirme)            -> o port (PanelAddress.BuildBaseUrl kazandırır)
+    //   3) Aksi halde panelin ölçülen dinleme portu (ActiveHttpsPort), ölçülmediyse kayıtlı port.
+    // Böylece NAT ya da vekil arkasında önceden çalışan bağlantı bozulmaz.
 
-    /// <summary>E-posta bağlantılarında kullanılacak, ÇALIŞAN port: ölçülmüşse dinlenen port, değilse tercih.</summary>
+    /// <summary>Bağlantılarda yazılacak adres: panel alan adı tanımlıysa o, değilse sunucu adresi.</summary>
     [global::System.Text.Json.Serialization.JsonIgnore]
-    public int LinkPort => ActiveHttpsPort > 0 ? ActiveHttpsPort : PreferredHttpsPort;
+    public string LinkServerAddress => string.IsNullOrWhiteSpace(PanelHostName) ? ServerAddress : PanelHostName.Trim();
+
+    /// <summary>Bağlantılarda yazılacak port (yukarıdaki öncelik sırası).</summary>
+    [global::System.Text.Json.Serialization.JsonIgnore]
+    public int LinkPort => !string.IsNullOrWhiteSpace(PanelHostName) ? 443 : ActiveHttpsPort > 0 ? ActiveHttpsPort : PreferredHttpsPort;
 }

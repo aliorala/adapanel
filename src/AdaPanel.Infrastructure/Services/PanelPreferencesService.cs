@@ -45,6 +45,9 @@ public sealed class PanelPreferencesService(
         settings.ServerAddressExternallyReachable = PanelAddress.IsExternallyReachable(settings.ServerAddress);
         settings.RestartRequired = false;
         settings.ActiveHttpsPort = defaults.ActiveHttpsPort;
+        // PORT KURULUMDA BELİRLENİR (madde 73): gerçek dinlenen port ölçülmüşse ekranda O gösterilir. Diskte kalmış, hiç
+        // uygulanmamış eski bir değer yanıltıcı görünmez.
+        if (defaults.ActiveHttpsPort > 0) settings.PreferredHttpsPort = defaults.ActiveHttpsPort;
         return settings;
     }
 
@@ -59,6 +62,13 @@ public sealed class PanelPreferencesService(
     private async Task<PanelPreferencesDto> UpdateCoreAsync(UpdatePanelPreferencesRequest request, CancellationToken cancellationToken)
     {
         var previous = await GetAsync(cancellationToken);
+        // HTTPS portu çalışırken DEĞİŞTİRİLEMEZ: servis komut satırındaki --urls kazanır, yani yazılan port hiç uygulanmazdı ve
+        // e-postalar çalışmayan porta giderdi. Eski istemci GET'in döndürdüğü (gerçek) portu aynen geri yollar: kabul edilir.
+        if (request.PreferredHttpsPort != previous.PreferredHttpsPort)
+        {
+            throw new AppException("settings.https_port_fixed", 400, 400,
+                $"Requested={request.PreferredHttpsPort}\r\nActive={previous.PreferredHttpsPort}");
+        }
         var settings = new PanelPreferencesDto
         {
             PanelName = request.PanelName.Trim(),

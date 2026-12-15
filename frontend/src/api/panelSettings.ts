@@ -49,8 +49,6 @@ export type PanelPreferences = {
   restartRequired: boolean;
   /** Panelin ŞU AN gerçekten dinlediği port (0/yok = ölçülmedi). OPSİYONEL: eski tercih nesneleri alanı taşımak zorunda değil. */
   activeHttpsPort?: number;
-  /** Kayıtlı port gerçekte dinlenen porttan farklı: ayar kaydedildi ama UYGULANMADI (yeniden başlatma da uygulamaz). */
-  httpsPortNotApplied?: boolean;
 };
 
 export async function getPanelPreferences() {
