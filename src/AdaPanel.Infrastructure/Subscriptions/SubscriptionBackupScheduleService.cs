@@ -22,9 +22,24 @@ public sealed class SubscriptionBackupScheduleService(
     ILogger<SubscriptionBackupScheduleService> logger,
     // İSTEĞE BAĞLI: yalnızca ekranda gösterilecek kullanıcı ADI için. Zorunlu olsaydı bu servisin
     // birim testleri bir EF bağlamı kurmak zorunda kalırdı; ad bulunamazsa boş kalır, iş yürür.
-    AdaPanel.Data.Persistence.AdaPanelDbContext? dbContext = null) : ISubscriptionBackupScheduleService
+    AdaPanel.Data.Persistence.AdaPanelDbContext? dbContext = null,
+    // İSTEĞE BAĞLI: başarısız çalışma bildirimi için. Verilmezse (dar testler) bildirim atlanır ve
+    // sebep günlüğe yazılır; yedek yolu bundan etkilenmez.
+    INotificationService? notificationService = null) : ISubscriptionBackupScheduleService
 {
     private const string StatePath = "config/subscription-backups.json";
+    private const string AutomationStatePath = "config/automation.json";
+
+    /// <summary>
+    /// Başarısız bir çalışma için bir dönemde en çok bu kadar DENEME yapılır (ilk deneme dahil); sonuncu da
+    /// başarısızsa dönem tüketilir (bir sonraki programlı zamana kadar beklenir) ve bildirim gider.
+    /// Eskiden başarısız çalışma "çalıştı" sayılıp bir sonraki döneme kadar hiç denenmiyordu.
+    /// </summary>
+    internal const int MaxAttemptsPerPeriod = 3;
+
+    /// <summary>n. başarısızlıktan sonra bir sonraki denemeye kadar bekleme (sınırlı, sonsuz döngü yok).</summary>
+    internal static TimeSpan RetryDelay(int failedAttempts) =>
+        failedAttempts <= 1 ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(60);
 
     /// <inheritdoc />
     public async Task<IReadOnlyCollection<SubscriptionBackupScheduleDto>> GetSchedulesAsync(CancellationToken cancellationToken = default)
@@ -73,6 +88,10 @@ public sealed class SubscriptionBackupScheduleService(
                 }
 
                 kayit.Enabled = request.Enabled;
+                // Yönetici/müşteri programı elden geçirdi (parola, hedef...): bekleyen yeniden deneme iptal,
+                // yeni ayarla hemen denenebilir.
+                kayit.FailedAttempts = 0;
+                kayit.NextRetryUtc = null;
 
                 // Program NORMALİZE edilerek saklanır; doğrulama tek yerde (BackupSchedule).
                 var plan = BackupSchedule.Normalize(
@@ -194,6 +213,13 @@ public sealed class SubscriptionBackupScheduleService(
                 continue;
             }
 
+            // BAŞARISIZ ÇALIŞMANIN YENİDEN DENEME PENCERESİ: son çalışma başarısız oldu ve bekleme süresi
+            // dolmadı; her dakika yeniden denenmez (sunucuyu ve bildirimi boğmaz).
+            if (kayit.NextRetryUtc is { } sonrakiDeneme && simdi < sonrakiDeneme)
+            {
+                continue;
+            }
+
             // KOTA HER TURDA YENİDEN ÇÖZÜLÜR: plan sonradan daraltıldığında kaydedilmiş eski
             // aralığın kotayı sonsuza kadar delmesi kabul edilemez.
             var plan = await KotayaCekilmisPlanAsync(kayit, userId, cancellationToken);
@@ -242,6 +268,10 @@ public sealed class SubscriptionBackupScheduleService(
                     token.ThrowIfCancellationRequested();
                     if (!BackupSchedule.ZamaniGeldi(currentPlan.Plan, current.LastRunUtc, simdi, dilim))
                         throw new ScheduledRunNoLongerDueException();
+                    // Kuyrukta beklerken (ör. elle çalıştırma) bir başarısızlık yeniden deneme penceresi açtıysa
+                    // aynı başarısız işi hemen tekrar çalıştırma.
+                    if (current.NextRetryUtc is { } pencere && DateTime.UtcNow < pencere)
+                        throw new ScheduledRunNoLongerDueException();
                 }
                 await concurrencyLock.RunExclusiveAsync(
                     ConcurrencyKeys.SubscriptionBackup,
@@ -250,7 +280,7 @@ public sealed class SubscriptionBackupScheduleService(
                         await approval.CheckAsync(cancellationToken);
                         await EnsureStillDueAsync(cancellationToken);
                         await CalistirAsync(userId, kayit, cancellationToken, approval, expectedContext,
-                            EnsureStillDueAsync);
+                            EnsureStillDueAsync, scheduled: true);
                     },
                     cancellationToken);
             }
@@ -305,7 +335,7 @@ public sealed class SubscriptionBackupScheduleService(
     /// </remarks>
     private async Task CalistirAsync(Guid userId, ScheduleRecord kayit, CancellationToken cancellationToken,
         BackupExecutionApproval? approval = null, string? expectedContext = null,
-        Func<CancellationToken, Task>? beforeScheduledBackup = null)
+        Func<CancellationToken, Task>? beforeScheduledBackup = null, bool scheduled = false)
     {
         var ozet = new StringBuilder();
         var durum = "completed";
@@ -451,9 +481,17 @@ public sealed class SubscriptionBackupScheduleService(
         var simdi = DateTime.UtcNow;
         if (approval is not null) await approval.CheckAsync(cancellationToken);
         var detay = ozet.ToString();
-        kayit.LastRunUtc = simdi;
+        var failed = durum == "failed";
         kayit.LastStatus = durum;
         kayit.LastDetails = detay;
+
+        // BAŞARISIZ PROGRAMLI ÇALIŞMA "ÇALIŞTI" SAYILMAZ (LastRunUtc ilerlemez): sınırlı aralıkla yeniden
+        // denenir; deneme hakkı bitince dönem tüketilir. Elle tetiklenen başarısız çalışma dönemi
+        // tüketmez ve deneme hakkı saymaz; yalnız bekleme penceresi açar (aynı başarısız iş hemen
+        // arkasından programlı turda tekrar koşmasın).
+        var attempts = 0;
+        var gaveUp = false;
+        DateTime? nextRetry = null;
 
         // ATOMİK yazım: aynı anda başka bir aboneliğin turu da sonucunu yazıyor olabilir.
         var kimlik = userId.ToString("N");
@@ -473,17 +511,117 @@ public sealed class SubscriptionBackupScheduleService(
                     // "Şimdi çalıştır" kaydı olmayan bir abonelikte de çalışabilir; sonucu kaybetmeyiz.
                     kayit.UserId = kimlik;
                     liste.Add(kayit);
+                    hedef = kayit;
+                }
+
+                hedef.LastStatus = durum;
+                hedef.LastDetails = detay;
+                if (!failed)
+                {
+                    hedef.LastRunUtc = simdi;
+                    hedef.FailedAttempts = 0;
+                    hedef.NextRetryUtc = null;
+                }
+                else if (!scheduled)
+                {
+                    nextRetry = simdi + RetryDelay(1);
+                    hedef.NextRetryUtc = nextRetry;
                 }
                 else
                 {
-                    hedef.LastRunUtc = simdi;
-                    hedef.LastStatus = durum;
-                    hedef.LastDetails = detay;
+                    attempts = hedef.FailedAttempts + 1;
+                    if (attempts >= MaxAttemptsPerPeriod)
+                    {
+                        // Deneme hakkı bitti: dönem tüketilir (sonsuz döngü yok), bildirim gider.
+                        gaveUp = true;
+                        hedef.LastRunUtc = simdi;
+                        hedef.FailedAttempts = 0;
+                        hedef.NextRetryUtc = null;
+                    }
+                    else
+                    {
+                        nextRetry = simdi + RetryDelay(attempts);
+                        hedef.FailedAttempts = attempts;
+                        hedef.NextRetryUtc = nextRetry;
+                    }
                 }
 
                 return liste.ToArray();
             },
             cancellationToken);
+
+        // İlk başarısızlıkta ve vazgeçildiğinde (en çok iki bildirim / dönem); ara denemeler sessiz kalır.
+        if (failed && scheduled && (attempts == 1 || gaveUp))
+            await NotifyFailureAsync(userId, detay, attempts, gaveUp, nextRetry, cancellationToken);
+    }
+
+    /// <summary>
+    /// Programlı abonelik yedeği başarısız olunca yöneticiye bildirim (otomasyonun uyarı anahtarıyla aynı kapı:
+    /// <c>AlertsEnabled</c> kapalıysa gitmez). Bildirim hatası yedek yolunu düşürmez ama günlüğe YAZILIR.
+    /// </summary>
+    private async Task NotifyFailureAsync(Guid userId, string details, int attempts, bool gaveUp,
+        DateTime? nextRetryUtc, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (notificationService is null)
+            {
+                logger.LogWarning("Abonelik yedegi basarisiz ve bildirim servisi yok: {UserId}", userId);
+                return;
+            }
+
+            var alerts = await fileStore.ReadAsync(AutomationStatePath, new AlertGate(), cancellationToken);
+            if (!alerts.AlertsEnabled)
+            {
+                logger.LogInformation("Abonelik yedegi basarisiz; uyarilar kapali oldugu icin bildirim gonderilmedi: {UserId}", userId);
+                return;
+            }
+
+            var emailReady = await notificationService.IsEmailConfiguredAsync(cancellationToken);
+            var webhookReady = !string.IsNullOrWhiteSpace((await notificationService.GetSettingsAsync(cancellationToken)).WebhookUrl);
+            if (!emailReady && !webhookReady)
+            {
+                logger.LogWarning("Abonelik yedegi basarisiz ve e-posta/webhook tanimli degil: {UserId}", userId);
+                return;
+            }
+
+            var name = KullaniciAdi(userId);
+            var subject = "AdaPanel uyari: abonelik yedegi alinamadi";
+            var body =
+                $"Abonelik: {(string.IsNullOrWhiteSpace(name) ? userId.ToString("N") : name)}\r\n" +
+                (gaveUp
+                    ? $"{MaxAttemptsPerPeriod} deneme de basarisiz oldu; bu donem icin vazgecildi, bir sonraki programli zamanda yeniden denenecek.\r\n"
+                    : $"Deneme {attempts}/{MaxAttemptsPerPeriod} basarisiz; {nextRetryUtc:yyyy-MM-dd HH:mm} UTC'de yeniden denenecek.\r\n") +
+                $"Ayrinti: {SecretRedactor.Redact(details)}";
+
+            var delivered = false;
+            if (emailReady)
+            {
+                try { await notificationService.SendEmailAsync(subject, body, cancellationToken); delivered = true; }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                { logger.LogWarning(exception, "Abonelik yedek uyari e-postasi gonderilemedi: {UserId}", userId); }
+            }
+
+            if (webhookReady)
+            {
+                try { await notificationService.SendWebhookAsync("adapanel.alert", body, cancellationToken); delivered = true; }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                { logger.LogWarning(exception, "Abonelik yedek uyari webhook'u gonderilemedi: {UserId}", userId); }
+            }
+
+            if (!delivered)
+                logger.LogWarning("Abonelik yedegi basarisiz ve bildirim hicbir kanaldan gitmedi: {UserId}", userId);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Abonelik yedek basarisizlik bildirimi hazirlanamadi: {UserId}", userId);
+        }
+    }
+
+    /// <summary>automation.json içinden yalnız uyarı anahtarı (diğer alanlar yok sayılır).</summary>
+    private sealed class AlertGate
+    {
+        public bool AlertsEnabled { get; set; }
     }
 
     /// <summary>Kotaya çekilmiş program + kotanın devreye girip girmediği.</summary>
@@ -618,7 +756,7 @@ public sealed class SubscriptionBackupScheduleService(
             LastStatus = kayit.LastStatus,
             LastDetails = kayit.LastDetails,
             NextRunUtc = kayit.Enabled
-                ? BackupSchedule.SonrakiZaman(kota.Plan, kayit.LastRunUtc, DateTime.UtcNow, TimeZoneInfo.Local)
+                ? kayit.NextRetryUtc ?? BackupSchedule.SonrakiZaman(kota.Plan, kayit.LastRunUtc, DateTime.UtcNow, TimeZoneInfo.Local)
                 : null,
             PlanId = planId,
             PlanName = planAdi,
@@ -741,5 +879,11 @@ public sealed class SubscriptionBackupScheduleService(
         public string LastStatus { get; set; } = string.Empty;
 
         public string LastDetails { get; set; } = string.Empty;
+
+        /// <summary>Bu dönemdeki ardışık başarısız programlı deneme sayısı (başarıda ya da program değişince sıfırlanır).</summary>
+        public int FailedAttempts { get; set; }
+
+        /// <summary>Başarısız çalışmanın bir sonraki yeniden deneme zamanı; boşsa bekleyen deneme yok.</summary>
+        public DateTime? NextRetryUtc { get; set; }
     }
 }
