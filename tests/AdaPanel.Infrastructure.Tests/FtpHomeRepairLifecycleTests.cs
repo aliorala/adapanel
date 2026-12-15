@@ -201,6 +201,7 @@ public sealed class FtpHomeRepairLifecycleTests
         Assert.Equal(f.Name, user.UserName);
         Assert.All(f.Paths(), path => Assert.Equal(f.SiteA.PhysicalPath, f.Targets[path]));
         Assert.Equal(0, FtpAccountLifecycle.References(f.Name));
+        Assert.Equal(1, f.PasswordChanges);
     }
 
     [Theory]
@@ -253,6 +254,7 @@ public sealed class FtpHomeRepairLifecycleTests
         internal FtpService Service { get; }
         internal bool PauseSnapshot, PauseRepair, PauseCreation, FailRepair;
         internal bool AccountExists = true;
+        internal int PasswordChanges;
         private string? infrastructureMeasurement;
         internal CancellationToken Token => lifetime.Token;
 
@@ -347,6 +349,8 @@ public sealed class FtpHomeRepairLifecycleTests
             {
                 if (arguments.Contains("/delete", StringComparison.Ordinal)) AccountExists = false;
                 else if (arguments.Contains("/add", StringComparison.Ordinal)) AccountExists = true;
+                // Var olan hesabın yeni parolası: YALNIZ bu tam komut (hesap sorgusu değil), izin/ana dizin adımlarından sonra.
+                else if (arguments == $"user \"{Name}\" \"FixturePassword123!\" /y") PasswordChanges++;
                 else throw new InvalidOperationException("No native account queries are allowed.");
             }
             else Assert.Equal("icacls.exe", executable);

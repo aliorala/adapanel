@@ -163,18 +163,21 @@ export type SitePhpSettings = {
   redisEnabled?: boolean;
   /** Izolasyon degisti ama sitenin havuzu yenilenemedi: degisiklik bir sonraki havuz donusunde gecerli olur. */
   poolRecycleFailed?: boolean;
+  /** IIS yükleme limiti PHP post_max_size'dan küçük (bilerek ya da başarısız yazma): panel ezmez, uyarır. */
+  iisUploadLimitBelowPostMax?: boolean;
 };
 
 function settingsRecord(value: unknown, siteName: string): SitePhpSettings {
   const row = object(value), actualSite = identity(row, "siteName"), maxExecutionTime = row.maxExecutionTime;
   if (!sameIdentity(actualSite, siteName) || typeof maxExecutionTime !== "number" || !Number.isInteger(maxExecutionTime)) return unconfirmed();
-  const openBasedirEnabled = optionalBool(row, "openBasedirEnabled"), redisEnabled = optionalBool(row, "redisEnabled"), poolRecycleFailed = optionalBool(row, "poolRecycleFailed");
+  const openBasedirEnabled = optionalBool(row, "openBasedirEnabled"), redisEnabled = optionalBool(row, "redisEnabled"), poolRecycleFailed = optionalBool(row, "poolRecycleFailed"), iisUploadLimitBelowPostMax = optionalBool(row, "iisUploadLimitBelowPostMax");
   return { siteName: actualSite, memoryLimit: text(row, "memoryLimit"), maxExecutionTime,
     uploadMaxFilesize: text(row, "uploadMaxFilesize"), postMaxSize: text(row, "postMaxSize"),
     displayErrors: bool(row, "displayErrors"), configured: bool(row, "configured"),
     ...(row.errorLogging == null ? {} : { errorLogging: errorLogging(row.errorLogging) }),
     ...(openBasedirEnabled === undefined ? {} : { openBasedirEnabled }), ...(redisEnabled === undefined ? {} : { redisEnabled }),
-    ...(poolRecycleFailed === undefined ? {} : { poolRecycleFailed }) };
+    ...(poolRecycleFailed === undefined ? {} : { poolRecycleFailed }),
+    ...(iisUploadLimitBelowPostMax === undefined ? {} : { iisUploadLimitBelowPostMax }) };
 }
 
 export async function getSitePhpSettings(siteName: string) {

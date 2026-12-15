@@ -228,6 +228,7 @@
         <span class="cell-main cell-command">
           <strong>{{ item.taskType === "url" ? taskUrlDisplay(item.url || item.arguments) : taskCommandDisplay(item.command) }}</strong>
           <small>{{ item.taskType === "url" ? "-" : taskCommandDisplay(item.arguments || "-") }}</small>
+          <small v-if="item.legacyCurlRetry" class="cell-flag">{{ t("panel.tasks.legacyCurlRetry") }}</small>
         </span>
 
         <!-- Zamanlama + SONRAKİ çalışma birlikte: ikisi aynı sorunun parçası ("bu ne zaman
@@ -647,13 +648,22 @@ function cancelEdit() {
 
 async function saveTask() {
   if (disposed || saving.value || !form.name.trim() || !formComplete.value) return;
+  const oncekiAd = editingName.value;
+  // AYNI ADLI BAŞKA GÖREV VARSA KAYIT REDDEDİLİR: sunucu aynı adı yerine yazar, yani yeni görev eskisinin komutunu
+  // ve zamanını SESSİZCE silerdi. Düzenlemede (ad aynı kaldığında) üzerine yazmak istenen şeydir.
+  const lowerName = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  const requestedName = form.name.trim();
+  const editingSameTask = oncekiAd !== "" && lowerName(oncekiAd) === lowerName(requestedName);
+  if (!editingSameTask && tasks.value.some(item => lowerName(item.name) === lowerName(requestedName))) {
+    showNotice(t("panel.tasks.nameExists", { name: requestedName }), true);
+    return;
+  }
   saving.value = true;
   const isCurrent = captureContext();
   const session = authStore.session;
   let revision = draftRevision;
   const generation = draftGeneration;
-  const oncekiAd = editingName.value;
-  const payload = { ...form, name: form.name.trim() };
+  const payload = { ...form, name: requestedName, replaceExisting: editingSameTask };
   try {
     await createScheduledTask(payload);
     if (authStore.session !== session) return;

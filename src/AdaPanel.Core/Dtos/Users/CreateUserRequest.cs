@@ -46,6 +46,13 @@ public sealed class CreateUserRequest
     /// <summary>Customer için en fazla planlı görev kotası (panel MaxScheduledTasks; 0 = sınırsız).</summary>
     public int MaxScheduledTasks { get; init; }
 
+    /// <summary>
+    /// Customer için bağlanacak servis planı (boş = özel limitler). Plan bağlıysa limitlerin kaynağı
+    /// plandır: istekteki site/disk/veritabanı/posta/görev değerleri yerine PLANIN değerleri uygulanır;
+    /// FTP, aylık trafik, geçerlilik süresi ve günlük yedek sınırı da plandan gelir.
+    /// </summary>
+    public string? PlanId { get; init; }
+
     /// <summary>Ayarlıysa: kullanıcı, bu parent müşterinin aboneliğine "ek kullanıcı" olur (parent'ın site/kotalarını miras alır; kendi kaynağı olmaz).</summary>
     public Guid? ParentUserId { get; init; }
 

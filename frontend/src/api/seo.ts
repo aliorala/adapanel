@@ -218,13 +218,13 @@ export type SeoLogWaste = {
 /**
  * `verdict` ASLA tahmin değildir:
  * - `verified`/`spoofed` yalnız ters DNS + ileri teyit ZİNCİRİ tamamlandığında verilir.
- * - `unresolved`/`unsupported`/`not_checked` "bilinmiyor" demektir — "sahte" DEĞİL.
+ * - `unresolved`/`unsupported`/`not_checked`/`behind_proxy` "bilinmiyor" demektir — "sahte" DEĞİL.
  */
 export type SeoLogBotIdentity = {
   ip: string;
   engineKey: string;
   requests: number;
-  verdict: "verified" | "spoofed" | "unresolved" | "unsupported" | "not_checked";
+  verdict: "verified" | "spoofed" | "unresolved" | "unsupported" | "not_checked" | "behind_proxy";
   reverseDns: string;
 };
 

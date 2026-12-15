@@ -239,13 +239,81 @@ public sealed partial class DnsService(
         EnsureZoneIsWritable(state);
         var serverAddress = await ResolvePreferredServerAddressAsync(cancellationToken);
         await fileStore.WriteAsync($"config/dns-reset-backups/{state.ZoneName}-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}.json", state, cancellationToken);
-        state.Records = await BuildDefaultRecordsAsync(site, state.ZoneName, serverAddress, cancellationToken);
+        var defaults = await BuildDefaultRecordsAsync(site, state.ZoneName, serverAddress, cancellationToken);
+
+        // POSTA KAYITLARI SIFIRLANMAZ (madde 37): DKIM (her tür), MX ve bölge içi hedefleri, kullanıcının özel
+        // mail/webmail/autodiscover/autoconfig kayıtları, MTA-STS/TLS-RPT, istemci SRV'leri ve kullanıcının kendi
+        // SPF/DMARC'ı korunur. Panelin kendi yazdığı (eski IP'li) SPF korunmaz, güncel IP ile yeniden kurulur.
+        // Yedeği geri yükleyen bir kod yok; silinirse posta sessizce bozulurdu.
+        var korunan = SelectPreservedMailRecords(state.Records, state.ZoneName);
+        var yeni = new List<DnsRecordState>(korunan);
+        foreach (var varsayilan in defaults)
+        {
+            // CNAME bir konakta tek başına durur: korunan kayıtla çakışan varsayılan eklenmez.
+            var ayniKonak = yeni.Where(kayit => string.Equals(kayit.Host, varsayilan.Host, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (ayniKonak.Count > 0 && (varsayilan.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase)
+                || ayniKonak.Any(kayit => kayit.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase)))) continue;
+            MergeMissingDefaults(yeni, [varsayilan]);
+        }
+        state.Records = yeni;
         state.DefaultsVersion = CurrentDefaultsVersion;
         state.Records = SortRecords(state.Records).ToList();
 
         await UpsertStateAsync(state, cancellationToken);
         await TrySyncWindowsDnsAsync(state, cancellationToken);
         return await ToDtoAsync(state, cancellationToken);
+    }
+
+    private static readonly string[] MailClientLabels = ["mail", "webmail", "autodiscover", "autoconfig", "imap", "smtp", "pop", "pop3"];
+    private static readonly string[] MailClientSrvHosts = ["_autodiscover._tcp", "_imap._tcp", "_imaps._tcp", "_submission._tcp", "_submissions._tcp", "_pop3._tcp", "_pop3s._tcp"];
+
+    /// <summary>Panelin ürettiği SPF biçimi mi ("v=spf1 mx a [ip4:x.x.x.x] ~all")? Öyleyse kullanıcının değil panelin kaydıdır.</summary>
+    private static bool IsPanelWrittenSpf(string value) =>
+        System.Text.RegularExpressions.Regex.IsMatch((value ?? string.Empty).Trim(), @"^v=spf1 mx a( ip4:\d{1,3}(\.\d{1,3}){3})? ~all$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+        || System.Text.RegularExpressions.Regex.IsMatch((value ?? string.Empty).Trim(), @"^v=spf1 a mx ~all$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>"Varsayılana sıfırla"da korunacak posta kayıtlarını seçer (bkz. çağrı yeri).</summary>
+    private static List<DnsRecordState> SelectPreservedMailRecords(IEnumerable<DnsRecordState> records, string zoneName)
+    {
+        var all = records.ToList();
+        var kept = new List<DnsRecordState>();
+        bool Has(DnsRecordState r) => kept.Contains(r);
+        string Host(DnsRecordState r) => (r.Host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
+
+        foreach (var record in all)
+        {
+            var host = Host(record);
+            var type = (record.Type ?? string.Empty).Trim().ToUpperInvariant();
+            var value = record.Value ?? string.Empty;
+            var keep =
+                host.EndsWith("._domainkey", StringComparison.Ordinal) || host.Contains("._domainkey.", StringComparison.Ordinal)   // DKIM: her tür (TXT/CNAME)
+                || type == "MX"
+                || host == "_mta-sts" || host == "_smtp._tls"
+                || (!record.IsManaged && MailClientLabels.Contains(host, StringComparer.Ordinal))
+                || (!record.IsManaged && type == "SRV" && MailClientSrvHosts.Contains(host, StringComparer.Ordinal))
+                || (!record.IsManaged && type == "TXT"
+                    && ResolveSingletonTxtPrefix(type, value) is { } prefix
+                    && !(prefix == "v=spf1" && IsPanelWrittenSpf(value)));
+            if (keep) kept.Add(record);
+        }
+
+        // Korunan MX/SRV'nin bölge içindeki hedefi (mx1.alan -> A/AAAA/CNAME) de korunur; yoksa MX boşa çıkar.
+        var zone = (zoneName ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
+        foreach (var record in kept.ToList())
+        {
+            var type = (record.Type ?? string.Empty).Trim().ToUpperInvariant();
+            if (type != "MX" && type != "SRV") continue;
+            var parts = (record.Value ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var target = (type == "SRV" ? (parts.Length >= 4 ? parts[3] : parts.Length == 3 ? parts[2] : "") : (parts.Length > 0 ? parts[^1] : "")).Trim().TrimEnd('.').ToLowerInvariant();
+            string? label = target == zone ? "@" : target.EndsWith("." + zone, StringComparison.Ordinal) ? target[..^(zone.Length + 1)] : null;
+            if (label is null) continue;
+            foreach (var hit in all.Where(r => string.Equals(Host(r), label, StringComparison.OrdinalIgnoreCase)
+                && r.Type is { } t && (t.Equals("A", StringComparison.OrdinalIgnoreCase) || t.Equals("AAAA", StringComparison.OrdinalIgnoreCase)
+                    || t.Equals("CNAME", StringComparison.OrdinalIgnoreCase))))
+                if (!Has(hit)) kept.Add(hit);
+        }
+
+        return kept;
     }
 
     public async Task<SiteDnsZoneDto> SetZoneModeAsync(

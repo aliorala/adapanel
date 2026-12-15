@@ -14,5 +14,11 @@ public sealed class ComponentInstallRequest
     /// true gönderir. Kullanıcının bilinçli eylemi olmadan asla true olmamalıdır.
     /// </summary>
     public bool Force { get; init; }
+
+    /// <summary>
+    /// Kurulu sürümden daha yüksek bir ANA sürüme (ör. 4.x -> 5.x) geçiş için kullanıcının AÇIK onayı. Arayüz bunu yalnız
+    /// uyarı penceresinde "Onayla" denince true gönderir; sunucu onay yoksa geçişi reddeder.
+    /// </summary>
+    public bool AllowMajorUpgrade { get; init; }
 }
 

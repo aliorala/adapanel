@@ -10,6 +10,8 @@ using AdaPanel.Infrastructure.Audit;
 using AdaPanel.Infrastructure.Database;
 using AdaPanel.Infrastructure.Iis;
 using AdaPanel.Infrastructure.Security;
+using AdaPanel.Infrastructure.Subscriptions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using System.Security.Cryptography;
@@ -685,6 +687,13 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
                 // M4: lisans "Kısıtlı" ise YENİ site açılmaz (yönetici dahil; mevcut siteler etkilenmez).
                 await LicenseGate.EnsureCanCreateAsync(HttpContext, Core.Dtos.Licensing.LicensedResource.Site, cancellationToken);
 
+                // BAYİ TAVANI: denetim (EnsureSiteQuotaAsync) ile kayıt (AssignSiteToActorAsync) arasında
+                // başka bir tavan yazarı (müşteri düzenleme, plan bağlama) giremez; yoksa eşzamanlı iki
+                // istek tavanın son payını birlikte alırdı. Kilit bayi başına, yalnız bayi için alınır.
+                using var tavanKilidi = CustomerAccess.IsReseller(User)
+                    ? await ResellerQuotaGuard.EnterAsync(User.GetRequiredUserId(), cancellationToken)
+                    : null;
+
                 // M1 (profesyonel paneller gibi): Admin sınırsız; Bayi yalnız planının MaxSites kotası kadar site açabilir.
                 await EnsureSiteQuotaAsync(cancellationToken);
 
@@ -827,9 +836,18 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
             }
         }
 
+        // Posta alanı IIS adından değil GERÇEK alan/bağlama kayıtlarından belirlenir ("www." atılır): IIS adı
+        // "web-adapanel.host" olan sitenin posta alanı "adapanel.host"tur. Gerçek alan yoksa sahte alan AÇILMAZ.
+        var mailDomainName = shouldCreateMailDomain ? ResolveSiteMailDomain(site, request.HostName) : string.Empty;
+        if (shouldCreateMailDomain && mailDomainName.Length == 0)
+        {
+            result.Warnings.Add($"mail ({site.Name}): no real domain name is bound to this site, so no mail domain was created. Bind a domain, then create it from the Mail page.");
+            shouldCreateMailDomain = false;
+        }
+
         if (shouldCreateMailDomain)
         {
-            var domain = string.IsNullOrWhiteSpace(request.HostName) ? site.Name : request.HostName.Trim();
+            var domain = mailDomainName;
             try
             {
                 var mailWorkspace = await mailService.CreateDomainAsync(
@@ -1130,6 +1148,15 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
         {
             throw new Core.Common.AppException("sites.quota_exceeded", 403, 403);
         }
+
+        // BAYİ: kendi sitesi, müşterilerine dağıttığı paylarla BİRLİKTE tavanı aşamaz. Yukarıdaki
+        // sayım yalnız bayinin kendi sitelerine bakıyordu; müşterilere verilmiş pay hesapta yoktu.
+        if (CustomerAccess.IsReseller(User))
+        {
+            await ResellerQuotaGuard.EnsureOwnSiteFitsAsync(
+                HttpContext.RequestServices.GetRequiredService<IResellerQuotaService>(),
+                customerScopes, User.GetRequiredUserId(), cancellationToken);
+        }
     }
 
     // M1 (panel MaxDatabases): admin olmayan kullanıcının sahip olduğu DB sayısı kotayı doldurdu mu?
@@ -1255,6 +1282,16 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
     // FTP kullanıcısı Windows YEREL hesabı olduğundan toplam ad EN FAZLA 20 karakter olmalı
     // (net user limiti). DB kullanıcısı için 32 yeterli. Uzun site adlarında base kırpılırken
     // benzersizliği korumak için kısa kararlı bir hash eklenir (örn. "golftaksiatak_a1b2_ftp").
+    /// <summary>Site için posta alanı: sitenin gerçek alanı (bağlama/ad), yoksa istekteki geçerli alan; "www." atılır. Yoksa boş.</summary>
+    internal static string ResolveSiteMailDomain(Core.Dtos.Sites.SiteDto site, string? requestedHost)
+    {
+        var domain = SiteDomainSelection.MailDomain(site);
+        if (domain.Length > 0) return domain;
+        var istenen = (requestedHost ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
+        if (!SiteDomainSelection.IsRealDomain(istenen)) return string.Empty;
+        return istenen.StartsWith("www.", StringComparison.Ordinal) && SiteDomainSelection.IsRealDomain(istenen[4..]) ? istenen[4..] : istenen;
+    }
+
     private static string BuildAccountName(string siteName, string suffix, int maxTotalLength = 32)
     {
         var normalized = new string(siteName
@@ -1322,6 +1359,16 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
     /// hem <c>ic.ornek.com</c> yönetiliyorsa, <c>test.ic.ornek.com</c> için doğru bölge ikincisidir;
     /// en kısası seçilseydi kayıt yanlış bölgeye düşer ve hiç çözmezdi.
     /// </remarks>
+    /// <summary>Yeni sitenin alanının ÜST bölgesini yöneten site: her sitenin GERÇEK alanıyla (IIS adıyla değil) en uzun eşleşme.</summary>
+    internal static (string Name, string Domain)? FindParentZoneSite(IEnumerable<SiteDto> siteler, SiteDto site, string host)
+        => siteler
+            .Where(item => !string.Equals(item.Name, site.Name, StringComparison.OrdinalIgnoreCase))
+            .Select(item => (item.Name, Domain: SiteDomainSelection.MailDomain(item)))
+            .Where(aday => aday.Domain.Length > 0 && DomainNames.IsSubdomainOf(host, aday.Domain))
+            .OrderByDescending(aday => aday.Domain.Length)
+            .Select(aday => ((string Name, string Domain)?)aday)
+            .FirstOrDefault();
+
     private async Task TryEnsureSubdomainRecordAsync(
         SiteCreationResultDto result,
         SiteDto site,
@@ -1329,8 +1376,10 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
         IDnsService dnsService,
         CancellationToken cancellationToken)
     {
+        // Alan adı IIS adından değil GERÇEK alan/bağlama kayıtlarından alınır (madde 33): üst bölge de siteler
+        // arasında IIS ADIYLA değil, her sitenin gerçek alanıyla (DnsService'in bölge adıyla aynı kural) aranır.
         var host = DomainNames.Normalize(
-            string.IsNullOrWhiteSpace(requestedHostName) ? site.Name : requestedHostName);
+            string.IsNullOrWhiteSpace(requestedHostName) ? SiteDomainSelection.WebDomain(site) : requestedHostName);
         if (host.Length == 0 || !host.Contains('.'))
         {
             return;
@@ -1339,20 +1388,17 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
         try
         {
             var siteler = await iisSiteService.GetSitesAsync(cancellationToken);
-            var ust = siteler
-                .Where(item => !string.Equals(item.Name, site.Name, StringComparison.OrdinalIgnoreCase))
-                .Select(item => item.Name)
-                .Where(ad => DomainNames.IsSubdomainOf(host, ad))
-                .OrderByDescending(ad => ad.Length)
-                .FirstOrDefault();
+            var ustSite = FindParentZoneSite(siteler, site, host);
 
-            if (ust is null)
+            if (ustSite is null)
             {
                 return;
             }
 
+            // DnsService bölgeyi SİTE ADIYLA anahtarlar; etiket ise bölgenin gerçek alanına göredir.
+            var ust = ustSite.Value.Domain;
             var etiket = DomainNames.LabelUnder(host, ust);
-            var sonuc = await dnsService.EnsureSubdomainRecordAsync(ust, etiket, cancellationToken);
+            var sonuc = await dnsService.EnsureSubdomainRecordAsync(ustSite.Value.Name, etiket, cancellationToken);
 
             // KARAR SAF BIR ISLEVDE: "hangi listeye, hangi cumle" zinciri buradayken hic
             // sinanamiyordu (denetleyicinin butun bagimliliklari gerekiyordu) ve bir dali yillarca

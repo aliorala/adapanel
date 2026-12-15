@@ -182,8 +182,12 @@ internal static class BackupTestRestore
         {
             if (line.StartsWith("CREATE TABLE", StringComparison.OrdinalIgnoreCase)
                 || line.StartsWith("INSERT INTO", StringComparison.OrdinalIgnoreCase)
-                || line.StartsWith("CREATE DATABASE", StringComparison.OrdinalIgnoreCase)) statements++;
-            if (line.StartsWith("-- Dump completed", StringComparison.OrdinalIgnoreCase)) completed = true;
+                || line.StartsWith("CREATE DATABASE", StringComparison.OrdinalIgnoreCase)
+                // PostgreSQL (pg_dump duz metin): veri COPY ... FROM stdin ile gelir.
+                || line.StartsWith("COPY ", StringComparison.OrdinalIgnoreCase)) statements++;
+            // mysqldump "-- Dump completed", pg_dump "-- PostgreSQL database dump complete" yazar.
+            if (line.StartsWith("-- Dump completed", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("-- PostgreSQL database dump complete", StringComparison.OrdinalIgnoreCase)) completed = true;
         }
         if (statements == 0)
         {

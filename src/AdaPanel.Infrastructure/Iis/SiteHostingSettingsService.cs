@@ -271,6 +271,11 @@ public sealed class SiteHostingSettingsService(
             ? ReadWebConfigValues(site.PhysicalPath, storedState)
             : null;
 
+        if (request.KeepMaximumUploadBytes)
+        {
+            request.MaximumUploadBytes = baseline?.MaximumUploadBytes ?? storedState.MaximumUploadBytes;
+        }
+
         // Ekran açıkken web.config başka yerden değiştiyse eski form değerleriyle EZİLMEZ.
         var currentVersion = ComputeWebConfigVersion(site.PhysicalPath);
         if (request.ExpectedWebConfigVersion is not null
@@ -867,7 +872,41 @@ public sealed class SiteHostingSettingsService(
         }
 
         ValidateWpCliCommand(trimmed);
+        return await RunPreparedWpCliAsync(siteName, trimmed, cancellationToken);
+    }
 
+    /// <summary>
+    /// WordPress "ara-değiştir". Aranan/yeni değer TEK TEK argüman olarak geçer (<see cref="WindowsArgument.Quote"/>);
+    /// kabuk metni birleştirilmez, boşluklu değer parametre kaydırmaz. Komutun kendisi sabittir: kullanıcı yalnız iki değer verir.
+    /// </summary>
+    public Task<ComposerRunResultDto> RunWpSearchReplaceAsync(
+        string siteName, string search, string replace, bool dryRun, CancellationToken cancellationToken = default)
+    {
+        ValidateSearchReplaceValues(search, replace);
+        return RunPreparedWpCliAsync(siteName, BuildSearchReplaceCommandLine(search, replace, dryRun), cancellationToken);
+    }
+
+    internal static string BuildSearchReplaceCommandLine(string search, string replace, bool dryRun) =>
+        $"search-replace {WindowsArgument.Quote(search)} {WindowsArgument.Quote(replace)} --all-tables --report-changes-only"
+        + (dryRun ? " --dry-run" : string.Empty);
+
+    /// <summary>
+    /// Değerler komut satırına TIRNAKLI girer ama WP-CLI kendi ayrıştırıcısıyla <c>--bayrak</c> biçimli bir değeri
+    /// (<c>--path=...</c>) genel bayrak sayar; bu yüzden "-" ile başlayan değer, denetim karakteri ve aşırı uzunluk reddedilir.
+    /// </summary>
+    internal static void ValidateSearchReplaceValues(string? search, string? replace)
+    {
+        if (string.IsNullOrEmpty(search) || replace is null || search.Length > 500 || replace.Length > 500
+            || search.StartsWith('-') || replace.StartsWith('-')
+            || search.Any(char.IsControl) || replace.Any(char.IsControl)
+            || string.Equals(search, replace, StringComparison.Ordinal))
+        {
+            throw new AppException("wpcli.invalid_command", 400, 400);
+        }
+    }
+
+    private async Task<ComposerRunResultDto> RunPreparedWpCliAsync(string siteName, string trimmed, CancellationToken cancellationToken)
+    {
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
         var workDir = string.IsNullOrWhiteSpace(site.ApplicationRootPath) ? site.PhysicalPath : site.ApplicationRootPath;
         if (!File.Exists(Path.Combine(workDir, "wp-load.php")) && !File.Exists(Path.Combine(workDir, "wp-config.php")))

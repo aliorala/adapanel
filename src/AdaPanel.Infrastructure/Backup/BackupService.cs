@@ -1759,7 +1759,18 @@ public sealed partial class BackupService(
         string siteName, BackupSiteRequest request, CancellationToken cancellationToken)
     {
         if (customerScopes is null) return string.Empty;
-        var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        Guid? owner;
+        try
+        {
+            owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
+        {
+            // Sahip belirsiz: arşiv kimseye etiketlenmez (yalnız yönetici görür); kiracıya AÇILMAZ ve sessiz değil.
+            logger?.LogWarning("Site sahibi belirsiz, yedek arşivi sahipsiz yazıldı (yalnız yönetici görür): {Site}", siteName);
+            return string.Empty;
+        }
+
         if (owner is null || owner == Guid.Empty) return string.Empty;
         var databases = (request.Databases ?? [])
             .Where(database => !string.IsNullOrWhiteSpace(database.Engine) && !string.IsNullOrWhiteSpace(database.DatabaseName))
@@ -3371,8 +3382,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// <summary>
     /// Tam-sunucu DR: yedekteki config/ftp-users.json kayıtlarından FTP hesaplarını yeniden kurar.
     /// Windows yerel hesap PAROLALARI yedeğe giremez (dışa aktarılamaz) → hesap RASTGELE parolayla
-    /// açılır ve rapora "parolayı FTP ekranından sıfırlayın" düşülür. Hesap zaten varsa parolasına
-    /// dokunulmaz (CreateFtpUserAsync mevcut hesapta yalnız ACL/ana dizini tazeler — idempotent).
+    /// açılır ve rapora "yeni açıldıysa parolayı FTP ekranından belirleyin" düşülür. Hesap zaten varsa
+    /// parolasına dokunulmaz (KeepExistingPassword: yalnız ACL/ana dizin tazelenir — idempotent).
     /// </summary>
     internal async Task TryRestoreFtpUsersAsync(
         string extractedRoot,
@@ -3413,10 +3424,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         UserName = user.UserName,
                         Password = $"Dr{Guid.NewGuid():N}aA1",
                         SiteName = user.SiteName,
-                        HomePath = user.HomePath
+                        HomePath = user.HomePath,
+                        KeepExistingPassword = true
                     }, cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
-                    report.Add($"  FTP {user.UserName}: hazır — parolayı FTP ekranından sıfırlayın (parolalar yedeğe giremez).");
+                    report.Add($"  FTP {user.UserName}: hazır — hesap zaten vardıysa parolası DEĞİŞMEDİ; yeni açıldıysa parolası rastgeledir, FTP ekranından belirleyin (parolalar yedeğe giremez).");
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception exception)
@@ -3799,6 +3811,14 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // Yedek alınırken geçici okunamayan siteler (yedeğin kendi uyarısı): geri yüklemede adıyla söylenir.
         var yedekZamaniSiteUyarilari = (record.Warnings ?? []).Where(warning => warning is not null
             && warning.MessageKey == "backup.site_unavailable").ToArray();
+        // Geri yükleme arşivi bozmaz ama Status'u ezer: arşivin kendi durumu ayrı saklanır, yoksa
+        // "sağlıklı yedek" ölçüsü (otomasyon uyarısı, saklama) geri yüklenen kaydı kaybeder.
+        // Zaten geri yüklenmiş kayıtta ilk (arşivi anlatan) değer korunur.
+        if (!BackupReplacementPolicy.IsRestoreStatus(record.Status))
+        {
+            record.StatusBeforeRestore = record.Status;
+            record.WarningsBeforeRestore = [.. record.Warnings ?? []];
+        }
         // Önceki bir geri yüklemeden kalan uyarılar bu çalışmanın sonucu sanılmasın.
         record.Warnings = [];
         record.PreservedPath = string.Empty;
@@ -4049,7 +4069,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// </summary>
     public async Task<BackupEntriesDto> GetEntriesAsync(string backupId, string? prefix, CancellationToken cancellationToken = default)
     {
-        var record = await FindZipRecordAsync(backupId, cancellationToken);
+        var (record, backups) = await FindZipRecordAsync(backupId, cancellationToken);
         var normalizedPrefix = NormalizeArchivePath(prefix ?? string.Empty);
         if (normalizedPrefix.Length > 0 && !normalizedPrefix.EndsWith('/'))
         {
@@ -4062,9 +4082,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         // GÖZATMA yalnız panelde KAYITLI parolayı kullanır. Parolayı bu GET ucuna sorgu dizesiyle
         // taşımak, onu IIS erişim günlüklerine ve tarayıcı geçmişine yazmak olurdu.
-        using var content = await OpenContentAsync(record, null, cancellationToken);
-        using var archive = ZipFile.OpenRead(content.FilePath);
-        foreach (var entry in archive.Entries)
+        //
+        // Artımlı zincirde görünüm TÜM halkaların birleşimidir (madde 25); yerelde dosyası olmayan ama uzak
+        // kopyası duran yedek indirilip (kısa ömürlü önbellek) açılır (Y1).
+        using var view = await OpenChainViewAsync(record, backups, null, useCache: true, enforceRemoteLimit: true, cancellationToken);
+        foreach (var entry in view.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = NormalizeArchivePath(entry.FullName);
@@ -4204,14 +4226,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "temiz" damgalanmış bir önek iş sürerken bağlantıya dönüşemez).
         var denetlenenOnekler = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        using var chainContents = await PrepareChainAsync(
-            record,
-            new BackupChainDto { Links = [new BackupChainLinkDto { BackupId = record.Id, Name = record.Name }] },
-            [record],
-            request.EncryptionPassword,
-            cancellationToken);
-        using var archive = ZipFile.OpenRead(chainContents.PathFor(record.Id));
-        foreach (var entry in archive.Entries)
+        // Artımlı zincirde seçilen dosya hangi halkada değiştiyse oradan alınır (madde 25): tek halkaya
+        // bakmak, son halkada değişmemiş dosyaları "bulunamadı" yapıyordu.
+        using var view = await OpenChainViewAsync(record, snapshot.Records, request.EncryptionPassword,
+            useCache: false, enforceRemoteLimit: false, cancellationToken);
+        foreach (var entry in view.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = NormalizeArchivePath(entry.FullName);
@@ -4287,13 +4306,16 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         };
     }
 
-    private async Task<BackupRecordDto> FindZipRecordAsync(string backupId, CancellationToken cancellationToken)
+    private async Task<(BackupRecordDto Record, IReadOnlyCollection<BackupRecordDto> Backups)> FindZipRecordAsync(
+        string backupId, CancellationToken cancellationToken)
     {
-        var record = (await GetBackupsAsync(cancellationToken)).FirstOrDefault(item => item.Id == backupId)
+        var backups = await GetBackupsAsync(cancellationToken);
+        var record = backups.FirstOrDefault(item => item.Id == backupId)
             ?? throw new AppException("backup.not_found", 404, 404);
 
-        ValidateZipRecord(record);
-        return record;
+        // Yerel dosya yoksa uzak kopya gözatma için indirilebilir (Y1).
+        ValidateZipRecord(record, allowRemoteCopy: true);
+        return (record, backups);
     }
 
     private static void ValidateZipRecord(BackupRecordDto record, bool allowRemoteCopy = false)
@@ -4553,6 +4575,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         BackupPruneRemoteOptions? remote,
         CancellationToken cancellationToken)
     {
+        // Silinen (budanan dahil) kaydın gözat önbelleği hemen atılır: açık kopya diskte ve bellekte kalmasın.
+        RemoteBrowseCache.Evict(record.Id);
         // Historical restores replaced the archive path with the extraction directory.
         // Its original archive cannot be inferred safely. Keep both the directory and
         // its possible remote recovery copy; do this before sending any remote DELETE.
@@ -4750,6 +4774,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         using var sourceLease = snapshot.Lease;
         var records = snapshot.Records;
         var record = snapshot.Record;
+        // Silinen yedeğin gözatma için indirilmiş geçici kopyası bellekte/diskte kalmasın.
+        RemoteBrowseCache.Evict(record.Id);
 
         // ZİNCİR TUZAĞI: bu yedek silinirse ondan SONRAKİ artımsal halkalar geri yüklenemez hâle
         // gelir — ama panelde "yedek" olarak görünmeye devam ederler. Kullanıcı bunu ancak felaket
@@ -4819,6 +4845,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         using var sourceLease = snapshot.Lease;
         var records = snapshot.Records;
         var record = snapshot.Record;
+        RemoteBrowseCache.Evict(record.Id);
 
         // The graph selects only this record and its descendants. HTTP callers must also
         // supply the exact IDs shown in their confirmation, checked under the source lease.
@@ -6907,13 +6934,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     // yazmıyordu (ölçüldü). Artık çağıran, istisna hâlinde de bunu okuyabilir.
                     cancellationToken.ThrowIfCancellationRequested();
                     durum.MutationStarted = true;
-                    var yanaAlinan = SidelineIfArchiveReplacesFiles(archive, "files/", siteRoot);
+                    var yanaAlinan = SidelineIfArchiveReplacesFiles(archive, ChainMergedFilesPrefix, siteRoot);
                     durum.Preserved.Add(yanaAlinan);
                     if (!string.IsNullOrEmpty(yanaAlinan)) durum.Sidelines.Add((siteRoot, yanaAlinan));
                 }
 
-                ExtractPrefixedEntries(archive, "files/", siteRoot, warnings, cancellationToken);
-                await ApplyDeletedEntriesAsync(archive, "files/", siteRoot, warnings, cancellationToken);
+                // ÖNCE SİLİNENLER, SONRA YAZILANLAR (birleşik görünümle aynı sıra: MergeChainEntries). Ters sırada
+                // aynı yolun dosya<->klasör değişimi yeni girdiyi yazamıyordu (eski dosya klasörün yerini tutuyordu).
+                await ApplyDeletedEntriesAsync(archive, ChainMergedFilesPrefix, siteRoot, warnings, cancellationToken);
+                ExtractPrefixedEntries(archive, ChainMergedFilesPrefix, siteRoot, warnings, cancellationToken);
 
                 // VERİTABANLARI YALNIZCA SON HALKADAN: her halka TAM döküm taşır, hepsini sırayla
                 // içe aktarmak aynı veritabanını n kez yazmak (ve n kat beklemek) olurdu.
@@ -7139,7 +7168,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
                 foreach (var (siteAdi, kok) in siteKokleri)
                 {
-                    var onek = $"sites/{siteAdi}/files/";
+                    var onek = SiteChainFilesPrefix(siteAdi);
                     // Yana alma sitenin dosyalarının İLK göründüğü halkada, yazmadan önce, bir kez.
                     if (!yanaAlinanSiteler.Contains(siteAdi)
                         && archive.Entries.Any(entry => !string.IsNullOrEmpty(entry.Name)
@@ -7154,8 +7183,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         }
                     }
 
-                    ExtractPrefixedEntries(archive, onek, kok, warnings, cancellationToken);
                     await ApplyDeletedEntriesAsync(archive, onek, kok, warnings, cancellationToken);
+                    ExtractPrefixedEntries(archive, onek, kok, warnings, cancellationToken);
                 }
 
                 if (sonHalka)
@@ -7527,7 +7556,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     UserName = hesap.UserName,
                     Password = $"Dr{Guid.NewGuid():N}aA1",
                     SiteName = hesap.SiteName,
-                    HomePath = hesap.HomePath
+                    HomePath = hesap.HomePath,
+                    KeepExistingPassword = true
                 }, cancellationToken);
 
                 warnings.Add(new BackupRestoreWarningDto
@@ -7621,6 +7651,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             // değil), kalan dosyalar geri yüklenir ve durum "restored_with_errors" olur.
             try
             {
+                // Aynı yol önceki halkada KLASÖRDÜ ve içindeki dosyalar bu halkanın deleted.json'u ile silindi:
+                // geriye kalan BOŞ klasör iskeleti yeni dosyanın yerini tutar. Yalnız hiç dosya/bağlantı
+                // içermeyen klasör ağacı kaldırılır (veri kaybı yok); dosya varsa eskisi gibi uyarı üretilir.
+                if (Directory.Exists(hedef) && DirectoryTreeHasNoFilesOrLinks(hedef))
+                    Directory.Delete(hedef, recursive: true);
                 Directory.CreateDirectory(Path.GetDirectoryName(hedef)!);
                 entry.ExtractToFile(hedef, overwrite: true);
             }
@@ -7634,6 +7669,21 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 });
             }
         }
+    }
+
+    /// <summary>Klasör ağacında hiç dosya ve hiç bağlantı (junction/symlink) yoksa <c>true</c>: yalnız boş iskelet.</summary>
+    private static bool DirectoryTreeHasNoFilesOrLinks(string directory)
+    {
+        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return false;
+        foreach (var path in Directory.EnumerateFileSystemEntries(directory))
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if ((attributes & FileAttributes.Directory) == 0) return false;
+            if (!DirectoryTreeHasNoFilesOrLinks(path)) return false;
+        }
+
+        return true;
     }
 
     /// <summary>

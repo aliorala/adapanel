@@ -140,7 +140,7 @@
 
 <script setup lang="ts">
 import { primarySiteUrl } from "../utils/siteUrl";
-import { siteWebDomain } from "../utils/siteDomain";
+import { siteMailDomain } from "../utils/siteDomain";
 import { computed, onMounted, ref, watch } from "vue";
 import router from "../router";
 import { allowNavigation } from "../composables/navigationGuard";
@@ -228,7 +228,7 @@ const defaultSiteRoot = ref("C:\\inetpub\\wwwroot");
 
 const selectedSiteName = computed(() => sitesStore.selectedSiteName);
 const selectedSite = computed(() => sitesStore.selectedSite);
-const selectedMailDomain = computed(() => siteWebDomain(selectedSite.value));
+const selectedMailDomain = computed(() => siteMailDomain(selectedSite.value));
 
 const primaryUrl = computed(() => primarySiteUrl(selectedSite.value?.bindings ?? [], selectedSite.value?.name));
 

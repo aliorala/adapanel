@@ -170,6 +170,9 @@ public sealed class SelfUpdateService : ISelfUpdateService
             pendingUpdate = new PendingUpdate();
         }
 
+        // Artık kayda bağlı olmayan eski paketler (kilitli olduğu için silinemeyip kaydı giden dosyalar) burada süpürülür.
+        SweepOrphans(pendingUpdate, lastAttempt);
+
         var defaultNote = string.IsNullOrWhiteSpace(github.Repo) ? "update.github_not_configured" : "update.github_ok";
         return new UpdateStatusDto
         {
@@ -753,52 +756,7 @@ public sealed class SelfUpdateService : ISelfUpdateService
         if (report is not null) await report(new UpdateDownloadProgress(UpdateDownloadDto.Downloading, 0, destination));
         var client = httpClientFactory.CreateClient();
         client.Timeout = Timeout.InfiniteTimeSpan;
-        // Translate transport failures only while transferring the package. Caller
-        // cancellation and later filesystem/verification failures retain their meaning.
-        try
-        {
-            using var response = await client.GetAsync(packageUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                throw new AppException("update.download_not_found", 404, 404, $"Url={packageUri}");
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                throw new AppException(
-                    "update.download_failed",
-                    (int)response.StatusCode,
-                    502,
-                    $"Url={packageUri}\r\nStatusCode={(int)response.StatusCode} {response.ReasonPhrase}");
-            }
-
-            await using var stream = File.Create(destination);
-            var total = response.Content.Headers.ContentLength;
-            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
-            var buffer = new byte[81920];
-            long copied = 0;
-            var lastPercent = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-            {
-                await stream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                copied += read;
-                if (report is null || total is not > 0) continue;
-                var percent = (int)Math.Min(99, copied * 100 / total.Value);
-                if (percent == lastPercent) continue;
-                lastPercent = percent;
-                await report(new UpdateDownloadProgress(UpdateDownloadDto.Downloading, percent));
-            }
-        }
-        catch (HttpRequestException)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new AppException("update.download_failed", 502, 502);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new AppException("update.download_timeout", 504, 504);
-        }
+        await DownloadPackageAsync(client, packageUri, destination, report, DownloadStallTimeout, DownloadTotalTimeout, cancellationToken);
 
         if (report is not null) await report(new UpdateDownloadProgress(UpdateDownloadDto.Verifying, null));
         // Keep the verified bytes stable while the native identity reader and
@@ -837,6 +795,7 @@ public sealed class SelfUpdateService : ISelfUpdateService
             await fileStore.WriteAsync(PendingUpdatePath, pendingUpdate, cancellationToken);
             published = true;
             await TryDeleteSupersededPackageAsync(previous, destination);
+            SweepOrphans(pendingUpdate, attempt, destination);
         }
 
         return new UpdateStatusDto
@@ -861,6 +820,148 @@ public sealed class SelfUpdateService : ISelfUpdateService
         {
             if (!published) TemizlemeyiDene(() => File.Delete(destination));
         }
+    }
+
+    /// <summary>
+    /// Bir indirmenin HİÇ veri gelmeden bekleyebileceği süre. ESKİDEN istemci zaman aşımı sonsuzdu ve okuma döngüsünde
+    /// hiçbir süre sınırı yoktu: bağlantı yarıda donarsa indirme sonsuza dek "indiriliyor" kalıyordu (madde 69).
+    /// Her veri parçası geldikçe sayaç sıfırlanır; yavaş ama akan bir indirme düşmez.
+    /// </summary>
+    internal TimeSpan DownloadStallTimeout { get; set; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>Tek indirmenin toplam üst sınırı (yavaş ama akan bağlantıda bile sonsuza gitmesin). Bayat dosya süpürmesinin yaşından kısa olmalı.</summary>
+    internal TimeSpan DownloadTotalTimeout { get; set; } = TimeSpan.FromMinutes(60);
+
+    /// <summary>
+    /// Paketi <paramref name="destination"/> dosyasına indirir. Veri <paramref name="stallTimeout"/> boyunca gelmezse ya da toplam süre
+    /// <paramref name="totalTimeout"/>'u aşarsa <c>update.download_timeout</c> (504); çağıranın iptali OperationCanceledException olarak geçer.
+    /// </summary>
+    internal static async Task DownloadPackageAsync(
+        HttpClient client,
+        Uri packageUri,
+        string destination,
+        Func<UpdateDownloadProgress, Task>? report,
+        TimeSpan stallTimeout,
+        TimeSpan totalTimeout,
+        CancellationToken cancellationToken)
+    {
+        // Translate transport failures only while transferring the package. Caller
+        // cancellation and later filesystem/verification failures retain their meaning.
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        overall.CancelAfter(totalTimeout);
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        try
+        {
+            stall.CancelAfter(stallTimeout);
+            using var response = await client.GetAsync(packageUri, HttpCompletionOption.ResponseHeadersRead, stall.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                throw new AppException("update.download_not_found", 404, 404, $"Url={packageUri}");
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new AppException(
+                    "update.download_failed",
+                    (int)response.StatusCode,
+                    502,
+                    $"Url={packageUri}\r\nStatusCode={(int)response.StatusCode} {response.ReasonPhrase}");
+            }
+
+            await using var stream = File.Create(destination);
+            var total = response.Content.Headers.ContentLength;
+            await using var source = await response.Content.ReadAsStreamAsync(stall.Token);
+            var buffer = new byte[81920];
+            long copied = 0;
+            var lastPercent = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer, stall.Token)) > 0)
+            {
+                stall.CancelAfter(stallTimeout);
+                await stream.WriteAsync(buffer.AsMemory(0, read), stall.Token);
+                copied += read;
+                if (report is null || total is not > 0) continue;
+                var percent = (int)Math.Min(99, copied * 100 / total.Value);
+                if (percent == lastPercent) continue;
+                lastPercent = percent;
+                await report(new UpdateDownloadProgress(UpdateDownloadDto.Downloading, percent));
+            }
+        }
+        catch (HttpRequestException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new AppException("update.download_failed", 502, 502);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new AppException("update.download_timeout", 504, 504);
+        }
+    }
+
+    /// <summary>Panelin kendi indirme adayı: <c>AdaPanelUpdate-&lt;32 onaltılık&gt;.exe</c>. Başka hiçbir ad süpürülmez.</summary>
+    internal static bool IsManagedCandidateName(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        return string.Equals(Path.GetExtension(fileName), ".exe", StringComparison.OrdinalIgnoreCase) &&
+               stem.StartsWith("AdaPanelUpdate-", StringComparison.OrdinalIgnoreCase) &&
+               Guid.TryParseExact(stem["AdaPanelUpdate-".Length..], "N", out _);
+    }
+
+    /// <summary>
+    /// Artık hiçbir kayda bağlı olmayan, panelin indirdiği eski paketleri siler (madde 69: kilitli dosya silinemeyince kayıt gidiyor,
+    /// dosya sonsuza dek kalıyordu). YALNIZ <c>AdaPanelUpdate-&lt;guid&gt;.exe</c> adlı dosyalar; korunan yol, <paramref name="minAge"/>'den
+    /// yeni dosya (indirilmekte olan aday) ve kurulumu SÜREN paket asla silinmez. Kilitli dosya sessizce atlanır, sonraki turda yeniden denenir.
+    /// </summary>
+    internal static int SweepOrphanedPackages(string updatesDirectory, IEnumerable<string?> protectedPaths, TimeSpan minAge, DateTime utcNow)
+    {
+        if (!Directory.Exists(updatesDirectory)) return 0;
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in protectedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            try { keep.Add(Path.GetFullPath(path)); } catch (ArgumentException) { }
+        }
+
+        var removed = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(updatesDirectory, "AdaPanelUpdate-*.exe"))
+            {
+                try
+                {
+                    if (!IsManagedCandidateName(Path.GetFileName(file))) continue;
+                    if (keep.Contains(Path.GetFullPath(file))) continue;
+                    var info = new FileInfo(file);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (utcNow - info.LastWriteTimeUtc < minAge) continue;
+                    info.Delete();
+                    removed++;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // Kurulum dosyayı tutuyor olabilir: silinmez, kayıt ya da dosya bozulmaz; sonraki kontrolde yeniden denenir.
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+        return removed;
+    }
+
+    private static readonly TimeSpan OrphanPackageMinAge = TimeSpan.FromHours(2);
+
+    /// <summary>Bekleyen kayıt ve sürüyor olan bir kurulum korunur; geri kalan eski adaylar süpürülür.</summary>
+    private void SweepOrphans(PendingUpdate pending, UpdateAttemptDto? lastAttempt, string? alsoProtect = null)
+    {
+        // Kurulum SÜRÜYORSA (çalıştırıcı henüz bitirmedi) hiçbir şeye dokunulmaz.
+        if (lastAttempt is { IsFinished: false }) return;
+        if (IsInstallationActive(pending, lastAttempt)) return;
+        TemizlemeyiDene(() => SweepOrphanedPackages(
+            Path.GetFullPath(fileStore.ResolvePath("updates")),
+            [pending.PackagePath, alsoProtect],
+            OrphanPackageMinAge,
+            DateTime.UtcNow));
     }
 
     public Task<UpdateStatusDto> InstallPreparedUpdateAsync(CancellationToken cancellationToken = default) =>

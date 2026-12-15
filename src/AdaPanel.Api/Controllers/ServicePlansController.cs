@@ -1,4 +1,5 @@
 using AdaPanel.Api.Extensions;
+using AdaPanel.Api.Security;
 using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Users;
@@ -7,6 +8,8 @@ using AdaPanel.Infrastructure.Audit;
 using AdaPanel.Infrastructure.Subscriptions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AdaPanel.Api.Controllers;
 
@@ -43,6 +46,7 @@ namespace AdaPanel.Api.Controllers;
 public sealed class ServicePlansController(
     IServicePlanService servicePlanService,
     IResellerQuotaService resellerQuotas,
+    ICustomerScopeService customerScopes,
     IAuditService auditService) : ControllerBase
 {
     [HttpGet]
@@ -78,12 +82,31 @@ public sealed class ServicePlansController(
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<ServicePlanDto>>> UpdateAsync(string id, [FromBody] ServicePlanRequest request, CancellationToken cancellationToken)
     {
+        // SABİT KİLİT SIRASI: önce PLAN, sonra bayiler (kimlik sırasıyla). Plan bağlayan/oluştururken bağlayan
+        // yollar da aynı sırayı izler; plan bu kilit İÇİNDE okunur ve yazılır.
+        using var planKilidi = await ResellerQuotaGuard.EnterPlanAsync(id, cancellationToken);
         await EnsureYonetilebilirAsync(id, cancellationToken);
 
         if (User.IsInRole("Reseller"))
         {
             await ResellerQuotaGuard.EnsurePlanFitsAsync(
                 resellerQuotas, User.GetRequiredUserId(), request.MaxSites, request.MaxDiskMb, cancellationToken);
+        }
+
+        // PLAN BİR BAĞDIR: büyüyen plan, ona bağlı bütün müşterilerin payını anında büyütür. Bağlı
+        // müşterilerin sahibi olan her bayinin tavanı, yeni paylarla (müşteri payları + bayinin kendi
+        // siteleri) denetlenir; yalnız yeni ARTIŞ reddedilir, zaten tavanı aşmış mevcut hesaplar
+        // bozulmaz. Denetle + yaz aynı kilitte (bayi başına): eşzamanlı iki istek tavanı birlikte aşamaz.
+        using var tavanKilidi = await ResellerQuotaGuard.EnterAllAsync(
+            await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken), cancellationToken);
+        if (User.IsInRole("Administrator"))
+        {
+            await EnsureAdminPlanChangeFitsAsync(id, request, cancellationToken);
+        }
+        else
+        {
+            await ResellerQuotaGuard.EnsurePlanChangeFitsAsync(
+                resellerQuotas, customerScopes, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
         }
 
         // ÖNCEKİ değerler değişiklikten ÖNCE okunur: plan kaydı yalnız son hâli tutar, "neydi"
@@ -106,7 +129,16 @@ public sealed class ServicePlansController(
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<object>>> DeleteAsync(string id, CancellationToken cancellationToken)
     {
+        using var planKilidi = await ResellerQuotaGuard.EnterPlanAsync(id, cancellationToken);
         await EnsureYonetilebilirAsync(id, cancellationToken);
+
+        // Plan silinince bağlı müşterilerin ESKİ (bağlama anından kalma) kayıt değerleri geçerli olurdu: tavan
+        // sessizce delinir ya da müşteri küçülürdü. Silmeden ÖNCE o an geçerli (plandan gelen) limitler kayda
+        // yazılır; böylece toplam değişmez ve ayrıca denetim gerekmez. Bayi kilitleri yine alınır (denetle-yaz
+        // sırasındaki öteki yollarla çakışmasın).
+        using var tavanKilidi = await ResellerQuotaGuard.EnterAllAsync(
+            await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken), cancellationToken);
+        await customerScopes.FreezePlanLimitsAsync(id, cancellationToken);
 
         // Silmeden önce okunur: silinen planın adı/limitleri sonradan hiçbir yerden öğrenilemez,
         // oysa o plana bağlı abonelikler kayıtta bu plan kimliğiyle anılır.
@@ -124,6 +156,21 @@ public sealed class ServicePlansController(
             PlanSahibi(silinen));
 
         return Ok(ApiResponse<object>.Ok(new { }, "plans.deleted"));
+    }
+
+    /// <summary>
+    /// YÖNETİCİ plan büyütürken takılırsa hangi bayinin hangi sınırının aşıldığı yöneticiye söylenir
+    /// (bayiye yazılmış "yöneticinizden isteyin" metni yerine). Bayi adı yalnız yöneticiye gider.
+    /// </summary>
+    private async Task EnsureAdminPlanChangeFitsAsync(string id, ServicePlanRequest request, CancellationToken cancellationToken)
+    {
+        foreach (var bayi in await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken))
+        {
+            await ResellerQuotaGuard.AdminViewAsync(
+                () => ResellerQuotaGuard.EnsurePlanChangeFitsForAsync(
+                    resellerQuotas, customerScopes, bayi, id, request.MaxSites, request.MaxDiskMb, cancellationToken),
+                resellerQuotas, bayi, ResellerCeiling.NameOf(HttpContext), "plans.exceeds_reseller_quota", cancellationToken);
+        }
     }
 
     /// <summary>

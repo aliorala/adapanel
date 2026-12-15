@@ -20,6 +20,17 @@ public static class SiteDomainSelection
             .ThenBy(host => host.StartsWith("www.") ? 1 : 0).ThenBy(host => host, StringComparer.Ordinal).FirstOrDefault() ?? "";
     }
 
+    /// <summary>
+    /// Sitenin POSTA alan adı: <see cref="WebDomain"/> seçiminden "www." öneki atılmış hâl (DnsService.ResolveDefaultZoneName
+    /// ile aynı). IIS adı yalnız ipucudur; gerçek alan yoksa boş döner (sahte alan açılmaz).
+    /// </summary>
+    public static string MailDomain(SiteDto site)
+    {
+        var web = WebDomain(site);
+        if (web.StartsWith("www.", StringComparison.Ordinal) && IsRealDomain(web[4..])) web = web[4..];
+        return web;
+    }
+
     private static bool IsServiceHost(string host) => new[] { "mail.", "webmail.", "ns1.", "ns2.", "ftp.", "autodiscover.", "autoconfig." }
         .Any(prefix => host.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 }

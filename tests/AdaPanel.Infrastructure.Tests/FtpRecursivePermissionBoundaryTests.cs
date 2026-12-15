@@ -218,6 +218,7 @@ public sealed class FtpRecursivePermissionBoundaryTests(ITestOutputHelper output
         private readonly bool hasJunction;
         internal readonly string Home, Outside, Sentinel;
         internal readonly List<string> NativeCommands = [];
+        internal int PasswordChanges;
         internal bool FailHomeConfiguration;
         internal int HomeCleanupCalls;
         internal CancellationToken Token => deadline.Token;
@@ -401,6 +402,14 @@ public sealed class FtpRecursivePermissionBoundaryTests(ITestOutputHelper output
         {
             // No process is launched unless this is an exact ordinary fixture-entry ACL
             // command. Only the fake account identity is replaced with the current SID.
+            // VAR OLAN hesabın yeni parolası izin/ana dizin adımlarından SONRA, tek ve tam bu komutla uygulanır (madde 38/39);
+            // süreç başlatılmaz, ACL komut sayımına girmez. Başka her net.exe komutu hâlâ reddedilir.
+            if (executable == "net.exe")
+            {
+                Assert.Equal($"user \"{UserName}\" \"FixturePassword123!\" /y", arguments);
+                PasswordChanges++;
+                return new CommandResult { ExitCode = 0 };
+            }
             Assert.Equal("icacls.exe", executable);
             ValidateOwnedRoot();
             ValidateFixtureLinks();

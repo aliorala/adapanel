@@ -373,7 +373,9 @@ public sealed class SiteSecurityMeasurementTests
             new(new SahteSiteServisi(Kok, havuz),
                 new SahteKilit(),
                 new JsonFileStore(Microsoft.Extensions.Options.Options.Create(
-                    new PanelRuntimeOptions { DataRoot = VeriKoku })));
+                    new PanelRuntimeOptions { DataRoot = VeriKoku })),
+                // IIS rolu/bolumu bu testlerin konusu degil (51/52 ayri sinanir: WafRateLimitTests); yazilabilir olcum enjekte edilir.
+                _ => AdaPanel.Infrastructure.Waf.DynamicIpSecurityState.Writable);
 
         /// <summary>ApplyFolderAclAsync'in `icacls /inheritance:r /grant:r` etkisinin .NET karsiligi.</summary>
         public void AclUygula(string kimlik)

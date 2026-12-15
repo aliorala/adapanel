@@ -34,4 +34,13 @@ public sealed class FirewallRuleDto
     /// </para>
     /// </remarks>
     public bool Verified { get; set; } = true;
+
+    /// <summary>"İzin ver" ile birlikte kaldırılan PANELİN kendi Block kuralları (ad listesi).</summary>
+    public string[] RemovedBlockRules { get; set; } = [];
+
+    /// <summary>
+    /// "İzin ver" sonrası etkin bir Block kuralı bu portu HÂLÂ kapsıyor mu (yabancı kural: panel silmez).
+    /// <c>null</c> = ölçülemedi ya da ölçüm kapsamı dışı (UDP); "engel yok" demek değildir.
+    /// </summary>
+    public bool? StillBlocked { get; set; }
 }

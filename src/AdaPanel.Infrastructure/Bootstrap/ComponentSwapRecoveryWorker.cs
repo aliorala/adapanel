@@ -104,6 +104,17 @@ internal sealed class ComponentSwapRecoveryWorker(
             {
                 // Kayıt yok ve taşıma yarım: günlük ve .previous KALIR (sonraki açılışta yeniden denenir); yalnız raporlanır.
             }
+            else if (needsRepair && result.InPlaceRepair && !ComponentBootstrapper.HasProgramFiles(result.ComponentId, result.InstallDirectory))
+            {
+                // B3: kilit yüzünden geri alma yapılamadı VE yerindeki klasörde program yok: ölçülecek/başlatılacak bir şey yok.
+                // Eskiden bu yol kaydı "Installed" yazıyordu; kayıt Failed olur, günlük KALIR (sonraki açılışta yeniden denenir).
+                failed = true;
+                message += " The folder in place has no program files, so no service could be restored or measured; the record is NOT marked installed.";
+                row!.Status = ComponentInstallStatus.Failed;
+                row.LastError = message;
+                row.UpdatedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(stoppingToken);
+            }
             else if (needsRepair)
             {
                 try

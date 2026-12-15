@@ -16,3 +16,9 @@ export function siteWebDomain(site?: Pick<SiteRecord, "name" | "bindings"> | nul
   return hosts.sort((a, b) => Number(isServiceHost(a)) - Number(isServiceHost(b)) ||
     Number(a.startsWith("www.")) - Number(b.startsWith("www.")) || (a < b ? -1 : a > b ? 1 : 0))[0] ?? "";
 }
+
+/** Match the backend SiteDomainSelection.MailDomain: the web domain without a leading "www." (mail domain, DNS zone name). */
+export function siteMailDomain(site?: Pick<SiteRecord, "name" | "bindings"> | null): string {
+  const web = siteWebDomain(site);
+  return web.startsWith("www.") && isRealDomain(web.slice(4)) ? web.slice(4) : web;
+}

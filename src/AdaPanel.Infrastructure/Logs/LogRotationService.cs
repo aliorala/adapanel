@@ -224,6 +224,24 @@ public sealed class LogRotationService(
             return sonuc;
         }
 
+        // Silinen sitelerin SAKLANAN günlük klasörleri (W3SVC<id>.deleted-<tarih>) da aynı saklama turuna girer; yoksa sonsuza
+        // dek diskte kalırdı. Yalnız tüm siteler turunda; sadece ad kalıbına tam uyan, bağlantı olmayan klasörler.
+        if (siteName is null)
+        {
+            try
+            {
+                foreach (var directory in FindDeletedSiteLogDirectories(IisLogPaths.ResolveRoot()))
+                {
+                    var name = Path.GetFileName(directory);
+                    sonuc.Add(Measure($"{DeletedKeyPrefix}{name}", name, string.Empty, directory, state));
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(exception, "Silinen sitelerin gunluk klasorleri taranamadi.");
+            }
+        }
+
         foreach (var site in siteler)
         {
             if (siteName is not null && !string.Equals(site.Name, siteName, StringComparison.OrdinalIgnoreCase))
@@ -367,8 +385,13 @@ public sealed class LogRotationService(
                 }
             }
 
-            sonuc.CurrentLogBytes = ReadLogFiles(target.Directory).Sum(f => f.SizeBytes);
-            sonuc.CurrentArchiveBytes = ReadArchiveFiles(target.Directory).Sum(f => f.SizeBytes);
+            if (target.Key.StartsWith(DeletedKeyPrefix, StringComparison.Ordinal))
+            {
+                sonuc.DeletedArchives += PurgeExpiredDeletedSiteDirectory(target.Directory, settings.SiteLogMaxAgeDays, nowUtc, logger);
+            }
+
+            sonuc.CurrentLogBytes = Directory.Exists(target.Directory) ? ReadLogFiles(target.Directory).Sum(f => f.SizeBytes) : 0;
+            sonuc.CurrentArchiveBytes = Directory.Exists(target.Directory) ? ReadArchiveFiles(target.Directory).Sum(f => f.SizeBytes) : 0;
         }
         catch (OperationCanceledException)
         {
@@ -555,6 +578,65 @@ public sealed class LogRotationService(
             // Denetim kaydı ASIL İŞİN yan ürünüdür; yazılamaması dosyaları geri getirmez.
             logger.LogError(exception, "Log dondurme denetim kaydi yazilamadi.");
         }
+    }
+
+    private const string DeletedKeyPrefix = "deleted:";
+
+    private static readonly System.Text.RegularExpressions.Regex DeletedSiteDirectoryName =
+        new(@"^W3SVC\d+\.deleted-\d{14}(-\d+)?$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Günlük kökünün DOĞRUDAN çocukları arasında silinmiş siteden kalan klasörler (bağlantılar hariç).</summary>
+    internal static IReadOnlyList<string> FindDeletedSiteLogDirectories(string logRoot)
+    {
+        if (!Directory.Exists(logRoot))
+        {
+            return [];
+        }
+
+        return new DirectoryInfo(logRoot).GetDirectories("W3SVC*", SearchOption.TopDirectoryOnly)
+            .Where(dir => DeletedSiteDirectoryName.IsMatch(dir.Name) && !dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            .Select(dir => dir.FullName)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Silinmiş sitenin klasöründeki EN YENİ dosya saklama süresinden eskiyse günlük/arşiv dosyaları güvenli silinir ve
+    /// klasör BOŞSA kaldırılır (özyinelemeli silme YOK). Başka türden dosya varsa klasör kalır.
+    /// </summary>
+    internal static int PurgeExpiredDeletedSiteDirectory(string directory, int maxAgeDays, DateTime nowUtc, ILogger? logger)
+    {
+        if (!DeletedSiteDirectoryName.IsMatch(Path.GetFileName(directory)) || !LogFileGuard.IsManageableDirectory(directory))
+        {
+            return 0;
+        }
+
+        var files = new DirectoryInfo(directory).GetFiles("*", SearchOption.TopDirectoryOnly);
+        var newest = files.Length == 0 ? new DirectoryInfo(directory).LastWriteTimeUtc : files.Max(file => file.LastWriteTimeUtc);
+        if (newest > nowUtc.AddDays(-Math.Max(1, maxAgeDays)))
+        {
+            return 0;
+        }
+
+        var deleted = 0;
+        foreach (var file in files)
+        {
+            var outcome = LogFileGuard.SafeDelete(directory, file.FullName, [.. LogExtension, .. ArchiveExtension]);
+            if (outcome == LogFileGuardOutcome.Done)
+            {
+                deleted++;
+            }
+            else
+            {
+                logger?.LogWarning("Silinmis site gunlugu silinmedi ({Outcome}): {Path}", outcome, file.FullName);
+            }
+        }
+
+        if (!Directory.EnumerateFileSystemEntries(directory).Any())
+        {
+            Directory.Delete(directory, recursive: false);
+        }
+
+        return deleted;
     }
 
     private static bool IsPanel(string key) => string.Equals(key, PanelTargetKey, StringComparison.OrdinalIgnoreCase);

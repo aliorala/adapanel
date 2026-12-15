@@ -1,5 +1,7 @@
 ﻿using AdaPanel.Api.Security;
 using AdaPanel.Core.Common;
+using AdaPanel.Infrastructure.Subscriptions;
+using Microsoft.Extensions.DependencyInjection;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Sites;
 using AdaPanel.Core.Interfaces;
@@ -175,7 +177,7 @@ public sealed class WordPressController(
             customerScopes, iisSiteService, User, request.TargetSiteName, cancellationToken);
 
         // Kaynağın sahibi müşteri varsa: önce kota denetimi (Plesk gibi). Sahibi yoksa (yönetici sitesi) sınırsız.
-        var ownerId = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        var ownerId = await CustomerAccess.ResolveSiteOwnerForActorAsync(customerScopes, User, siteName, cancellationToken);
         if (ownerId is Guid quotaOwner)
         {
             var ownerScope = await customerScopes.GetScopeAsync(quotaOwner, cancellationToken);
@@ -183,6 +185,19 @@ public sealed class WordPressController(
             {
                 throw new AppException("wp.clone_quota", 403, 403);
             }
+        }
+
+        // KAYNAK BAYİNİN KENDİ SİTESİYSE klon bayinin kendi sitesi sayılır: SitesController ile AYNI tavan
+        // hesabı (ResellerQuotaGuard.EnsureOwnSiteFitsAsync) ve AYNI bayi kilidi; kilit, klonun kapsama
+        // yazılmasına kadar tutulur (method sonunda serbest kalır).
+        var tavanDeposu = HttpContext.RequestServices?.GetService<IResellerQuotaService>();
+        using var tavanKilidi = ownerId is Guid tavanSahibi && tavanDeposu is not null
+            && await tavanDeposu.GetQuotaAsync(tavanSahibi, cancellationToken) is not null
+            ? await ResellerQuotaGuard.EnterAsync(tavanSahibi, cancellationToken)
+            : null;
+        if (tavanKilidi is not null && tavanDeposu is not null)
+        {
+            await ResellerQuotaGuard.EnsureOwnSiteFitsAsync(tavanDeposu, customerScopes, ownerId!.Value, cancellationToken);
         }
 
         // M3: klon, kaynak sitenin tam bir kopyasını diske yazar; sahibin tavanına sığmıyorsa BAŞLAMAZ.
@@ -256,6 +271,34 @@ public sealed class WordPressController(
             !result.ConfigRewritten ? "wp.copy_config_not_merged"
             : !result.UrlRewritten ? "wp.copy_url_not_replaced"
             : "wp.copy_done"));
+    }
+
+    /// <summary>
+    /// Ara-değiştir. Yalnız yönetici/bayi (eski genel WP-CLI ucuyla aynı yetki; müşteriye AÇILMADI).
+    /// Gerçek çalıştırmada önce veritabanı yedeği alınır; deneme (dry-run) hiçbir şey yazmaz.
+    /// </summary>
+    [HttpPost("{siteName}/search-replace")]
+    [Authorize(Roles = "Administrator,Reseller")]
+    public async Task<ActionResult<ApiResponse<WordPressSearchReplaceResultDto>>> SearchReplaceAsync(
+        string siteName,
+        [FromBody] WordPressSearchReplaceRequest request,
+        CancellationToken cancellationToken)
+    {
+        await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        var result = await wordPressToolkitService.SearchReplaceAsync(siteName, request, cancellationToken);
+
+        // Kaydın içine aranan/yeni metin KONMAZ (içinde adres, hatta sır olabilir); yalnız uzunluk ve sonuç.
+        await WpAuditAsync(
+            request.DryRun ? "wordpress.search_replace_dry_run" : "wordpress.search_replace",
+            siteName,
+            request.DryRun
+                ? $"WordPress search-replace dry run (exit code {result.ExitCode})."
+                : $"WordPress search-replace run on all tables after a database backup (exit code {result.ExitCode}; backup: {result.BackupPath}).",
+            cancellationToken);
+
+        return Ok(ApiResponse<WordPressSearchReplaceResultDto>.Ok(
+            result,
+            result.ExitCode != 0 ? "wp.search_replace_failed" : request.DryRun ? "wp.search_replace_dry_run_done" : "wp.search_replace_done"));
     }
 
     /// <summary>Sitedeki güncellenebilir öğeler (çekirdek + eklenti + tema).</summary>

@@ -3,6 +3,7 @@ using AdaPanel.Core.Common;
 using AdaPanel.Core.Interfaces;
 using AdaPanel.Infrastructure.Files;
 using AdaPanel.Infrastructure.Support;
+using Microsoft.Extensions.Logging;
 
 namespace AdaPanel.Infrastructure.Security;
 
@@ -14,7 +15,8 @@ public sealed class CustomerScopeService(
     JsonFileStore fileStore,
     IServicePlanService servicePlans,
     IResellerQuotaService resellerQuotas,
-    IIisSiteService iisSiteService) : ICustomerScopeService
+    IIisSiteService iisSiteService,
+    Microsoft.Extensions.Logging.ILogger<CustomerScopeService>? logger = null) : ICustomerScopeService
 {
     private const string StatePath = "config/customer-scopes.json";
 
@@ -244,6 +246,15 @@ public sealed class CustomerScopeService(
         }, cancellationToken);
     }
 
+    private static string ToAscii(string host) => DomainNames.ToAscii(host);
+
+    /// <summary>Alanı hem punycode hem Unicode biçimiyle ekler (ortak dönüşüm: <see cref="DomainNames.BothForms"/>).</summary>
+    private static void AddBothForms(ISet<string> domains, string host)
+    {
+        domains.Add(host);
+        foreach (var form in DomainNames.BothForms(host)) domains.Add(form);
+    }
+
     public async Task<IReadOnlyCollection<string>> GetAllowedMailDomainsAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var assigned = await GetAssignedSitesAsync(userId, cancellationToken);
@@ -270,10 +281,18 @@ public sealed class CustomerScopeService(
             // Ayrıca EnsureDomainClaimAsync de BAŞKA sitelerin ADINI bir sahiplik kaynağı sayıyor;
             // buradan çıkarmak, kontrol ile koruduğu şeyi farklı kurallara bağlamak olurdu — bu
             // dosyada ve DomainClaimTests'te tam olarak bundan kaçınılıyor.
-            domains.Add(siteName.ToLowerInvariant());
+            // SİTE ADI ARTIK YALNIZ GERÇEK ALAN ADI KAYDINA UYUYORSA sayılır (madde 32): IIS adı "web-adapanel.host",
+            // bağlaması "adapanel.host" ise posta alanı "adapanel.host"tur; "web-adapanel.host" değil. Kural
+            // SiteDomainSelection.WebDomain ile aynıdır (ikinci bir kural yok): ad, bağlamasız (IP tabanlı) sitede ya da
+            // bağlamalardan biriyle (tam/www.) örtüşüyorsa alan adıdır. Bağlamalar OKUNAMADIYSA ad korunur: "ölçülemedi"
+            // "alan adı değil" demek değildir, müşteri erişimini kaybetmesin.
+            var name = ToAscii(siteName.Trim().TrimEnd('.').ToLowerInvariant());
+            var measured = false;
+            var realHosts = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+                measured = true;
                 foreach (var binding in site.Bindings)
                 {
                     var host = (binding.HostName ?? string.Empty).Trim().ToLowerInvariant();
@@ -282,16 +301,27 @@ public sealed class CustomerScopeService(
                         continue;
                     }
 
-                    domains.Add(host);
+                    AddBothForms(domains, host);
+                    var ascii = ToAscii(host.TrimEnd('.'));
+                    if (SiteDomainSelection.IsRealDomain(ascii)) realHosts.Add(ascii);
                     if (host.StartsWith("www.", StringComparison.Ordinal))
                     {
-                        domains.Add(host[4..]);
+                        AddBothForms(domains, host[4..]);
                     }
                 }
             }
             catch
             {
                 // Site IIS'te bulunamadıysa yalnızca adıyla devam edilir.
+            }
+
+            // Ad korunur: bağlamasız/okunamayan site, adı bağlamayla (tam/www.) örtüşen site VE bağlamalarının TAMAMI adın
+            // alt alanı olan site (alan.com adlı site yalnız mail.alan.com/blog.alan.com'a bağlı: o alanda posta kutusu olan
+            // müşteri erişimini yitirmesin; ad zaten oluşturmada EnsureDomainClaim'den geçti, başka kiracı iddiası yoktur).
+            if (!measured || realHosts.Count == 0 || realHosts.Contains(name) || realHosts.Contains("www." + name)
+                || realHosts.All(host => host.EndsWith("." + name, StringComparison.Ordinal)))
+            {
+                AddBothForms(domains, siteName.ToLowerInvariant());
             }
         }
 
@@ -718,16 +748,41 @@ public sealed class CustomerScopeService(
         }
 
         var state = await LoadAsync(cancellationToken);
-        foreach (var (key, entry) in state)
+        var adaylar = state
+            .Where(pair => pair.Value.Sites.Any(site => string.Equals(site, name, StringComparison.OrdinalIgnoreCase))
+                && Guid.TryParse(pair.Key, out _))
+            .ToList();
+
+        if (adaylar.Count == 0)
         {
-            if (entry.Sites.Any(site => string.Equals(site, name, StringComparison.OrdinalIgnoreCase))
-                && Guid.TryParse(key, out var userId))
-            {
-                return userId;
-            }
+            return null;
         }
 
-        return null;
+        // SİTE BİRDEN ÇOK KAPSAMDA olabilir: bayi siteyi kendi açıp müşterisine atadığında hem bayinin
+        // hem müşterinin kaydında durur. Eskiden sözlükte İLK görülen dönüyordu; sıra dosya sırasıydı,
+        // yani kota (disk, FTP, posta) bazen müşteriye bazen bayiye yazılıyordu.
+        //
+        // Kural: bir aday, listedeki başka bir adayın SAHİBİ (bayisi) ise o aday sahip DEĞİLDİR; site
+        // bayi → müşteri hiyerarşisinde en alttaki (müşteri) kayıttadır. Geriye tek aday kalırsa o sahiptir.
+        var yapraklar = adaylar
+            .Where(aday => !adaylar.Any(diger =>
+                !string.Equals(diger.Key, aday.Key, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(diger.Value.OwnerId, aday.Key, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        if (yapraklar.Count == 1)
+        {
+            return Guid.Parse(yapraklar[0].Key);
+        }
+
+        // BELİRSİZ (iki ilgisiz müşteri / iki bayinin müşterisi aynı siteyi taşıyor): tahmin EDİLMEZ.
+        // Sahipsiz (yönetici sitesi) saymak kota ve yalıtım denetimlerini ATLATIRDI; yanlış kiracıyı
+        // seçmek başkasının kotasını harcatırdı. Erişimi KAPATAN taraf seçilir: çağıran hata alır
+        // (409, görünür) ve yönetici siteyi tek kapsama indirir.
+        logger?.LogWarning(
+            "Site sahibi belirsiz ({Site}): site {Count} ilgisiz hesabın kapsamında. Kiracı işlemleri durduruldu; yönetici siteyi tek hesaba atamalı.",
+            name, yapraklar.Count);
+        throw new AppException("sites.owner_ambiguous", 409, 409, name);
     }
 
     // --- Abonelik iş modeli ---
@@ -746,6 +801,19 @@ public sealed class CustomerScopeService(
                    ?? throw new AppException("plans.not_found", 404, 404);
         }
 
+        // BAĞI ÇÖZERKEN o an GEÇERLİ olan (plandan gelen) limitler kayda yazılır: kayıttaki değer bağlama
+        // anından kalmadır ve plan sonradan değiştiyse eskidir; onu geçerli kılmak toplamı sessizce değiştirirdi
+        // (tavan delinir ya da müşteri küçülürdü). Plan silinmişse kayıttaki son değer zaten geçerlidir.
+        ServicePlanDto? eskiPlan = null;
+        if (plan is null)
+        {
+            var onceki = ResolveEffective(await LoadAsync(cancellationToken), userId);
+            if (!string.IsNullOrWhiteSpace(onceki?.PlanId))
+            {
+                eskiPlan = await servicePlans.GetPlanAsync(onceki!.PlanId!, cancellationToken);
+            }
+        }
+
         await fileStore.UpdateAsync(StatePath, NewState(), existing =>
         {
             var state = Wrap(existing);
@@ -756,26 +824,57 @@ public sealed class CustomerScopeService(
                 state[key] = entry;
             }
 
+            if (eskiPlan is not null && string.Equals(entry.PlanId, eskiPlan.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                KopyalaLimitler(entry, eskiPlan);
+            }
+
             entry.PlanId = plan is null ? null : plan.Id;
 
             if (plan is not null)
             {
                 // Bağ kurulurken kayda da yazıyoruz: plan sonradan SİLİNİRSE limitler sıfırlanıp
                 // abonelik sessizce "sınırsız" hâle gelmesin (bkz. GetScopeAsync).
-                entry.MaxSites = plan.MaxSites;
-                entry.MaxDiskMb = plan.MaxDiskMb;
-                entry.MaxDatabases = plan.MaxDatabases;
-                entry.MaxMailboxes = plan.MaxMailboxes;
-                entry.MaxScheduledTasks = plan.MaxScheduledTasks;
-                entry.MaxFtpUsers = plan.MaxFtpUsers;
-                entry.MaxTrafficGbPerMonth = plan.MaxTrafficGbPerMonth;
+                KopyalaLimitler(entry, plan);
 
                 // Süre YALNIZCA daha önce belirlenmemişse hesaplanır. Aksi hâlde plan her
                 // güncellendiğinde müşterinin bitiş tarihi ileri kayar ve süre fiilen işlemezdi.
                 if (plan.ValidityDays > 0 && entry.ExpiresAtUtc is null)
                 {
-                    entry.ExpiresAtUtc = DateTime.UtcNow.Date.AddDays(plan.ValidityDays);
+                    entry.ExpiresAtUtc = SubscriptionExpiry.AddDaysClamped(SubscriptionExpiry.TodayStoredValue(DateTime.UtcNow), plan.ValidityDays);
                 }
+            }
+
+            return state;
+        }, cancellationToken);
+    }
+
+    private static void KopyalaLimitler(ScopeEntry entry, ServicePlanDto plan)
+    {
+        entry.MaxSites = plan.MaxSites;
+        entry.MaxDiskMb = plan.MaxDiskMb;
+        entry.MaxDatabases = plan.MaxDatabases;
+        entry.MaxMailboxes = plan.MaxMailboxes;
+        entry.MaxScheduledTasks = plan.MaxScheduledTasks;
+        entry.MaxFtpUsers = plan.MaxFtpUsers;
+        entry.MaxTrafficGbPerMonth = plan.MaxTrafficGbPerMonth;
+    }
+
+    /// <inheritdoc />
+    public async Task FreezePlanLimitsAsync(string planId, CancellationToken cancellationToken = default)
+    {
+        var plan = await servicePlans.GetPlanAsync(planId, cancellationToken);
+        if (plan is null)
+        {
+            return;
+        }
+
+        await fileStore.UpdateAsync(StatePath, NewState(), existing =>
+        {
+            var state = Wrap(existing);
+            foreach (var entry in state.Values.Where(item => string.Equals(item.PlanId, planId, StringComparison.OrdinalIgnoreCase)))
+            {
+                KopyalaLimitler(entry, plan);
             }
 
             return state;

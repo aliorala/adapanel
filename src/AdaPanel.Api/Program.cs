@@ -170,6 +170,11 @@ if (panelCertificate is null)
     builder.WebHost.UseUrls($"http://{listenerHost}:{fallbackPort}");
 }
 
+// Gerçekte dinlenen port (madde 73): ayardaki "tercih edilen port" servis komut satırındaki --urls portunu EZEMEZ;
+// e-posta bağlantıları ve ayar ekranı bu ölçülen değeri kullanır.
+var activeHttpsPort = ResolveListenerPort(builder.Configuration["ASPNETCORE_URLS"] ?? builder.Configuration["urls"], panelOptions.PreferredHttpsPort);
+builder.Services.PostConfigure<PanelRuntimeOptions>(options => options.ActiveHttpsPort = activeHttpsPort);
+
 builder.Services.AddDataProtection()
     .PersistKeysToFileSystem(new DirectoryInfo(keyDirectory))
     .SetApplicationName("AdaPanel")
@@ -545,9 +550,15 @@ static async Task ApplyAccessRecoveryFlagAsync(
             return;
         }
 
-        var locked = await dbContext.Users
-            .Where(user => user.LockedUntilUtc != null || user.FailedLoginCount > 0)
-            .ToListAsync();
+        // Önceki açılışta yalnız IP engelleri kalmış (silinememiş) ise sadece onlar yeniden denenir (madde 56).
+        var retryFlag = AdaPanel.Infrastructure.Firewall.IpBlockRecovery.TryReadRetryFlag(flagPath);
+        var onlyIpBlocks = retryFlag is not null;
+
+        var locked = onlyIpBlocks
+            ? []
+            : await dbContext.Users
+                .Where(user => user.LockedUntilUtc != null || user.FailedLoginCount > 0)
+                .ToListAsync();
 
         foreach (var user in locked)
         {
@@ -562,7 +573,7 @@ static async Task ApplyAccessRecoveryFlagAsync(
         var bansCleared = false;
         try
         {
-            if (File.Exists(banStatePath))
+            if (!onlyIpBlocks && File.Exists(banStatePath))
             {
                 await AdaPanel.Infrastructure.Security.BruteForceRecovery.ClearBansAsync(banStatePath, logger);
                 bansCleared = true;
@@ -580,30 +591,62 @@ static async Task ApplyAccessRecoveryFlagAsync(
         var blockRulesCleared = AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi;
         try
         {
-            blockRulesCleared = await firewallService.ClearManagedBlockRulesAsync();
+            if (!onlyIpBlocks) blockRulesCleared = await firewallService.ClearManagedBlockRulesAsync();
         }
         catch (Exception firewallException)
         {
             logger.LogWarning(firewallException, "Erişim kurtarma: engelleme kuralları temizlenemedi.");
         }
 
+        // Engeller ekranından eklenen IP engelleri ("AdaPanel IpBlock <id>") de kaldırılır (madde 56): yönetici kendi
+        // ağını engellediyse bayrak onu da açmalı. YALNIZ panelin kuralları; kaldırılamayan kayıtta kalır ve adıyla yazılır.
+        var ipBlocksCleared = AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi;
+        try
+        {
+            ipBlocksCleared = await AdaPanel.Infrastructure.Firewall.IpBlockRecovery.ClearAsync(
+                Path.Combine(dataRoot, "config", "ip-blocklist.json"),
+                new AdaPanel.Infrastructure.Firewall.PowerShellIpBlockRuleWriter(),
+                logger,
+                onlyRules: retryFlag?.Rules);
+        }
+        catch (Exception ipBlockException)
+        {
+            logger.LogWarning(ipBlockException, "Erişim kurtarma: panel IP engelleri temizlenemedi.");
+        }
+
         // IP izin listesi de temizlenir: yanlış kaydedilmiş bir liste yöneticiyi dışarıda bırakıp
         // paneli her adrese kapatabilir ve başka çıkış yolu yoktur. Denetim kaydı aynı SaveChanges'te yazılır.
         // Hata yutulmaz: temizlenemezse bayrak SİLİNMEZ (dış catch günlüğe yazar), sonraki açılışta yeniden denenir.
-        var allowListCleared = await AdaPanel.Infrastructure.Security.AccessRecoveryAllowList.ClearAsync(dbContext);
+        var allowListCleared = onlyIpBlocks ? 0 : await AdaPanel.Infrastructure.Security.AccessRecoveryAllowList.ClearAsync(dbContext);
 
         await dbContext.SaveChangesAsync();
-        File.Delete(flagPath);
+        // Bayrak ANCAK IP engellerinin hepsi kalktıysa silinir (madde 56). Kaldırılamayan/ölçülemeyen varsa kalır
+        // ve "yalnız IP engelleri" işaretiyle yeniden yazılır: sonraki açılış yalnız onları yeniden dener.
+        var nextFlag = AdaPanel.Infrastructure.Firewall.IpBlockRecovery.NextFlag(ipBlocksCleared, retryFlag?.Attempt ?? 0);
+        if (nextFlag is null)
+        {
+            File.Delete(flagPath);
+            if (!ipBlocksCleared.Temiz)
+                logger.LogError("Erişim kurtarma: IP engelleri tam kaldırılamadı ve bayrak SİLİNDİ (liste okunamadı ya da {Max} açılış denendi): {IpBlocks}. Kalan kuralları elle kaldırın.",
+                    AdaPanel.Infrastructure.Firewall.IpBlockRecovery.MaxRetryBoots, ipBlocksCleared.Describe());
+        }
+        else
+        {
+            File.WriteAllText(flagPath, AdaPanel.Infrastructure.Firewall.IpBlockRecovery.SerializeRetryFlag(nextFlag));
+            logger.LogWarning("Erişim kurtarma: bazı IP engelleri kaldırılamadı; bayrak KALDI ve yalnız bu kurallar sonraki açılışta yeniden denenecek (deneme {Attempt}/{Max}): {IpBlocks}",
+                nextFlag.Attempt, AdaPanel.Infrastructure.Firewall.IpBlockRecovery.MaxRetryBoots, ipBlocksCleared.Describe());
+        }
 
         // Kurtarma kolunun kendi cumlesi ARTIK OLCUMDEN geliyor: kaldirilamayan kural varsa
         // ADIYLA yazilir, guvenlik duvari okunamadiysa "olculemedi" denir. Eskiden burada
         // kaldirmadan ONCE bulunan sayi yaziliyordu ve kural yerinde kalsa da ayni cumle cikardi.
         logger.LogWarning(
-            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, panel IP izin listesinden temizlenen adres={AllowList}, {BlockRules}. Bayrak dosyası silindi.",
+            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, panel IP izin listesinden temizlenen adres={AllowList}, {BlockRules}, panel IP engelleri: {IpBlocks}. Bayrak dosyası: işlendi (kaldırılamayan IP engeli varsa kalır).",
             locked.Count,
             bansCleared,
             allowListCleared,
-            blockRulesCleared.Describe());
+            blockRulesCleared.Describe(),
+            ipBlocksCleared.Describe());
     }
     catch (Exception exception)
     {

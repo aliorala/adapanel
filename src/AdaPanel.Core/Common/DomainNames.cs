@@ -59,4 +59,31 @@ public static class DomainNames
         var ust = Normalize(parent);
         return alt[..(alt.Length - ust.Length - 1)];
     }
+
+    private static readonly System.Globalization.IdnMapping Idn = new();
+
+    /// <summary>Alanın punycode (xn--) biçimi; dönüştürülemezse olduğu gibi. İki yazım AYNI alandır.</summary>
+    public static string ToAscii(string host)
+    {
+        try { return Idn.GetAscii(host); } catch (ArgumentException) { return host; }
+    }
+
+    /// <summary>Alanın Unicode biçimi; dönüştürülemezse olduğu gibi.</summary>
+    public static string ToUnicode(string host)
+    {
+        try { return Idn.GetUnicode(host); } catch (ArgumentException) { return host; }
+    }
+
+    /// <summary>Alanın küçük harfli, punycode ve Unicode biçimlerinin ikisi birden (iddia ve izin karşılaştırmaları için tek ortak dönüşüm).</summary>
+    public static IEnumerable<string> BothForms(string host)
+    {
+        var ad = (host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
+        if (ad.Length == 0) yield break;
+        yield return ad;
+        // IdnMapping U+3002/U+FF0E/U+FF61 noktalarını normal noktaya çevirir; sondaki nokta dönüşümden SONRA da atılmalı.
+        var ascii = ToAscii(ad).TrimEnd('.');
+        if (ascii.Length > 0 && ascii != ad) yield return ascii;
+        var unicode = ToUnicode(ad).TrimEnd('.');
+        if (unicode.Length > 0 && unicode != ad) yield return unicode;
+    }
 }

@@ -42,6 +42,14 @@ public sealed class UserSummaryDto
     /// <summary>Customer için en fazla planlı görev kotası (panel MaxScheduledTasks).</summary>
     public int MaxScheduledTasks { get; init; }
 
+    /// <summary>
+    /// Müşteri bir plana bağlıysa planın kimliği/adı (yalnız plan HÂLÂ VAR ise; silinmiş plan boş döner).
+    /// Doluysa limit alanlarının kaynağı plandır ve kullanıcı ekranından değiştirilemez.
+    /// </summary>
+    public string PlanId { get; init; } = string.Empty;
+
+    public string PlanName { get; init; } = string.Empty;
+
     /// <summary>Kullanıcı bir alt-kullanıcıysa parent müşterinin kimliği; değilse null.</summary>
     public Guid? ParentUserId { get; init; }
 

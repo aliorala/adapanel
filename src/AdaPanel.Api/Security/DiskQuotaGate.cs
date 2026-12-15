@@ -18,10 +18,28 @@ namespace AdaPanel.Api.Security;
 internal static class DiskQuotaGate
 {
     public static Task EnsureForSiteAsync(HttpContext? context, string siteName, long incomingBytes, CancellationToken cancellationToken)
-        => context?.RequestServices?.GetService<IPanelWriteQuotaGuard>()?.EnsureRoomForSiteAsync(siteName, incomingBytes, cancellationToken)
-           ?? Task.CompletedTask;
+        => AdminSurvivesAmbiguityAsync(context,
+            context?.RequestServices?.GetService<IPanelWriteQuotaGuard>()?.EnsureRoomForSiteAsync(siteName, incomingBytes, cancellationToken));
 
     public static Task EnsureForCopyAsync(HttpContext? context, string siteName, CancellationToken cancellationToken)
-        => context?.RequestServices?.GetService<IPanelWriteQuotaGuard>()?.EnsureRoomForCopyOfSiteAsync(siteName, cancellationToken)
-           ?? Task.CompletedTask;
+        => AdminSurvivesAmbiguityAsync(context,
+            context?.RequestServices?.GetService<IPanelWriteQuotaGuard>()?.EnsureRoomForCopyOfSiteAsync(siteName, cancellationToken));
+
+    /// <summary>Sahip belirsizse YÖNETİCİ işlemi sürer (kota kimseye yazılmaz); kiracıda istisna kalır.</summary>
+    private static async Task AdminSurvivesAmbiguityAsync(HttpContext? context, Task? check)
+    {
+        if (check is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await check;
+        }
+        catch (AdaPanel.Core.Common.AppException exception)
+            when (exception.MessageKey == "sites.owner_ambiguous" && context?.User?.IsInRole("Administrator") == true)
+        {
+        }
+    }
 }

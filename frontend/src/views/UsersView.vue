@@ -203,24 +203,25 @@
       </label>
       <label v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxSites") }}</span>
-        <input v-model.number="createUserForm.maxSites" type="number" min="0" />
+        <input v-model.number="createUserForm.maxSites" type="number" min="0" :disabled="!!createPlanId" />
       </label>
       <label v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxDiskMb") }}</span>
-        <input v-model.number="createUserForm.maxDiskMb" type="number" min="0" />
+        <input v-model.number="createUserForm.maxDiskMb" type="number" min="0" :disabled="!!createPlanId" />
       </label>
       <label v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxDatabases") }}</span>
-        <input v-model.number="createUserForm.maxDatabases" type="number" min="0" />
+        <input v-model.number="createUserForm.maxDatabases" type="number" min="0" :disabled="!!createPlanId" />
       </label>
       <label v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxMailboxes") }}</span>
-        <input v-model.number="createUserForm.maxMailboxes" type="number" min="0" />
+        <input v-model.number="createUserForm.maxMailboxes" type="number" min="0" :disabled="!!createPlanId" />
       </label>
       <label v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxScheduledTasks") }}</span>
-        <input v-model.number="createUserForm.maxScheduledTasks" type="number" min="0" />
+        <input v-model.number="createUserForm.maxScheduledTasks" type="number" min="0" :disabled="!!createPlanId" />
       </label>
+      <p v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId && createPlanId" class="hint form-note" data-testid="create-plan-applies">{{ t("panel.users.createPlanAppliesAll") }}</p>
       <p v-if="createUserForm.role === 'Customer' && !createUserForm.parentUserId" class="hint form-note">{{ t("panel.plans.formHint") }}</p>
       <label class="stacked-field">
         <span class="field-label">{{ t("panel.form.language") }}</span>
@@ -347,7 +348,7 @@
          Kota/askı işlemleri kullanıcı düzenlemenin parçasıdır; ayrı bir ekrana göndermek
          yöneticiyi iki yer arasında gezdirirdi. -->
     <div v-if="selectedUserId && selectedUserIsCustomer" class="form-surface">
-      <SubscriptionCard :user-id="selectedUserId" manageable />
+      <SubscriptionCard :user-id="selectedUserId" manageable @changed="onSubscriptionChanged" />
     </div>
 
     <!-- BAYİ TAVANI (yalnız yönetici): bayinin müşterilerine dağıtabileceği toplam site / disk. 0 = sınırsız.
@@ -443,24 +444,25 @@
       </div>
       <label v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxSites") }}</span>
-        <input v-model.number="selectedUserForm.maxSites" type="number" min="0" />
+        <input v-model.number="selectedUserForm.maxSites" type="number" min="0" :disabled="!!selectedPlanName" />
       </label>
       <label v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxDiskMb") }}</span>
-        <input v-model.number="selectedUserForm.maxDiskMb" type="number" min="0" />
+        <input v-model.number="selectedUserForm.maxDiskMb" type="number" min="0" :disabled="!!selectedPlanName" />
       </label>
       <label v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxDatabases") }}</span>
-        <input v-model.number="selectedUserForm.maxDatabases" type="number" min="0" />
+        <input v-model.number="selectedUserForm.maxDatabases" type="number" min="0" :disabled="!!selectedPlanName" />
       </label>
       <label v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxMailboxes") }}</span>
-        <input v-model.number="selectedUserForm.maxMailboxes" type="number" min="0" />
+        <input v-model.number="selectedUserForm.maxMailboxes" type="number" min="0" :disabled="!!selectedPlanName" />
       </label>
       <label v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="stacked-field">
         <span class="field-label">{{ t("panel.users.maxScheduledTasks") }}</span>
-        <input v-model.number="selectedUserForm.maxScheduledTasks" type="number" min="0" />
+        <input v-model.number="selectedUserForm.maxScheduledTasks" type="number" min="0" :disabled="!!selectedPlanName" />
       </label>
+      <p v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId && selectedPlanName" class="notice warn-banner form-note" data-testid="limits-from-plan">{{ t("panel.users.limitsFromPlan", { plan: selectedPlanName }) }}</p>
       <p v-if="selectedUserForm.role === 'Customer' && !selectedUserForm.parentUserId" class="hint form-note">{{ t("panel.plans.formHint") }}</p>
       <label class="stacked-field">
         <span class="field-label">{{ t("panel.form.language") }}</span>
@@ -792,7 +794,14 @@ function applyPlanToCreate() {
 
 async function createUser() {
   try {
-    await authStore.createUser({ ...createUserForm, ownerId: createUserForm.ownerId || null, parentUserId: createUserForm.parentUserId || null });
+    await authStore.createUser({
+      ...createUserForm,
+      ownerId: createUserForm.ownerId || null,
+      parentUserId: createUserForm.parentUserId || null,
+      // Plan seçildiyse BAĞ kurulur; yalnız limit alanlarını doldurmak plan bağı kurmuyordu.
+      planId: createUserForm.role === "Customer" && !createUserForm.parentUserId ? createPlanId.value || null : null
+    });
+    createPlanId.value = "";
     createUserForm.userName = "";
     createUserForm.email = "";
     createUserForm.password = "";
@@ -908,6 +917,9 @@ async function unlockUser(user: ManagedUser) {
 // --- Seçili kullanıcıya bağlı yönetim kartları: bayi tavanı (A3), parola belirleme (A4) ---
 
 const selectedUser = computed(() => authStore.users.find((user) => user.id === selectedUserId.value) ?? null);
+// Plana bağlı müşterinin limit alanları plandan gelir: alanlar kilitlenir ve nedeni yazılır (etkisiz bir
+// alanı düzenleyip "kaydedildi" görmek yanıltıcıydı).
+const selectedPlanName = computed(() => selectedUser.value?.planName ?? "");
 
 const resellerQuota = ref<ResellerQuotaUsage | null>(null);
 const ownQuota = ref<ResellerQuotaUsage | null>(null);
@@ -1044,13 +1056,38 @@ function selectUser(user: ManagedUser) {
   selectedUserForm.isActive = user.isActive;
 }
 
+/**
+ * Güncelleme isteği. Plana bağlı müşteride limit alanları GÖNDERİLMEZ (limit plandan gelir): sunucu gönderilmeyen
+ * alanı "değiştirme isteği yok" sayar; eski ekran değeri yüzünden yanlış reddetme olmaz.
+ */
+function updatePayload() {
+  const { maxSites, maxDiskMb, maxDatabases, maxMailboxes, maxScheduledTasks, ...rest } = selectedUserForm;
+  const base = { ...rest, ownerId: selectedUserForm.ownerId || null };
+  return selectedPlanName.value
+    ? base
+    : { ...base, maxSites, maxDiskMb, maxDatabases, maxMailboxes, maxScheduledTasks };
+}
+
+/** Abonelik kartında plan/süre/askı değişti: kullanıcı kaydı ve form SUNUCUDAN tazelenir. */
+async function onSubscriptionChanged() {
+  try {
+    await authStore.fetchUsers();
+    const fresh = authStore.users.find((user) => user.id === selectedUserId.value);
+    if (fresh) {
+      selectUser(fresh);
+    }
+  } catch (error) {
+    notify(resolveApiMessage(error), true);
+  }
+}
+
 async function saveUserChanges() {
   if (!selectedUserId.value) {
     return;
   }
 
   try {
-    await authStore.updateUser(selectedUserId.value, { ...selectedUserForm, ownerId: selectedUserForm.ownerId || null });
+    await authStore.updateUser(selectedUserId.value, updatePayload());
     if (selectedUserId.value === authStore.session?.user?.id) {
       await authStore.fetchSession();
     }

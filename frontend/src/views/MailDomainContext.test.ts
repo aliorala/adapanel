@@ -4,7 +4,7 @@ import { createRenderer, h, nextTick, ref, ssrContextKey, type App, type Compone
 import MailView from "./MailView.vue";
 import { createMailDomain, getMailWorkspace } from "../api/mail";
 import { useSitesStore } from "../stores/sites";
-import { siteWebDomain } from "../utils/siteDomain";
+import { siteMailDomain, siteWebDomain } from "../utils/siteDomain";
 
 vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string) => key, locale: ref("en") }) }));
 vi.mock("../api/mail", async original => ({
@@ -27,6 +27,13 @@ it("selects the real bound domain instead of the technical IIS name or service a
     { ...site.bindings[0]!, hostName: "203.0.113.1.nip.io" },
     { ...site.bindings[0]!, hostName: "203.0.113.1" },
   ] })).toBe("");
+});
+
+it("derives the mail domain without www, like the server (item 30)", () => {
+  const wwwOnly = { ...site, name: "web-alan", bindings: [{ ...site.bindings[0]!, hostName: "www.alan.com" }] };
+  expect(siteMailDomain(wwwOnly)).toBe("alan.com");
+  expect(siteMailDomain(site)).toBe("adapanel.host");
+  expect(siteMailDomain({ ...site, name: "technical", bindings: [] })).toBe("");
 });
 
 it.each([false, true])("opening the site mail tab never creates mail and selects only its existing domain (exists: %s)", async exists => {

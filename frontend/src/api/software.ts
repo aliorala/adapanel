@@ -162,8 +162,9 @@ function installResult(value: unknown): ComponentInstallResult {
   };
 }
 
-export async function installSoftwareComponent(componentId: string, force = false): Promise<ComponentInstallResult> {
-  const response = await apiClient.post<ApiEnvelope<unknown>>("/software/install", { componentId, force });
+export async function installSoftwareComponent(componentId: string, force = false, allowMajorUpgrade = false): Promise<ComponentInstallResult> {
+  // allowMajorUpgrade yalnız kullanıcı ana sürüm uyarısını AÇIKÇA onaylayınca true gider; sunucu onay yoksa geçişi reddeder.
+  const response = await apiClient.post<ApiEnvelope<unknown>>("/software/install", allowMajorUpgrade ? { componentId, force, allowMajorUpgrade } : { componentId, force });
   if (response.data?.success !== true) throw new UserFacingError("panel.software.resultUnconfirmed");
   const result = installResult(response.data.data);
   if (result.componentId !== componentId) throw new UserFacingError("panel.software.resultUnconfirmed");

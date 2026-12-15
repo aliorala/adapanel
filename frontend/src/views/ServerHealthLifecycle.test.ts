@@ -9,7 +9,9 @@ import { useSubscriptionStore } from "../stores/subscription";
 import type { DomainRefreshSummary, ServiceHealth } from "../api/health";
 import type { DnsServerHealth } from "../api/dns";
 
+const dialog = vi.hoisted(() => ({ confirm: vi.fn() }));
 vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
+vi.mock("../components/ConfirmDialog.vue", () => ({ useConfirm: () => dialog }));
 type State = { services: ServiceHealth[]; dns: DnsServerHealth | null; domains: DomainRefreshSummary | null; loading: boolean;
   loaded: boolean; servicesConfirmed: boolean; dnsConfirmed: boolean; domainsConfirmed: boolean; domainsLoading: boolean;
   servicesLoad: { message: { value: string } }; notice: string; noticeError: boolean; actionBusy: boolean; onarilacakVar: boolean; domainReport: DomainRefreshSummary["results"];
@@ -35,6 +37,8 @@ async function mount() {
 }
 const mutations = () => calls.filter(config => config.method !== "get");
 beforeEach(() => {
+  // Varsayılan: kullanıcı onaylar. Onay davranışının kendisi aşağıdaki "restart confirmation" testlerinde.
+  dialog.confirm.mockReset().mockImplementation(async (options: { action?: () => Promise<unknown> }) => { await options.action?.(); return true; });
   invalidateSessionRequests(); calls = [];
   vi.stubGlobal("window", { location: { pathname: "/panel", hostname: "localhost" } });
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ success: true, data: { requestToken: "mock-token" } }), { status: 200 })));
@@ -140,4 +144,30 @@ it("keeps confirmation-only findings visible even when the domain defaults are a
   const normal = read; read = config => config.url === "/server-health/refresh-domains" ? Promise.resolve(response(config, result)) : normal(config);
   const { state } = await mount(); expect(state.onarilacakVar).toBe(true); expect(state.domainReport).toHaveLength(1);
   expect(state.domainReport[0]!.findings[0]!.needsConfirmation).toBe(true);
+});
+
+it("restart: asks for confirmation naming the affected sites and sends nothing until approved (IIS)", async () => {
+  const normal = read;
+  read = async config => config.url === "/scope/sites" ? response(config, [{ name: "a.test" }, { name: "b.test" }]) : normal(config);
+  dialog.confirm.mockReset().mockResolvedValue(false);
+  const { state } = await mount(); await state.restart("W3SVC");
+  expect(dialog.confirm).toHaveBeenCalledTimes(1);
+  const options = dialog.confirm.mock.calls[0]![0] as { impact: string[]; message: string };
+  expect(options.impact).toEqual(expect.arrayContaining(["a.test", "b.test"]));
+  expect(options.message).toBe("panel.health.restartConfirmIis");
+  expect(mutations()).toHaveLength(0); expect(state.actionBusy).toBe(false);
+});
+it("restart: a failed site-list read is reported as unmeasured, never as 'no sites affected'", async () => {
+  const normal = read;
+  read = config => config.url === "/scope/sites" ? Promise.reject(new Error("sites offline")) : normal(config);
+  dialog.confirm.mockReset().mockResolvedValue(false);
+  const { state } = await mount(); await state.restart("W3SVC");
+  expect((dialog.confirm.mock.calls[0]![0] as { impact: string[] }).impact).toEqual(["panel.health.restartImpactUnknown"]);
+});
+it("restart: a non-IIS service is also confirmed, with an honest 'cannot measure dependents' line", async () => {
+  dialog.confirm.mockReset().mockResolvedValue(false);
+  const { state } = await mount(); await state.restart("DNS");
+  const options = dialog.confirm.mock.calls[0]![0] as { impact: string[]; message: string };
+  expect(options.impact).toEqual(["panel.health.restartImpactDependents"]); expect(options.message).toBe("panel.health.restartConfirm");
+  expect(mutations()).toHaveLength(0);
 });

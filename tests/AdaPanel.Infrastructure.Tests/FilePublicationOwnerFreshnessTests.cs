@@ -223,7 +223,9 @@ public sealed class FilePublicationOwnerFreshnessTests
                 NullLogger<UserManagementService>.Instance, audit, sites,
                 Stub<IDatabaseOwnershipService>((method, _) => method.Name == nameof(IDatabaseOwnershipService.CountForOwnerAsync)
                     ? Task.FromResult(0) : throw new NotSupportedException(method.Name)),
-                Stub<ISchedulerService>(), Stub<ISiteCascadeDeletionService>(), Stub<IApiTokenService>(), Stub<IServerOwnerService>(), null!);
+                Stub<ISchedulerService>(), Stub<ISiteCascadeDeletionService>(), Stub<IApiTokenService>(), Stub<IServerOwnerService>(),
+                // Yonetici yolu da artik bayi tavanina bakar (sahip bayi); tavan tanimli degil = eskisi gibi sinirsiz.
+                Stub<IResellerQuotaService>((method, _) => method.Name == nameof(IResellerQuotaService.GetQuotaAsync) ? Task.FromResult<ResellerQuotaDto?>(null) : throw new NotSupportedException(method.Name)));
             var observed = Stub<ICustomerScopeService>((method, args) => method.Name switch
             {
                 nameof(ICustomerScopeService.GetSiteOwnerUserIdAsync) => ReadOwner((string)args![0]!, (CancellationToken)args[1]!),

@@ -128,7 +128,12 @@ public static class UrlTaskRunner
     /// <summary>Tek aktarım için üst süre (curl: --max-time 300).</summary>
     private static readonly TimeSpan EnCokSure = TimeSpan.FromSeconds(300);
 
-    /// <summary>Geçici arızada yeniden deneme sayısı (curl: --retry 2).</summary>
+    /// <summary>
+    /// Yeniden deneme sayısı — YALNIZ bağlantı HİÇ kurulamadıysa (ad çözülemedi, bağlantı reddedildi,
+    /// ağa/ana makineye ulaşılamadı). Bu durumda istek karşıya hiç ulaşmamıştır, tekrar etmek yan etki
+    /// üretmez. Eskiden 5xx, zaman aşımı, 408/429 ve yarım kalan yanıtta da (curl --retry gibi) 2 kez daha
+    /// çağrılıyordu: e-posta gönderen ya da kayıt oluşturan bir adres ÜÇ KEZ çalışabiliyordu.
+    /// </summary>
     private const int YenidenDenemeSayisi = 2;
 
     /// <summary>
@@ -328,10 +333,9 @@ public static class UrlTaskRunner
                 await hata.WriteLineAsync(
                     $"AdaPanel: HTTP {(int)yanit.StatusCode} {yanit.ReasonPhrase} — {adres}");
 
-                var gecici = (int)yanit.StatusCode >= 500 ||
-                             yanit.StatusCode == HttpStatusCode.RequestTimeout ||
-                             yanit.StatusCode == HttpStatusCode.TooManyRequests;
-                return (HttpHataKod, gecici);
+                // YENIDEN DENENMEZ (5xx, 408, 429 dahil): sunucu isteği ALDI; adres yan etkili olabilir
+                // (e-posta gönderme, kayıt oluşturma) ve ikinci çağrı onu tekrar çalıştırırdı.
+                return (HttpHataKod, false);
             }
 
             // Gövde AKTARILARAK yazılır, belleğe alınmaz: bir cron adresi büyük bir dosya
@@ -350,7 +354,8 @@ public static class UrlTaskRunner
                 {
                     transferToken.ThrowIfCancellationRequested();
                     await hata.WriteLineAsync($"AdaPanel: yanit okunamadi: {exception.Message} — {adres}");
-                    return (AlimHataKod, true);
+                    // Yanıt başlamıştı: istek karşıya ulaştı, yeniden denenmez.
+                    return (AlimHataKod, false);
                 }
                 if (okunan == 0) break;
                 await cikti.WriteAsync(tampon.AsMemory(0, okunan), transferToken);
@@ -371,8 +376,9 @@ public static class UrlTaskRunner
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             // The per-attempt deadline is distinct from the caller's cancellation.
+            // İstek gönderilmiş olabilir (yanıt gelmedi ama sunucu çalıştırmış olabilir): yeniden denenmez.
             await hata.WriteLineAsync($"AdaPanel: sure asildi ({timeout.TotalSeconds:0} sn) — {adres}");
-            return (SureAsimiKod, true);
+            return (SureAsimiKod, false);
         }
         catch (OperationCanceledException)
         {
@@ -384,9 +390,9 @@ public static class UrlTaskRunner
             var kod = SinifKodu(istisna);
             await hata.WriteLineAsync($"AdaPanel: {istisna.Message} — {adres}");
 
-            // Ağ arızası ve bağlanamama GEÇİCİ sayılır (curl --retry ile aynı); "çok yönlendirme"
-            // ise sunucunun kalıcı bir yapılandırma hatasıdır, denemek yalnız gecikme üretir.
-            return (kod, kod is BaglanamadiKod or CozulemediKod);
+            // YALNIZ bağlantı HİÇ kurulamadıysa yinelenir (istek karşıya ulaşmadı). Kod 7 tek başına
+            // yetmez: yanıt sırasında kopan bağlantı da aynı koda düşer ve o durumda istek karşıya ULAŞTI.
+            return (kod, BaglantiHicKurulamadi(istisna));
         }
         catch (IOException exception)
         {
@@ -395,6 +401,27 @@ public static class UrlTaskRunner
             await hata.WriteLineAsync($"AdaPanel: cikti yazilamadi: {exception.Message} — {adres}");
             return (YazmaHataKod, false);
         }
+    }
+
+    /// <summary>
+    /// Bağlantı kurma aşamasında (istek gönderilmeden) mi koptu: ad çözülemedi ya da soket bağlantı
+    /// aşamasının hatasını verdi. <c>ConnectionReset</c>/<c>ConnectionAborted</c> bilerek YOK: onlar
+    /// bağlantı kurulduktan sonra, istek gönderilmişken olur.
+    /// </summary>
+    internal static bool BaglantiHicKurulamadi(Exception istisna)
+    {
+        for (var mevcut = istisna; mevcut is not null; mevcut = mevcut.InnerException)
+        {
+            if (mevcut is SocketException soket)
+            {
+                return soket.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData
+                    or SocketError.TryAgain or SocketError.ConnectionRefused or SocketError.HostUnreachable
+                    or SocketError.NetworkUnreachable or SocketError.HostDown;
+            }
+        }
+
+        // OutboundConnectGuard çözülemeyen adı bu metinle bildirir (soket hiç açılmadı).
+        return istisna.Message.Contains("Ad çözülemedi", StringComparison.Ordinal);
     }
 
     /// <summary>İstisnayı curl uyumlu bir çıkış koduna çevirir.</summary>

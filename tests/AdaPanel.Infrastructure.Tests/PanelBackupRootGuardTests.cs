@@ -130,7 +130,7 @@ public sealed class PanelBackupRootGuardTests
             Directory.CreateDirectory(VeriKoku);
             SiteKoku = Path.Combine(VeriKoku, "siteler");
 
-            var secenekler = Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = VeriKoku });
+            var secenekler = Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = VeriKoku, PreferredHttpsPort = 8890 });
             Servis = new PanelPreferencesService(new JsonFileStore(secenekler), secenekler);
         }
 

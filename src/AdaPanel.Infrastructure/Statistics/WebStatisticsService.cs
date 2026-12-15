@@ -201,7 +201,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     }
 
     internal static async Task<WebStatisticsDto> ReadLogsAsync(string siteName, int days, string logsDirectory,
-        int maxRecords, CancellationToken cancellationToken = default)
+        int maxRecords, CancellationToken cancellationToken = default, Func<string, bool>? isProxyHop = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRecords);
         var periodDays = Math.Clamp(days, 1, 365);
@@ -240,16 +240,26 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             .OrderByDescending(file => file.LastWriteTimeUtc)
             .ToArray();
 
-        var aggregator = new Aggregator();
+        var aggregator = new Aggregator(isProxyHop ?? ProxyHopAddress.IsLocal);
         var linesScanned = 0;
 
         foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await ParseFileAsync(file.FullName, cutoff, aggregator, () => linesScanned++, () => linesScanned, maxRecords, cancellationToken))
+            try
             {
-                result.ScanLimitReached = true;
-                break;
+                if (await ParseFileAsync(file.FullName, cutoff, aggregator, () => linesScanned++, () => linesScanned, maxRecords, cancellationToken))
+                {
+                    result.ScanLimitReached = true;
+                    break;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // TEK BOZUK/KİLİTLİ ARŞİV BÜTÜN İSTATİSTİĞİ DÜŞÜRMEZ (eskiden istisna yukarı çıkıyor ve ekran hiç sayı
+                // göstermiyordu). Dosya atlanır AMA sessizce değil: sayı DTO'ya yazılır, ekran "eksik" uyarısı gösterir.
+                // O dosyadan o ana kadar okunan satırlar sayıma girmiş olabilir; toplam bu yüzden ALT SINIRDIR.
+                result.UnreadableFiles++;
             }
         }
 
@@ -263,7 +273,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     /// </summary>
     public static WebStatisticsDto AnalyzeLines(IEnumerable<string> lines, DateTime cutoff)
     {
-        var aggregator = new Aggregator();
+        var aggregator = new Aggregator(ProxyHopAddress.IsLocal);
 
         foreach (var record in W3cLogReader.Read(lines))
         {
@@ -314,8 +324,12 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     /// </summary>
     private const int MaxDistinctKeys = 50_000;
 
-    private sealed class Aggregator
+    private sealed class Aggregator(Func<string, bool> isProxyHop)
     {
+        // Günlükteki c-ip, İSTEĞİ GÖNDEREN SOKETİN adresidir. Önde panelin kendi Nginx'i varsa bu hep makinenin
+        // kendi adresidir (gerçek ziyaretçi yalnız X-Forwarded-For'dadır ve IIS günlüğüne yazılmaz). Bu adresleri
+        // "ziyaretçi" saymak, yüz binlerce isteğe "tekil ziyaretçi 1" dedirtiyordu.
+        private long proxyHopRequests;
         private readonly HashSet<string> uniqueVisitors = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> pages = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> referrers = new(StringComparer.OrdinalIgnoreCase);
@@ -378,7 +392,11 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             totalRequests++;
 
             var clientIp = record.Get("c-ip");
-            if (!string.IsNullOrEmpty(clientIp) && clientIp != "-")
+            if (!string.IsNullOrEmpty(clientIp) && clientIp != "-" && isProxyHop(clientIp))
+            {
+                proxyHopRequests++;
+            }
+            else if (!string.IsNullOrEmpty(clientIp) && clientIp != "-")
             {
                 if (uniqueVisitors.Count < MaxUniqueVisitors)
                 {
@@ -432,8 +450,13 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         {
             result.HasData = totalRequests > 0;
             result.TotalRequests = totalRequests;
-            result.UniqueVisitors = uniqueVisitors.Count;
-            result.UniqueVisitorsApproximate = VisitorsApproximate;
+            // Günlükteki adres bu makinenin KENDİ adresiyse (cron'un kendi kendine istekleri de dahil) gerçek ziyaretçi değildir.
+            // Dışarıdan HİÇ adres yoksa sayı ölçülemez (0 değil). Dışarıdan adres varsa sayı yalnız onları kapsar: alt sınırdır ("N+").
+            // Önde Nginx olup olmadığı burada ölçülmez; metin kesin vekil iddiasında bulunmaz.
+            var noExternalVisitor = proxyHopRequests > 0 && uniqueVisitors.Count == 0;
+            result.VisitorsBehindProxy = noExternalVisitor;
+            result.UniqueVisitors = noExternalVisitor ? 0 : uniqueVisitors.Count;
+            result.UniqueVisitorsApproximate = VisitorsApproximate || (!noExternalVisitor && proxyHopRequests > 0);
             result.TotalBytes = totalBytes;
             result.BytesFieldMissing = BytesFieldMissing;
             result.Status2xx = status2xx;
@@ -468,4 +491,46 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             return referer.Length > 80 ? referer[..80] : referer;
         }
     }
+}
+
+/// <summary>
+/// Günlükteki istemci adresi bu MAKİNENİN kendi adresi mi (loopback ya da bir ağ arayüzü)? Öyleyse istek önde duran
+/// bir vekilden (panelin Nginx'i) gelmiştir ve adres gerçek ziyaretçiyi göstermez.
+/// </summary>
+internal static class ProxyHopAddress
+{
+    private static readonly Lazy<HashSet<System.Net.IPAddress>> LocalAddresses = new(() =>
+    {
+        var set = new HashSet<System.Net.IPAddress>();
+        try
+        {
+            foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                {
+                    set.Add(Normalize(unicast.Address));
+                }
+            }
+        }
+        catch (Exception exception) when (exception is System.Net.NetworkInformation.NetworkInformationException or InvalidOperationException)
+        {
+            // Arayüzler okunamazsa yalnız loopback bilinir: bu "vekil yok" demek değildir ama en kötü hâl bugünkü davranıştır.
+        }
+
+        return set;
+    });
+
+    public static bool IsLocal(string value)
+    {
+        if (!System.Net.IPAddress.TryParse(value.Trim(), out var address))
+        {
+            return false;
+        }
+
+        address = Normalize(address);
+        return System.Net.IPAddress.IsLoopback(address) || LocalAddresses.Value.Contains(address);
+    }
+
+    private static System.Net.IPAddress Normalize(System.Net.IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 }

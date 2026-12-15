@@ -111,6 +111,51 @@ internal static class MailDiagnosticsRunner
         };
     }
 
+    /// <summary>Röle açıkken SPF uyarısı (madde 36) için teşhis anahtarı.</summary>
+    internal const string RelaySpfKey = "spf_relay";
+
+    /// <summary>
+    /// Giden posta bir RÖLE üzerinden çıkıyorsa alıcı, göndereni sunucunun değil rölenin IP'sinden görür; yalnız sunucuyu
+    /// sayan SPF bu postayı reddettirir/spam'e düşürür — oysa "spf" denetimi (kayıt panelin ürettiğiyle aynı mı) yeşil
+    /// kalır. Bu denetim o yanılgıyı kapatır. DNS KAYDINA DOKUNULMAZ (kullanıcının özel SPF'si ezilmez): yalnız uyarır ve
+    /// önerilen kaydı gösterir. Röle durumu okunamadıysa "unknown" (sağlam da değil, bozuk da değil).
+    /// Röle kapalıysa denetim eklenmez (null).
+    /// </summary>
+    internal static MailDiagnosticCheckDto? BuildRelaySpfCheck(MailRelayDto? relay, bool relayUnreadable, MailDiagnosticsDto diagnostics)
+    {
+        if (relayUnreadable || (relay is { Installed: true, Configured: false }))
+        {
+            return new MailDiagnosticCheckDto { Key = RelaySpfKey, Status = "unknown" };
+        }
+
+        if (relay is not { Enabled: true } || string.IsNullOrWhiteSpace(relay.Host)) return null;
+
+        var spf = diagnostics.Checks.FirstOrDefault(check => check.Key == "spf");
+        var found = spf?.Found ?? string.Empty;
+        var panelRecord = string.IsNullOrWhiteSpace(spf?.Expected) ? "v=spf1 mx a ~all" : spf!.Expected.Trim();
+        const string placeholder = "include:<role-saglayicisinin-spf-alani>";
+        var allIndex = panelRecord.LastIndexOf(" ~all", StringComparison.OrdinalIgnoreCase);
+        if (allIndex < 0) allIndex = panelRecord.LastIndexOf(" -all", StringComparison.OrdinalIgnoreCase);
+        var suggestion = allIndex >= 0
+            ? panelRecord[..allIndex] + " " + placeholder + panelRecord[allIndex..]
+            : panelRecord + " " + placeholder;
+
+        // YANLIŞ "fail" YOK: SPF okunamadıysa (DNS sorgusu başarısız) ya da yayındaki kayıt panelin ürettiğinden FARKLIYSA
+        // (include:/redirect=, ama ip4:/a:/mx: ile eklenmiş röle de olabilir, birden çok kayıt da) röle kapsanmış olabilir:
+        // ölçemeyiz → unknown. Yalnız yayındaki kayıt panelin yalnız-sunucu kaydıyla BİREBİR aynıysa ya da hiç SPF yoksa fail.
+        var unreadable = spf is null || spf.Status == "unknown";
+        var identical = !string.IsNullOrWhiteSpace(found) && !string.IsNullOrWhiteSpace(spf?.Expected)
+            && string.Equals(NormalizeSpaces(found), NormalizeSpaces(spf!.Expected), StringComparison.Ordinal);
+        var covered = unreadable || (!string.IsNullOrWhiteSpace(found) && !identical);
+        return new MailDiagnosticCheckDto
+        {
+            Key = RelaySpfKey,
+            Status = covered ? "unknown" : "fail",
+            Expected = suggestion,
+            Found = found
+        };
+    }
+
     // Sorgu başarısızsa unknown; çağıranın iptali hata raporuna dönüştürülmez.
     private static async Task<MailDiagnosticCheckDto> RunCheckAsync(string key, string expected, Func<Task<(bool Ok, string Found)>> check)
     {

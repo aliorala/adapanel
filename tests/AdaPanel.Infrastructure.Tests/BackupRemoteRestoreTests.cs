@@ -14,6 +14,7 @@ namespace AdaPanel.Infrastructure.Tests;
 /// testlerden çıkarılamaz.
 /// </para>
 /// </summary>
+[Collection("adabk-remote-temp")]
 public sealed class BackupRemoteRestoreTests
 {
     private const string FtpUrl = "ftp://ftp.example.test/backups";

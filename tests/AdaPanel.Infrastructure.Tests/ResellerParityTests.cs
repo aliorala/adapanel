@@ -313,16 +313,20 @@ public sealed class ResellerParityTests : IDisposable
     }
 
     [Fact]
-    public async Task Yonetici_plan_baglarken_bayi_tavanina_TAKILMAZ()
+    public async Task Yonetici_plan_baglarken_bayi_tavanina_TAKILIR_ve_mesaj_yoneticiye_hangi_bayi_ve_siniri_soyler()
     {
-        // Tavan bayinin dagitim siniridir; yonetici zaten tavanin ustundedir.
+        // KARAR DEGISTI (denetim 1. tur, madde 8): yonetici de bayinin musterisine plan baglarken AYNI tavan
+        // hesabina ve kilide tabidir; eskiden tavan sessizce delinirdi. Mesaj yoneticiye hangi bayi/sinir oldugunu soyler.
         var buyuk = await planlar.CreatePlanAsync(new ServicePlanRequest { Name = "Kurumsal", MaxSites = 100 });
         tavanlar.Ata(Bayi, maxSites: 10, maxDiskMb: 10_000);
         await kapsamlar.SetOwnerAsync(Musteri, Bayi);
 
-        await AbonelikControllerı(Bayi, "Administrator").SetPlanAsync(Musteri, new SetSubscriptionPlanRequest { PlanId = buyuk.Id }, default);
+        var hata = await Assert.ThrowsAsync<AppException>(() => AbonelikControllerı(Bayi, "Administrator")
+            .SetPlanAsync(Musteri, new SetSubscriptionPlanRequest { PlanId = buyuk.Id }, default));
 
-        Assert.Equal(100, (await kapsamlar.GetScopeAsync(Musteri)).MaxSites);
+        Assert.Equal("reseller.ceiling_exceeded_admin", hata.MessageKey);
+        Assert.Contains("sites 10", hata.Details);
+        Assert.False((await kapsamlar.GetScopeAsync(Musteri)).IsPlanManaged);
     }
 
     [Fact]
@@ -385,7 +389,7 @@ public sealed class ResellerParityTests : IDisposable
     // Denetim kaydi bu testlerde ONEMSIZ (burada dogrulanan sey kapsam/tavan izolasyonu), ama
     // controller artik kaydi ZORUNLU bagimlilik olarak istiyor: kaydi opsiyonel birakmak, denetim
     // yazmayi yeniden "unutulabilir" hale getirirdi.
-    private ServicePlansController PlanControllerı(Guid userId, string rol) => new(planlar, tavanlar, new RecordingAuditService())
+    private ServicePlansController PlanControllerı(Guid userId, string rol) => new(planlar, tavanlar, kapsamlar, new RecordingAuditService())
     {
         ControllerContext = new ControllerContext
         {

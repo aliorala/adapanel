@@ -20,6 +20,8 @@ namespace AdaPanel.Infrastructure.Tests;
 
 public sealed class ComponentFailedVersionTests
 {
+    // Aynı ana sürüm içinde güncelleme (1.0.0 -> 1.1.0): ana sürüm atlaması (madde 70) kurulumdan ÖNCE reddedip kayda hiç
+    // dokunmaz; bu testin konusu o değil, kurulum SIRASINDA düşen güncellemenin kayıt durumudur.
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -54,7 +56,7 @@ public sealed class ComponentFailedVersionTests
             byte[] bytes = [1, 2, 3];
             var manifest = new ComponentManifestItemDto
             {
-                Id = "test-runtime", DisplayName = "Test runtime", Version = "2.0.0",
+                Id = "test-runtime", DisplayName = "Test runtime", Version = "1.1.0",
                 InstallDir = installDir, Type = "zip", DownloadUrl = "https://example.invalid/test.zip",
                 Sha256 = replaceFiles ? Convert.ToHexString(SHA256.HashData(bytes)) : new string('0', 64)
             };
@@ -86,14 +88,14 @@ public sealed class ComponentFailedVersionTests
             // button on catalog reload. The failure/retry state is authoritative.
             Directory.CreateDirectory(Path.Combine(root, "config"));
             await File.WriteAllTextAsync(Path.Combine(root, "config", "component-updates.json"), JsonSerializer.Serialize(
-                new Dictionary<string, object> { [manifest.Id] = new { availableVersion = "2.0.0", updateAvailable = true, checkedAtUtc = DateTime.UtcNow } }));
+                new Dictionary<string, object> { [manifest.Id] = new { availableVersion = "1.1.0", updateAvailable = true, checkedAtUtc = DateTime.UtcNow } }));
             var catalog = await bootstrapper.GetCatalogAsync();
             var row = Assert.Single(catalog.Installed, item => item.ComponentId == manifest.Id);
             Assert.Equal(failed.Version, row.Version);
             Assert.Equal(existing ? "Installed" : "Failed", row.Status);
             Assert.Equal(existing, row.UpdateAvailable); // yönetilebilir eski sürümde "güncelle" yeniden denenebilir
             Assert.NotEmpty(row.LastError ?? string.Empty);
-            Assert.Equal("2.0.0", row.AvailableVersion);
+            Assert.Equal("1.1.0", row.AvailableVersion);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -121,7 +123,7 @@ public sealed class ComponentFailedVersionTests
             byte[] bytes = [1, 2, 3];
             var manifest = new ComponentManifestItemDto
             {
-                Id = "test-runtime", DisplayName = "Test runtime", Version = "2.0.0", InstallDir = installDir, Type = "zip",
+                Id = "test-runtime", DisplayName = "Test runtime", Version = "1.1.0", InstallDir = installDir, Type = "zip",
                 DownloadUrl = "https://example.invalid/test.zip",
                 Sha256 = badChecksum ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(bytes))
             };

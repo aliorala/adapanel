@@ -52,4 +52,10 @@ public interface IWordPressToolkitService
     /// <summary>Seçilen öğeleri günceller; her biri için ayrı sonuç döner.</summary>
     Task<WordPressUpdateResultDto> ApplyUpdatesAsync(string siteName, WordPressUpdateRequest request, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// WordPress ara-değiştir. Gerçek çalıştırmadan ÖNCE veritabanı yedeği alınır; yedek alınamazsa işlem BAŞLAMAZ.
+    /// Deneme (dry-run) hiçbir şey yazmaz.
+    /// </summary>
+    Task<WordPressSearchReplaceResultDto> SearchReplaceAsync(string siteName, WordPressSearchReplaceRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
 }

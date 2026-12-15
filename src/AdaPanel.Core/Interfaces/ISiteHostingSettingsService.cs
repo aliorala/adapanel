@@ -32,6 +32,13 @@ public interface ISiteHostingSettingsService
     Task<ComposerRunResultDto> RunWpCliCommandAsync(string siteName, string command, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// WordPress ara-değiştir: aranan ve yeni değer tek tek argüman olarak geçer (komut metni birleştirilmez).
+    /// <paramref name="dryRun"/> true ise hiçbir şey yazılmaz, yalnız etkilenecek yerler raporlanır.
+    /// </summary>
+    Task<ComposerRunResultDto> RunWpSearchReplaceAsync(string siteName, string search, string replace, bool dryRun, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
+
+    /// <summary>
     /// WordPress otomatik güncellemelerini (çekirdek sabiti + eklentiler + temalar) açar/kapatır. Genel WP-CLI ekranı
     /// <c>config</c> komutunu YASAKLAR; bu uç yalnız bu işi yapan SABİT komutları çalıştırır (kullanıcı metni komuta girmez).
     /// Her adımın sonucu ayrı döner.

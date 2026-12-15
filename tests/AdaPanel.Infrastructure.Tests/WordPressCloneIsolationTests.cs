@@ -54,6 +54,14 @@ public sealed class WordPressCloneIsolationTests : IDisposable
     }
 
     [Fact]
+    public async Task A_source_on_a_non_default_port_gets_the_port_in_the_target_wp_config()
+    {
+        var result = await Create("port3307").CloneAsync("source", Request());
+        Assert.True(result.ConfigRewritten);
+        Assert.Contains("'127.0.0.1:3307'", await File.ReadAllTextAsync(Path.Combine(targetRoot, "wp-config.php")));
+    }
+
+    [Fact]
     public async Task Url_failure_keeps_target_stopped_even_after_reboot()
     {
         var result = await Create("url").CloneAsync("source", Request());
@@ -108,7 +116,8 @@ public sealed class WordPressCloneIsolationTests : IDisposable
     {
         var source = Path.Combine(root, "source");
         Directory.CreateDirectory(source);
-        File.WriteAllText(Path.Combine(source, "wp-config.php"), Config);
+        var cfg = failure == "port3307" ? Config.Replace("'127.0.0.1'", "'127.0.0.1:3307'") : Config;
+        File.WriteAllText(Path.Combine(source, "wp-config.php"), cfg);
         var sites = Stub<IIisSiteService>((method, args) => method switch
         {
             "GetSiteAsync" => Task.FromResult(new SiteDto { Name = "source", PhysicalPath = source, Bindings = [new SiteBindingDto { HostName = "source.test", Protocol = "http", Port = 80 }] }),
@@ -121,7 +130,7 @@ public sealed class WordPressCloneIsolationTests : IDisposable
         });
         var database = Stub<IDatabaseService>((method, args) => method switch
         {
-            "GetEnginesAsync" => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new() { Engine = "mariadb", Installed = true }]),
+            "GetEnginesAsync" => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new() { Engine = failure == "port3307" ? "mysql" : "mariadb", Installed = true, Port = failure == "port3307" ? 3307 : 3306 }]),
             "TransferDatabaseAsync" => Transfer((DatabaseTransferRequest)args[0]!),
             _ => throw new NotSupportedException(method)
         });
@@ -133,7 +142,7 @@ public sealed class WordPressCloneIsolationTests : IDisposable
             {
                 Assert.Equal("db query SELECT(DATABASE()) --skip-column-names", command);
                 var config = File.ReadAllText(Path.Combine(targetRoot, "wp-config.php"));
-                Assert.Contains("'127.0.0.1'", config);
+                Assert.Contains(failure == "port3307" ? "'127.0.0.1:3307'" : "'127.0.0.1'", config);
                 Assert.DoesNotContain("source_db", config);
                 Assert.False(running);
                 Assert.False(autoStart);
@@ -156,7 +165,7 @@ public sealed class WordPressCloneIsolationTests : IDisposable
             CloneFileCopy = (_, target, _, _) =>
             {
                 events.Add("copy");
-                if (failure != "missing") File.WriteAllText(Path.Combine(target, "wp-config.php"), failure == "changed" ? "<?php" : Config);
+                if (failure != "missing") File.WriteAllText(Path.Combine(target, "wp-config.php"), failure == "changed" ? "<?php" : cfg);
                 return Task.FromResult(new CommandResult { ExitCode = 1 });
             }
         };

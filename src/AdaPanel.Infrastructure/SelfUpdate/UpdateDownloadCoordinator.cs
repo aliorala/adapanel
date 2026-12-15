@@ -37,12 +37,15 @@ public sealed class UpdateDownloadCoordinator(
     private const string StatePath = "updates/download-state.json";
     private const string PendingUpdatePath = "updates/pending-update.json";
     internal const string InterruptedKey = "update.download_interrupted";
+    internal const string CancelledKey = "update.download_cancelled";
 
     private readonly SemaphoreSlim startGate = new(1, 1);
     private readonly object sync = new();
     private readonly CancellationTokenSource stopping = new();
     private PersistedState? state;
     private Task? job;
+    private CancellationTokenSource? jobCancel;
+    private bool cancelRequested;
     private bool loaded;
 
     public async Task StartAsync(CancellationToken cancellationToken) =>
@@ -62,6 +65,28 @@ public sealed class UpdateDownloadCoordinator(
     {
         await EnsureLoadedAsync(cancellationToken);
         lock (sync) return Snapshot();
+    }
+
+    /// <summary>
+    /// Süren indirmeyi kullanıcı isteğiyle İPTAL eder (madde 69). Yarım dosya silinir; yayınlanmış (hazır) paket ve kurulumu süren paket ASLA silinmez.
+    /// Süren indirme yoksa hiçbir şey yapmaz (Cancelled = false).
+    /// </summary>
+    public async Task<(UpdateDownloadDto Download, bool Cancelled)> CancelDownloadAsync(CancellationToken requestToken)
+    {
+        await EnsureLoadedAsync(requestToken);
+        Task? running;
+        lock (sync)
+        {
+            if (state is not { State: UpdateDownloadDto.Downloading or UpdateDownloadDto.Verifying } || jobCancel is null || job is null)
+                return (Snapshot(), false);
+            cancelRequested = true;
+            jobCancel.Cancel();
+            running = job;
+        }
+        // İş iptali kendisi bitirir (durum Failed + update.download_cancelled); kısa süre beklenir ki yanıt güncel durumu göstersin.
+        try { await running.WaitAsync(TimeSpan.FromSeconds(10), requestToken); }
+        catch (TimeoutException) { }
+        lock (sync) return (Snapshot(), true);
     }
 
     /// <summary>
@@ -97,7 +122,10 @@ public sealed class UpdateDownloadCoordinator(
                     DownloadUrl = request?.DownloadUrl ?? string.Empty,
                     PackageSha256 = request?.PackageSha256 ?? string.Empty
                 };
-                job = Task.Run(() => RunAsync(copy, actor, stopping.Token), CancellationToken.None);
+                cancelRequested = false;
+                jobCancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+                var jobToken = jobCancel.Token;
+                job = Task.Run(() => RunAsync(copy, actor, jobToken), CancellationToken.None);
                 return (Snapshot(), true);
             }
         }
@@ -128,7 +156,9 @@ public sealed class UpdateDownloadCoordinator(
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            await FinishAsync(UpdateDownloadDto.Failed, InterruptedKey, string.Empty, keepPartial: false, actor);
+            bool byUser;
+            lock (sync) byUser = cancelRequested && !stopping.IsCancellationRequested;
+            await FinishAsync(UpdateDownloadDto.Failed, byUser ? CancelledKey : InterruptedKey, string.Empty, keepPartial: false, actor);
         }
         catch (AppException exception)
         {

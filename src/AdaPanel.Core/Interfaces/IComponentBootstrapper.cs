@@ -23,12 +23,27 @@ public interface IComponentBootstrapper
     /// true ise bileşen kurulu ve sağlıklı olsa bile kurulum YENİDEN çalıştırılır. Sürüm
     /// yükseltmesinin tek yolu budur; aksi halde kurulum "zaten kurulu" deyip hiçbir şey yapmaz.
     /// </param>
+    /// <remarks>
+    /// Kurulu sürümden daha YÜKSEK bir ANA sürüme (ör. 4.x -> 5.x) geçiş bu yoldan reddedilir
+    /// (<c>software.major_upgrade_confirmation_required</c>); onaylı geçiş için <see cref="InstallConfirmedMajorUpgradeAsync"/>.
+    /// </remarks>
     Task<ComponentInstallResultDto> InstallAsync(
         string componentId,
         Guid? actorUserId,
         string? ipAddress,
         bool force = false,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Kullanıcının AÇIK onayıyla ana sürüm atlamasına izin veren güncelleme. Yalnız kullanıcı uyarıyı onayladığında çağrılır;
+    /// otomatik güncelleme bunu ASLA çağırmaz. Varsayılan gövde yoktur: uygulamayan sınıf onaylı geçişi DESTEKLEMEZ.
+    /// </summary>
+    Task<ComponentInstallResultDto> InstallConfirmedMajorUpgradeAsync(
+        string componentId,
+        Guid? actorUserId,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Confirmed major upgrades are not supported by this component installer.");
 
     Task<IReadOnlyCollection<ComponentInstallResultDto>> InstallDefaultsAsync(
         Guid? actorUserId,
