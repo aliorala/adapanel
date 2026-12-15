@@ -79,7 +79,96 @@ public sealed class BackupDeepVerificationTests
 
         Assert.Equal(0, sonuc.Unsound);
         Assert.Equal(0, sonuc.Unverifiable);
-        Assert.Empty(sonuc.Issues);
+        // Özetsiz zip'te CRC denetlenmedi: bu ekranda SÖYLENİR (başarı gibi sessiz geçmez).
+        Assert.Equal("backup.verify.crc_not_checked", Assert.Single(sonuc.Issues).MessageKey);
+    }
+
+    [Fact]
+    public async Task Encrypted_record_whose_header_is_corrupt_is_never_called_sound()
+    {
+        using var alan = new BulutAlani();
+        var yol = Path.Combine(alan.Kok, "sifreli-bozuk.sql.enc");
+        // Kayıt "şifreli" diyor; ilk 8 bayt (başlık) bozuk, özet yok.
+        await File.WriteAllBytesAsync(yol, [.. "BOZUKBAS"u8.ToArray(), .. new byte[2048]], alan.Iptal);
+        var kayit = Kayit("sifreli-bozuk", yol, "sql", string.Empty);
+        kayit.Encrypted = true;
+        kayit.IntegrityState = BackupIntegrity.Unknown;
+        await alan.KayitlariYazAsync(kayit);
+        var servis = alan.ServisKur(new SahteBulut());
+
+        var sonuc = await servis.VerifyBackupsAsync(alan.Iptal);
+
+        Assert.Equal(1, sonuc.Unsound);
+        Assert.DoesNotContain(sonuc.Issues, issue => issue.MessageKey == "backup.verify.crc_not_checked");
+        Assert.Equal(BackupIntegrity.Unsound, Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).IntegrityState);
+    }
+
+    [Fact]
+    public async Task Repaired_file_whose_hash_matches_again_clears_the_corrupt_warning()
+    {
+        using var alan = new BulutAlani();
+        var kayit = await ZipKayit(alan, "duzelen", withHash: true);
+        var orijinal = await File.ReadAllBytesAsync(kayit.Path, alan.Iptal);
+        FlipByteInsideEntryData(kayit.Path);
+        await alan.KayitlariYazAsync(kayit);
+        var servis = alan.ServisKur(new SahteBulut());
+        await servis.VerifyBackupsAsync(alan.Iptal);
+        Assert.Contains(Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).Warnings,
+            warning => warning.MessageKey == "backup.integrity_mismatch");
+
+        await File.WriteAllBytesAsync(kayit.Path, orijinal, alan.Iptal);
+        await servis.VerifyBackupsAsync(alan.Iptal);
+
+        var son = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
+        Assert.Equal(BackupIntegrity.Sound, son.IntegrityState);
+        Assert.DoesNotContain(son.Warnings, warning => warning.MessageKey is "backup.integrity_mismatch" or "backup.verify.unsound");
+    }
+
+    [Fact]
+    public async Task Decrypted_verification_copy_is_not_readable_by_iis_users_and_is_removed()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var alan = new BulutAlani();
+        var kayit = await SifreliKayit(alan, "acl");
+        kayit.ContentHash = string.Empty;
+        await alan.KayitlariYazAsync(kayit);
+
+        // Çözülen kopyanın DACL'i açılışta kurulur: miras kapalı, IIS_IUSRS yok.
+        var hedef = AdaPanel.Infrastructure.Support.SecureTempFile.BuildPath("adabk-verify", ".tmp");
+        await BackupArchiveCipher.DecryptFileAsync(kayit.Path, hedef, Password, alan.Iptal);
+        try
+        {
+            var guvenlik = new FileInfo(hedef).GetAccessControl();
+            Assert.True(guvenlik.AreAccessRulesProtected);
+            var iis = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
+            Assert.DoesNotContain(guvenlik.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>(),
+                rule => rule.IdentityReference.Value.EndsWith("-568", StringComparison.Ordinal) || rule.IdentityReference == iis);
+        }
+        finally { File.Delete(hedef); }
+    }
+
+    [Fact]
+    public void Stale_decrypted_temp_files_are_swept_but_only_the_panels_own_names()
+    {
+        var klasor = Path.Combine(Path.GetTempPath(), "adabk-sweep-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(klasor);
+        try
+        {
+            var sahip = Path.Combine(klasor, "adabk-open-" + new string('a', 32) + ".tmp");
+            var yeni = Path.Combine(klasor, "adabk-verify-" + new string('b', 32) + ".tmp");
+            var yabanci = Path.Combine(klasor, "adabk-open-baskasinin.tmp");
+            foreach (var dosya in new[] { sahip, yeni, yabanci }) File.WriteAllText(dosya, "x");
+            File.SetLastWriteTimeUtc(sahip, DateTime.UtcNow.AddHours(-2));
+            File.SetLastWriteTimeUtc(yabanci, DateTime.UtcNow.AddHours(-2));
+
+            var silinen = AdaPanel.Infrastructure.Support.SecureTempFile.SweepStale(klasor, TimeSpan.FromMinutes(10));
+
+            Assert.Equal(1, silinen);
+            Assert.False(File.Exists(sahip));
+            Assert.True(File.Exists(yeni));
+            Assert.True(File.Exists(yabanci));
+        }
+        finally { Directory.Delete(klasor, true); }
     }
 
     [Fact]

@@ -96,7 +96,7 @@ public sealed partial class BackupService
                 if (missing.Contains(link))
                 {
                     var remote = resolver!.For(link);
-                    var temp = Path.Combine(Path.GetTempPath(), $"adabk-remote-{Guid.NewGuid():N}.dl");
+                    var temp = SecureTempFile.BuildPath("adabk-remote", ".dl");
                     contents.AddDownload(temp);
                     await DownloadRemoteCopyAsync(link, remote, temp, cancellationToken);
                     effective = CloneWithPath(link, temp);
@@ -148,6 +148,26 @@ public sealed partial class BackupService
         ChainIndex = source.ChainIndex, BackupMode = source.BackupMode, BaseBackupId = source.BaseBackupId,
         SubscriptionUserId = source.SubscriptionUserId
     };
+
+    /// <summary>
+    /// Çözme/açma öncesi geçici klasörün diskinde yer var mı: şifre çözme dosya boyu kadar, sıkıştırma
+    /// açma yaklaşık 4 katı yazar. Yer yoksa yarım dosya bırakmadan anlaşılır hata verilir.
+    /// </summary>
+    internal static void EnsureTempSpace(long sourceBytes, bool compressed)
+    {
+        var need = sourceBytes * (compressed ? 4 : 1) + 64L * 1024 * 1024;
+        try
+        {
+            var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()))!);
+            if (drive.AvailableFreeSpace < need)
+                throw new AppException("backup.restore_insufficient_disk", 507, 507,
+                    $"required_bytes={need}; free_bytes={drive.AvailableFreeSpace}");
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            // Boş alan ölçülemedi: işlem yine denenir.
+        }
+    }
 
     /// <summary>İndirmeden ÖNCE boş disk: indirme + (şifreli/sıkıştırılmışsa) çözülmüş kopya için yer var mı.</summary>
     private static void EnsureDiskForDownloads(IEnumerable<BackupRecordDto> records)
@@ -291,7 +311,7 @@ public sealed partial class BackupService
 
     private async Task CopyWithProgressAsync(Stream source, string destination, long? total, CancellationToken cancellationToken)
     {
-        await using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        await using var target = SecureTempFile.Create(destination);
         var buffer = new byte[81920];
         long done = 0, nextLog = 0;
         int read;
@@ -322,10 +342,10 @@ public sealed partial class BackupService
             try
             {
                 await client.Connect(total.Token);
-                var status = await client.DownloadFile(destination, BackupFtpsClient.RemotePath(uri),
-                    FtpLocalExists.Overwrite, FtpVerify.None, progress: null, token: total.Token);
-                if (status != FtpStatus.Success)
-                    throw new AppException("backup.remote_download_failed", 502, 502, $"FTPS download status={status}");
+                await using var output = SecureTempFile.Create(destination);
+                var ok = await client.DownloadStream(output, BackupFtpsClient.RemotePath(uri), 0, null, total.Token);
+                if (!ok)
+                    throw new AppException("backup.remote_download_failed", 502, 502, "FTPS download did not complete.");
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {

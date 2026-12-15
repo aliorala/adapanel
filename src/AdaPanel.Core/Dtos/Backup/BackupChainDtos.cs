@@ -65,6 +65,9 @@ public sealed class BackupChainLinkDto
 
     /// <summary>Halkanın dosyası GERÇEKTEN yerinde mi (kayıt var ama dosya silinmiş olabilir).</summary>
     public bool Available { get; set; }
+
+    /// <summary>Yerel dosya yok: geri yüklemede bu halka uzak kopyadan indirilir (ekran onaydan önce söyler).</summary>
+    public bool LocalMissing { get; set; }
 }
 
 /// <summary>

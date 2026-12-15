@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Backup;
+using AdaPanel.Infrastructure.Support;
 
 namespace AdaPanel.Infrastructure.Backup;
 
@@ -77,13 +78,21 @@ internal static class BackupDeepVerifier
         try
         {
             var current = path;
+
+            // Kayıt "şifreli/sıkıştırılmış" diyor ama dosyada başlık YOKSA bu SAĞLAM değildir: başlık
+            // bozulmuş/kesilmiş ya da dosya başka bir şeyle değişmiş olabilir. Şifreyi yalnız başlıktan
+            // tanımak, bozuk şifreli dosyayı düz dosya sanıp "sağlam" demek olurdu.
+            if (record.Encrypted && !BackupArchiveCipher.IsEncryptedFile(current))
+                return new Result(Verdict.Unsound, "content_hash=missing; encrypted_record=true; header=absent");
+
             if (BackupArchiveCipher.IsEncryptedFile(current))
             {
                 var password = await passwordProvider(cancellationToken);
                 if (string.IsNullOrEmpty(password))
                     return new Result(Verdict.Unverifiable, "content_hash=missing; encrypted=true; password=unavailable");
 
-                var decrypted = Path.Combine(Path.GetTempPath(), $"adabk-verify-{Guid.NewGuid():N}.tmp");
+                var decrypted = SecureTempFile.BuildPath("adabk-verify", ".tmp");
+                BackupService.EnsureTempSpace(new FileInfo(current).Length, compressed: false);
                 temporary.Add(decrypted);
                 try
                 {
@@ -102,9 +111,13 @@ internal static class BackupDeepVerifier
                 current = decrypted;
             }
 
+            if (record.Compressed && !BackupDumpCompression.IsCompressedFile(current))
+                return new Result(Verdict.Unsound, "content_hash=missing; compressed_record=true; header=absent");
+
             if (BackupDumpCompression.IsCompressedFile(current))
             {
-                var decompressed = Path.Combine(Path.GetTempPath(), $"adabk-verify-{Guid.NewGuid():N}.tmp");
+                var decompressed = SecureTempFile.BuildPath("adabk-verify", ".tmp");
+                BackupService.EnsureTempSpace(new FileInfo(current).Length, compressed: true);
                 temporary.Add(decompressed);
                 try
                 {

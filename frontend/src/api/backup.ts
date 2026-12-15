@@ -134,6 +134,7 @@ export type BackupChainLink = {
   size: number;
   /** Halkanın dosyası GERÇEKTEN yerinde mi (kayıt duruyor ama dosya silinmiş olabilir). */
   available: boolean;
+  localMissing?: boolean;
 };
 
 /**

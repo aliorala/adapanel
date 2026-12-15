@@ -50,6 +50,11 @@ namespace AdaPanel.Infrastructure.Backup;
 /// (BackupRemoteDeletionTests, BackupSubscriptionRemoteCredentialTests); adlar ayrılırsa test
 /// kırılır.
 /// </para>
+/// <para>
+/// <b>Kim bu okuyucuyla siler (güncel kural):</b> genel (sunucu geneli) budama abonelik yedeğini ARTIK
+/// SİLMEZ; abonelik kaydı yalnız aboneliğin KENDİ budamasıyla ya da elle silmeyle, yukarıdaki kayıt
+/// başına kimlikle silinir. Kapalı/programsız aboneliğin yedeğini hiçbir otomatik kural silmez.
+/// </para>
 /// </remarks>
 internal sealed class BackupRemoteCredentialReader(JsonFileStore fileStore, ISecretProtector? secretProtector)
 {

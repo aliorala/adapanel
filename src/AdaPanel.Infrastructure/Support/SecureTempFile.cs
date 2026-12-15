@@ -57,6 +57,37 @@ public static class SecureTempFile
         return Path.Combine(Path.GetTempPath(), $"{prefix}-{Guid.NewGuid():N}{uzanti}");
     }
 
+    private static readonly System.Text.RegularExpressions.Regex OwnedName = new(
+        @"^(adabk-open|adabk-verify|adabk-remote|adabk-selected)-[0-9a-f]{32}\.[A-Za-z0-9]{1,8}$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Süreç ortada öldüyse (çökme, servis yeniden başlatma) geçici klasörde kalan çözülmüş yedek
+    /// kopyalarını siler. YALNIZ panelin kendi adlandırdığı dosyalar (önek + 32 onaltılık + uzantı) ve
+    /// yalnız <paramref name="olderThan"/>'dan eski olanlar silinir; başkasının dosyasına dokunulmaz.
+    /// </summary>
+    public static int SweepStale(string directory, TimeSpan olderThan)
+    {
+        var removed = 0;
+        if (!Directory.Exists(directory)) return 0;
+        foreach (var file in Directory.EnumerateFiles(directory, "adabk-*"))
+        {
+            try
+            {
+                if (!OwnedName.IsMatch(Path.GetFileName(file))) continue;
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < olderThan) continue;
+                File.Delete(file);
+                removed++;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Kilitli/erişilemeyen dosya bir sonraki açılışa kalır.
+            }
+        }
+
+        return removed;
+    }
+
     /// <summary>
     /// İçeriği, DACL'i AÇILIŞ ANINDA kurulmuş yeni bir dosyaya yazar. Dosya varsa hata verir
     /// (GUID'li adlarda çakışma bir saldırı işaretidir, sessizce üzerine yazılmaz).

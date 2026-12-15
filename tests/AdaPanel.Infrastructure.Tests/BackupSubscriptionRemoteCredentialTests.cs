@@ -62,10 +62,10 @@ public sealed class BackupSubscriptionRemoteCredentialTests
     }
 
     [Fact]
-    public async Task Sunucu_geneli_budama_da_abonelik_kaydini_DOGRU_kimlikle_siler()
+    public async Task Sunucu_geneli_budama_abonelik_kaydini_SILMEZ_ama_aboneligin_kendi_budamasi_DOGRU_kimlikle_siler()
     {
-        // Gecelik otomasyon budamasi bir aboneligin eski yedegine de dokunur; kimligi otomasyon
-        // ayarlarindan alsaydi her turda "uzak kopya silinemedi" isaretleyip birakirdi.
+        // Yeni karar: genel (gecelik otomasyon) budamasi abonelik yedegine HIC dokunmaz; yalniz
+        // aboneligin kendi saklama kurali siler ve bunu aboneligin KENDI kimligiyle yapar.
         using var alan = new BulutAlani();
         var bulut = new SahteBulut { VarsayilanDurum = HttpStatusCode.NoContent };
 
@@ -77,10 +77,15 @@ public sealed class BackupSubscriptionRemoteCredentialTests
         await alan.KayitlariYazAsync(eski, taze);
 
         var servis = alan.ServisKur(bulut);
-        var sonuc = await servis.PruneAsync(14, cancellationToken: alan.Iptal);
+        var genel = await servis.PruneAsync(14, cancellationToken: alan.Iptal);
 
-        Assert.Equal(1, sonuc.Removed);
-        Assert.Equal(0, sonuc.RemoteDeleteFailed);
+        Assert.Equal(0, genel.Removed);
+        Assert.Empty(bulut.Istekler);
+
+        var kendi = await servis.PruneSubscriptionAsync(Guid.Parse(AbonelikKimligi), 14, 0, cancellationToken: alan.Iptal);
+
+        Assert.Equal(1, kendi.Removed);
+        Assert.Equal(0, kendi.RemoteDeleteFailed);
         Assert.Equal("Bearer ABONELIK-JETONU", Assert.Single(bulut.Istekler).Authorization);
     }
 

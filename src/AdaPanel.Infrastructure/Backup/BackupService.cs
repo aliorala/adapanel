@@ -1135,7 +1135,8 @@ public sealed partial class BackupService(
                     throw new AppException("backup.password_required", 400, 400);
                 }
 
-                var decryptedPath = Path.Combine(Path.GetTempPath(), $"adabk-open-{Guid.NewGuid():N}.tmp");
+                var decryptedPath = SecureTempFile.BuildPath("adabk-open", ".tmp");
+                EnsureTempSpace(new FileInfo(currentPath).Length, compressed: false);
                 temporaryPaths.Add(decryptedPath);
                 await BackupArchiveCipher.DecryptFileAsync(currentPath, decryptedPath, parola, cancellationToken);
                 currentPath = decryptedPath;
@@ -1146,7 +1147,8 @@ public sealed partial class BackupService(
             // özellik "yedek küçüldü" der ama geri yükleme çalışmaz — yedek fiilen yok olur.
             if (BackupDumpCompression.IsCompressedFile(currentPath))
             {
-                var decompressedPath = Path.Combine(Path.GetTempPath(), $"adabk-open-{Guid.NewGuid():N}.{SafeTempExtension(record.Format)}");
+                var decompressedPath = SecureTempFile.BuildPath("adabk-open", "." + SafeTempExtension(record.Format));
+                EnsureTempSpace(new FileInfo(currentPath).Length, compressed: true);
                 temporaryPaths.Add(decompressedPath);
                 await BackupDumpCompression.DecompressFileAsync(currentPath, decompressedPath, cancellationToken);
                 currentPath = decompressedPath;
@@ -4019,6 +4021,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "0 = süresiz" der; sunucu geneli süre (varsayılan 14 gün) bu sözü bozuyor, uzak
         // kopyayı da siliyordu. Aboneliği/programı silinmiş (sahipsiz) kayıtlar da otomatik
         // silinmez; listede sahipsiz görünür, silme kararı yöneticinindir.
+        // KAPALI ya da PROGRAMSIZ aboneliğin yedeğini HİÇBİR otomatik kural silmez (genel budama atlar,
+        // aboneliğin kendi budaması yalnız çalışan programda koşar): yalnız elle silinir. Ekran metni de bunu söyler.
         var records = (await GetBackupsAsync(cancellationToken))
             .Where(record => !IsSubscriptionScopedRecord(record))
             .ToArray();
@@ -5058,6 +5062,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // yarış demekti).
         var butunlukDurumu = new Dictionary<string, string>(StringComparer.Ordinal);
         var butunlukUyarisi = new Dictionary<string, string>(StringComparer.Ordinal);
+        // Bu turda DOĞRULANAN kayıtlar: dosya sonradan düzeldiyse (özet tuttu / arşiv okundu) eski "bozuk" uyarısı kalkar.
+        var duzelenler = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var record in records)
         {
@@ -5133,6 +5139,26 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 else if (olcum.State == BackupIntegrity.Sound)
                 {
                     butunlukDurumu[record.Id] = BackupIntegrity.Sound;
+                }
+
+                if (derin.Verdict == BackupDeepVerifier.Verdict.Verified && yolVar)
+                {
+                    duzelenler.Add(record.Id);
+                    butunlukDurumu[record.Id] = BackupIntegrity.Sound;
+                    if (derin.Detail.Contains("crc=not_checked", StringComparison.Ordinal))
+                    {
+                        // Özetsiz zip: yapı okundu ama sıkıştırılmış verinin CRC'si denetlenmedi. "Sağlam" demek
+                        // fazla olur; ekranda açıkça söylenir.
+                        sonuc.Issues.Add(new BackupVerificationIssueDto
+                        {
+                            BackupId = record.Id,
+                            Name = record.Name,
+                            Source = record.Source,
+                            TargetType = record.TargetType,
+                            MessageKey = "backup.verify.crc_not_checked",
+                            Detail = derin.Detail
+                        });
+                    }
                 }
             }
 
@@ -5255,7 +5281,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             }
         }
 
-        if (uzakDurum.Count > 0 || butunlukDurumu.Count > 0)
+        if (uzakDurum.Count > 0 || butunlukDurumu.Count > 0 || duzelenler.Count > 0)
         {
             var olcumAni = DateTime.UtcNow;
             await fileStore.UpdateAsync(
@@ -5268,6 +5294,13 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         if (butunlukDurumu.TryGetValue(item.Id, out var butunluk))
                         {
                             item.IntegrityState = butunluk;
+                        }
+
+                        if (duzelenler.Contains(item.Id))
+                        {
+                            item.Warnings.RemoveAll(warning =>
+                                warning.MessageKey is "backup.integrity_mismatch" or "backup.verify.unsound"
+                                && warning.Detail == "source=verify");
                         }
 
                         // BOZUK ÇIKAN YEDEK UYARI ÜRETİR: kayıtta kalıcı uyarı (liste ve ayrıntıda görünür).
