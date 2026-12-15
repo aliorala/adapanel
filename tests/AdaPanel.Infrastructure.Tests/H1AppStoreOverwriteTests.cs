@@ -7,6 +7,8 @@ using AdaPanel.Core.Interfaces;
 using AdaPanel.Infrastructure.AppStore;
 using AdaPanel.Infrastructure.Options;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.IO.Compression;
+using System.Net;
 using Xunit;
 
 namespace AdaPanel.Infrastructure.Tests;
@@ -35,7 +37,7 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     private static T Make<T>(Func<MethodInfo, object?[]?, object?> h) where T : class
     { var p = DispatchProxy.Create<T, Fake>(); ((Fake)(object)p).Handler = h; return p; }
 
-    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false)
+    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false, IHttpClientFactory? http = null, Func<string, CancellationToken, Task>? wordpress = null)
     {
         var backups = new List<BackupSiteRequest>();
         // Panelin PHP sitesine yazdığı handler: "üstüne kur" sonunda .php ölçümü bunu arar.
@@ -51,9 +53,9 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
             if (backupFails) throw new IOException("disk dolu");
             return Task.FromResult(new BackupRecordDto { Id = "b1", Path = Path.Combine(kok, "b1.zip"), Status = "created" });
         });
-        var service = new AppStoreService(iis, null!, null!, null!, null!, null!,
+        var service = new AppStoreService(iis, http!, null!, null!, null!, null!,
             Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = kok }),
-            NullLogger<AppStoreService>.Instance, backup);
+            NullLogger<AppStoreService>.Instance, backup) { PrepareWordPressFiles = wordpress };
         return (service, backups);
     }
 
@@ -125,20 +127,6 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     }
 
     [Fact]
-    public async Task Kurulum_dusunce_tasinan_icerik_geri_konur_site_bos_kalmaz()
-    {
-        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "ONEMLI");
-        Directory.CreateDirectory(Path.Combine(siteRoot, "uploads"));
-        File.WriteAllText(Path.Combine(siteRoot, "uploads", "a.txt"), "A");
-        var (service, _) = Kur();
-        // grav: http istemcisi yok -> kurulum, icerik tasindiktan SONRA patlar
-        await Assert.ThrowsAnyAsync<Exception>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "grav", SiteName = "s.test", CleanInstall = true }));
-        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
-        Assert.Equal("A", File.ReadAllText(Path.Combine(siteRoot, "uploads", "a.txt")));
-        Assert.Empty(Directory.GetDirectories(kok, "*yedek*", SearchOption.TopDirectoryOnly));
-    }
-
-    [Fact]
     public async Task Ustune_kur_web_config_ve_user_ini_yerinde_kalir_handler_ve_kurallar_korunur()
     {
         const string config = "<?xml version=\"1.0\"?><configuration><system.webServer><handlers><add name=\"php\" path=\"*.php\" verb=\"*\" modules=\"FastCgiModule\" scriptProcessor=\"C:\\php\\php-cgi.exe\" /></handlers><rewrite><rules><rule name=\"Waf\"><match url=\".*\" /><action type=\"None\" /></rule></rules></rewrite></system.webServer></configuration>";
@@ -181,5 +169,215 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         var failure = await Assert.ThrowsAsync<AppException>(() => failing.InstallAsync(new InstallAppTemplateRequest { TemplateId = template, SiteName = "s.test", CleanInstall = true }));
         Assert.Equal("store.backup_failed", failure.MessageKey);
         Assert.Equal("<?php echo 'benim';", File.ReadAllText(Path.Combine(siteRoot, "index.php")));
+    }
+
+    private sealed class Handler(Func<HttpResponseMessage> make) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(make());
+    }
+
+    private sealed class Http(Func<HttpResponseMessage> make) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new Handler(make));
+    }
+
+    private static byte[] AnyZip()
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, true))
+        {
+            using var writer = new StreamWriter(zip.CreateEntry("x/index.php").Open());
+            writer.Write("<?php");
+        }
+
+        return buffer.ToArray();
+    }
+
+    private void MusteriIcerigiKur()
+    {
+        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "ONEMLI");
+        Directory.CreateDirectory(Path.Combine(siteRoot, "uploads"));
+        File.WriteAllText(Path.Combine(siteRoot, "uploads", "a.txt"), "A");
+    }
+
+    private void MusteriIcerigiDokunulmamis()
+    {
+        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Equal("A", File.ReadAllText(Path.Combine(siteRoot, "uploads", "a.txt")));
+        Assert.False(Directory.Exists(Path.Combine(kok, "app-install-previous")), "yana alma klasoru hic olusmamali");
+        Assert.False(Directory.Exists(AppInstallJournal.Directory_(kok)) && Directory.GetFiles(AppInstallJournal.Directory_(kok)).Length > 0, "tasima kaydi olusmamali");
+    }
+
+    [Fact]
+    public async Task Indirme_duserse_musteri_dosyalarina_hic_dokunulmaz()
+    {
+        MusteriIcerigiKur();
+        var (service, backups) = Kur(http: new Http(() => throw new HttpRequestException("ag koptu")));
+        await Assert.ThrowsAnyAsync<Exception>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "grav", SiteName = "s.test", CleanInstall = true }));
+        MusteriIcerigiDokunulmamis();
+    }
+
+    [Fact]
+    public async Task Ozet_tutmazsa_musteri_dosyalarina_hic_dokunulmaz()
+    {
+        MusteriIcerigiKur();
+        var bytes = AnyZip();
+        var (service, _) = Kur(http: new Http(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }));
+        var error = await Assert.ThrowsAnyAsync<AppException>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "grav", SiteName = "s.test", CleanInstall = true }));
+        Assert.NotEqual("store.site_has_content", error.MessageKey);
+        MusteriIcerigiDokunulmamis();
+    }
+
+    [Fact]
+    public async Task Indirme_asamasinda_icerik_yerinde_durur_tasima_ancak_sonra_olur()
+    {
+        MusteriIcerigiKur();
+        var seenAtDownload = false;
+        var (service, _) = Kur(wordpress: (stage, _) =>
+        {
+            seenAtDownload = File.Exists(Path.Combine(siteRoot, "musteri.php")) && !Directory.Exists(Path.Combine(kok, "app-install-previous"));
+            File.WriteAllText(Path.Combine(stage, "index.php"), "<?php // WP");
+            return Task.CompletedTask;
+        });
+        var result = await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "wordpress", SiteName = "s.test", CleanInstall = true });
+        Assert.True(seenAtDownload);
+        Assert.Equal("<?php // WP", File.ReadAllText(Path.Combine(siteRoot, "index.php")));
+        Assert.StartsWith(Path.Combine(kok, "app-install-previous"), result.PreservedFolder);
+        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(result.PreservedFolder, "musteri.php")));
+        Assert.Empty(Directory.Exists(AppInstallJournal.Directory_(kok)) ? Directory.GetFiles(AppInstallJournal.Directory_(kok)) : []);
+    }
+
+    [Fact]
+    public async Task Tasimadan_sonra_kurulum_duserse_icerik_geri_konur()
+    {
+        MusteriIcerigiKur();
+        // Müşterinin PHP handler'sız kendi web.config'i: kurulum sonu .php ölçümü düşer (PHP bileşeni yok) -> geri al.
+        const string customerConfig = "<configuration><system.webServer><rewrite><rules><rule name=\"Benim\" /></rules></rewrite></system.webServer></configuration>";
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), customerConfig);
+        var (service, _) = Kur(wordpress: (stage, _) => { File.WriteAllText(Path.Combine(stage, "index.php"), "<?php // WP"); return Task.CompletedTask; });
+        await Assert.ThrowsAnyAsync<Exception>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "wordpress", SiteName = "s.test", CleanInstall = true }));
+        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Equal("A", File.ReadAllText(Path.Combine(siteRoot, "uploads", "a.txt")));
+        Assert.Equal(customerConfig, File.ReadAllText(Path.Combine(siteRoot, "web.config")));
+        Assert.False(File.Exists(Path.Combine(siteRoot, "index.php")), "kurulumun dosyalari kalmamali");
+        Assert.Empty(Directory.Exists(AppInstallJournal.Directory_(kok)) ? Directory.GetFiles(AppInstallJournal.Directory_(kok)) : []);
+    }
+
+    [Fact]
+    public void Surec_olumu_acilista_tasima_kaydindan_icerik_geri_konur()
+    {
+        MusteriIcerigiKur();
+        var sideline = Path.Combine(kok, "app-install-previous", "wwwroot_x");
+        var id = AppInstallJournal.Begin(kok, siteRoot, sideline, ["musteri.php", "uploads"]);
+        // panel taşımadan sonra öldü:
+        Directory.CreateDirectory(sideline);
+        File.Move(Path.Combine(siteRoot, "musteri.php"), Path.Combine(sideline, "musteri.php"));
+        Directory.Move(Path.Combine(siteRoot, "uploads"), Path.Combine(sideline, "uploads"));
+        File.WriteAllText(Path.Combine(siteRoot, "index.php"), "yarim kurulum"); // çakışmayan yeni kalıntı
+        var outcome = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.True(outcome.Restored);
+        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Equal("A", File.ReadAllText(Path.Combine(siteRoot, "uploads", "a.txt")));
+        Assert.Empty(Directory.GetFiles(AppInstallJournal.Directory_(kok), "*.json"));
+        Assert.NotNull(id);
+    }
+
+    [Fact]
+    public void Surec_olumunde_guvenle_geri_konamiyorsa_hicbir_sey_silinmez_ve_yol_bildirilir()
+    {
+        var sideline = Path.Combine(kok, "app-install-previous", "wwwroot_y");
+        AppInstallJournal.Begin(kok, siteRoot, sideline, ["musteri.php"]);
+        Directory.CreateDirectory(sideline);
+        File.WriteAllText(Path.Combine(sideline, "musteri.php"), "ESKI");
+        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "YENI-AYNI-AD");
+        var outcome = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.False(outcome.Restored);
+        Assert.True(outcome.NeedsAdmin);
+        Assert.Contains(sideline, outcome.Message);
+        Assert.Equal("ESKI", File.ReadAllText(Path.Combine(sideline, "musteri.php")));
+        Assert.Equal("YENI-AYNI-AD", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Single(Directory.GetFiles(AppInstallJournal.Directory_(kok), "*.json")); // kayıt durur: uyarı yeniden denenir
+    }
+
+    [Theory, InlineData("laravel"), InlineData("roundcube")]
+    public async Task Laravel_ve_Roundcube_indirme_oncesi_asamada_dusunce_icerik_tasinmamistir(string template)
+    {
+        MusteriIcerigiKur();
+        var (service, _) = Kur();
+        await Assert.ThrowsAnyAsync<Exception>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = template, SiteName = "s.test", CleanInstall = true }));
+        MusteriIcerigiDokunulmamis();
+    }
+
+    [Fact]
+    public async Task Hedef_klasorlu_dolu_kurulum_409_verir_onayla_webden_erisilemeyen_yere_yedek_alir()
+    {
+        var target = Path.Combine(Path.GetTempPath(), "adapanel-h1-target-" + Guid.NewGuid().ToString("N"), "site");
+        Directory.CreateDirectory(target);
+        try
+        {
+            File.WriteAllText(Path.Combine(target, "musteri.php"), "ONEMLI");
+            var (service, backups) = Kur();
+            var error = await Assert.ThrowsAsync<AppException>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", TargetPath = target }));
+            Assert.Equal("store.site_has_content", error.MessageKey);
+            Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(target, "musteri.php")));
+
+            var result = await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", TargetPath = target, CleanInstall = true });
+            Assert.Empty(backups); // site adı yok: servis yedeği yok, klasör zip'i var
+            Assert.StartsWith(Path.Combine(kok, "app-install-backups"), result.BackupPath);
+            using (var zip = ZipFile.OpenRead(result.BackupPath))
+            {
+                Assert.Contains(zip.Entries, entry => entry.FullName == "musteri.php");
+            }
+
+            Assert.StartsWith(Path.Combine(kok, "app-install-previous"), result.PreservedFolder);
+            Assert.False(File.Exists(Path.Combine(target, "musteri.php")));
+            Assert.True(File.Exists(Path.Combine(target, "index.php")));
+            Assert.DoesNotContain(Directory.GetFileSystemEntries(target), path => path.EndsWith(".zip"));
+        }
+        finally
+        {
+            try { Directory.Delete(Path.GetDirectoryName(target)!, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Kurulum_web_config_i_degistirse_de_handler_kural_ve_baslik_korunur_cift_eklenmez_gecerli_xml()
+    {
+        const string original = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <configuration><system.webServer>
+              <handlers><add name="AdaPanel.Php.8" path="*.php" verb="*" modules="FastCgiModule" scriptProcessor="C:\php\php-cgi.exe" /></handlers>
+              <rewrite><rules><rule name="WafBlock"><match url="evil" /><action type="AbortRequest" /></rule></rules></rewrite>
+              <httpProtocol><customHeaders><add name="X-Musteri" value="1" /></customHeaders></httpProtocol>
+              <defaultDocument><files><add value="home.php" /></files></defaultDocument>
+            </system.webServer></configuration>
+            """;
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), original);
+        File.WriteAllText(Path.Combine(siteRoot, ".user.ini"), "upload_max_filesize=64M");
+        var preserved = AppStoreService.PreservedConfigFiles.Capture(siteRoot);
+
+        // Kurulum paketi kendi web.config'ini yazdı: WAF kuralı AYNI adla zaten var, handler yok, başlık yok.
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), """
+            <?xml version="1.0" encoding="utf-8"?>
+            <configuration><system.webServer>
+              <rewrite><rules><rule name="WafBlock"><match url="evil" /><action type="AbortRequest" /></rule><rule name="Kurulum"><match url="." /><action type="None" /></rule></rules></rewrite>
+            </system.webServer></configuration>
+            """);
+        File.Delete(Path.Combine(siteRoot, ".user.ini"));
+        preserved.MergeBack(siteRoot);
+
+        var doc = System.Xml.Linq.XDocument.Load(Path.Combine(siteRoot, "web.config")); // geçerli XML
+        Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "AdaPanel.Php.8");
+        Assert.Single(doc.Descendants("rule"), e => (string?)e.Attribute("name") == "WafBlock");
+        Assert.Single(doc.Descendants("rule"), e => (string?)e.Attribute("name") == "Kurulum");
+        Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "X-Musteri");
+        Assert.Equal("upload_max_filesize=64M", File.ReadAllText(Path.Combine(siteRoot, ".user.ini")));
+        Assert.True(AppStoreService.HasPhpHandler(siteRoot));
+
+        // ikinci birleştirme çift eklemez
+        preserved.MergeBack(siteRoot);
+        doc = System.Xml.Linq.XDocument.Load(Path.Combine(siteRoot, "web.config"));
+        Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "AdaPanel.Php.8");
+        Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "X-Musteri");
     }
 }

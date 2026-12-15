@@ -249,4 +249,19 @@ public sealed class H1WebConfigPreservationTests : IDisposable
         Assert.Equal(Realistic, File.ReadAllText(orig));
         Assert.Equal(afterFirst, File.ReadAllText(last));
     }
+
+    [Fact]
+    public async Task Site_silinince_web_config_yedekleri_de_temizlenir()
+    {
+        File.WriteAllText(Config, Realistic);
+        var service = Service();
+        var request = AsRequest(await service.GetAsync("site.test"));
+        request.DirectoryBrowsingEnabled = true;
+        await service.UpdateAsync("site.test", request);
+        var backups = Directory.GetFiles(Path.Combine(root, "data"), "*.bak*", SearchOption.AllDirectories);
+        Assert.NotEmpty(backups);
+        try { await service.RemoveSiteAsync("site.test"); } catch (Exception) { /* sahte bağımlılıklar sonrasını desteklemeyebilir; temizlik ilk adımdır */ }
+        Assert.All(backups, path => Assert.False(File.Exists(path), path));
+    }
 }
+
