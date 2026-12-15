@@ -586,11 +586,17 @@ internal sealed partial class DatabaseService(
             await CleanupDatabaseStepAsync("site-link", token => siteDatabaseLinks.UnlinkAsync(engine, databaseName, token), failures);
             foreach (var owner in owners)
             {
-                await CleanupDatabaseStepAsync("user", async token =>
+                var dropped = false;
+                var userStepOk = await CleanupDatabaseStepAsync("user", async token =>
                 {
                     if (!await credentialStore.IsUserReferencedAsync(profile.EngineKey, owner.UserName, owner.Host, token))
+                    {
                         await provider.DeleteUserAsync(profile, owner.UserName, owner.Host, token);
+                        dropped = true;
+                    }
                 }, failures);
+                if (userStepOk && dropped)
+                    await CleanupDatabaseStepAsync("remote-access", token => ForgetRemoteAccessAsync(provider, profile, owner.UserName, token), failures);
             }
             // The physical DB is confirmed gone even if another cleanup step failed.
             await CleanupDatabaseStepAsync("ownership", afterDelete, failures);
@@ -617,9 +623,13 @@ internal sealed partial class DatabaseService(
         // Öksüz kimlik kaydı kalmasın (kullanıcı silinince phpMyAdmin parolası da gitmeli).
         var failures = new List<string>();
         await CleanupDatabaseStepAsync("credentials", token => credentialStore.RemoveUserAsync(profile.EngineKey, normalizedUser, allowedHost, token), failures);
+        // The account is really gone: drop its remote access record and recompute the firewall rule.
+        await CleanupDatabaseStepAsync("remote-access", token => ForgetRemoteAccessAsync(ResolveProvider(dbEngine), profile, normalizedUser, token), failures);
         if (failures.Count > 0)
-            throw new AppException("database.user_delete_cleanup_incomplete", 500, 500,
-                $"engine={profile.EngineKey}; user={normalizedUser}; cleanup={string.Join(", ", failures)}");
+            throw new AppException(
+                failures.Any(item => item.StartsWith("remote-access:", StringComparison.Ordinal))
+                    ? "database.user_delete_remote_cleanup_incomplete" : "database.user_delete_cleanup_incomplete",
+                500, 500, $"engine={profile.EngineKey}; user={normalizedUser}; cleanup={string.Join(", ", failures)}");
     }
 
     public async Task<IReadOnlyCollection<DatabaseUserLockDto>> GetUserLocksAsync(
@@ -855,6 +865,16 @@ internal sealed partial class DatabaseService(
             FilePath = sourcePath,
             Size = new FileInfo(sourcePath).Length
         };
+    }
+
+    /// <summary>Test seam: tests never touch a real Windows Firewall.</summary>
+    internal RemoteFirewall RemoteFirewall { get; init; } = new();
+
+    private Task ForgetRemoteAccessAsync(IDatabaseEngineProvider provider, DatabaseConnectionProfile profile, string userName, CancellationToken token)
+    {
+        if (provider.RemoteAccessMechanism == "none") return Task.CompletedTask;
+        var store = restoreFileStore ?? throw new InvalidOperationException("Persistent state is required to clean up remote access records.");
+        return new RemoteAccessCleanup(store, RemoteFirewall).ForgetUserAsync(provider, profile, userName, token);
     }
 
     private MySqlRestoreJournal RestoreJournal() => new(restoreFileStore ??

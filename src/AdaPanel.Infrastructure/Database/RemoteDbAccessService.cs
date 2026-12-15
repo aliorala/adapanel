@@ -43,7 +43,7 @@ internal sealed partial class RemoteDbAccessService(
     ISecretProtector secretProtector,
     JsonFileStore fileStore) : IRemoteDbAccessService
 {
-    private const string StatePath = "config/remote-db.json";
+    internal const string StatePath = "config/remote-db.json";
     private const int LegacyMariaDbPort = 3306;
 
     /// <summary>Test seam: tests never touch a real Windows Firewall.</summary>

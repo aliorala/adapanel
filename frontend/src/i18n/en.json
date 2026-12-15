@@ -3100,6 +3100,7 @@
   "database.create_cleanup_incomplete": "Database creation failed and rollback was incomplete. Check the remaining resources before retrying.",
   "database.user_create_cleanup_incomplete": "Database user creation failed and rollback was incomplete. Check the remaining account before retrying.",
   "database.user_delete_cleanup_incomplete": "The database user was deleted, but its saved credentials could not be fully removed from the panel.",
+  "database.user_delete_remote_cleanup_incomplete": "The database user was deleted, but its remote access record or firewall permission could not be fully cleaned up. Check the remote access screen; the old permission could pass to a new user created with the same name.",
   "database.delete_cleanup_incomplete": "The database was deleted, but cleanup of its related records was incomplete. Check the remaining records.",
   "panel.appStore.wpReady": "WordPress installed — you can log in right away:",
   "panel.appStore.wpAdminUrl": "Admin URL",

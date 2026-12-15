@@ -1,5 +1,6 @@
 using AdaPanel.Api.Extensions;
 using AdaPanel.Api.Security;
+using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Databases;
 using AdaPanel.Core.Interfaces;
@@ -293,7 +294,17 @@ public sealed class DatabasesController(
         [FromQuery] string host,
         CancellationToken cancellationToken)
     {
-        await databaseService.DeleteUserAsync(engine, userName, host, cancellationToken);
+        try
+        {
+            await databaseService.DeleteUserAsync(engine, userName, host, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey is "database.user_delete_cleanup_incomplete" or "database.user_delete_remote_cleanup_incomplete")
+        {
+            // The account itself is gone: the deletion must be in the audit trail even though cleanup was incomplete.
+            await WriteAuditAsync("database.user.deleted", engine, userName,
+                $"Database user for host '{host}' was removed, but cleanup was incomplete ({exception.MessageKey}): {exception.Details}");
+            throw;
+        }
         await WriteAuditAsync("database.user.deleted", engine, userName, $"Database user for host '{host}' was removed.");
         return Ok(ApiResponse<object>.Ok(new { engine, userName }, "database.user_deleted"));
     }

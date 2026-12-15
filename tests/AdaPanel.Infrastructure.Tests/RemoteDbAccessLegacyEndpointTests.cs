@@ -143,6 +143,7 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
     {
         public List<string>? Rule;
         public bool Garbage;
+        public bool FailWrites;
         public List<string> Scripts { get; } = [];
 
         public Task<CommandResult> Run(string script, CancellationToken token)
@@ -151,6 +152,8 @@ public sealed class RemoteDbAccessLegacyEndpointTests : IDisposable
             if (Garbage) return Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = "???" });
             if (script.Contains("ADAPANEL-KURAL"))
                 return Task.FromResult(new CommandResult { StandardOutput = Rule is null ? "ADAPANEL-KURAL-YOK" : "ADAPANEL-KURAL=" + string.Join(";", Rule) });
+            if (FailWrites && (script.Contains("New-NetFirewallRule") || script.Contains("Remove-NetFirewallRule")))
+                return Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "access denied" });
             if (script.Contains("New-NetFirewallRule"))
                 Rule = [.. Regex.Match(script, @"-RemoteAddress (\S+)").Groups[1].Value.Split(',')];
             else if (script.Contains("Remove-NetFirewallRule"))

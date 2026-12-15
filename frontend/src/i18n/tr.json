@@ -3100,6 +3100,7 @@
   "database.create_cleanup_incomplete": "Veritabanı oluşturulamadı ve geri alma tamamlanamadı. Yeniden denemeden önce kalan kaynakları kontrol edin.",
   "database.user_create_cleanup_incomplete": "Veritabanı kullanıcısı oluşturulamadı ve geri alma tamamlanamadı. Yeniden denemeden önce kalan hesabı kontrol edin.",
   "database.user_delete_cleanup_incomplete": "Veritabanı kullanıcısı silindi ancak paneldeki kimlik kayıtları tamamen temizlenemedi.",
+  "database.user_delete_remote_cleanup_incomplete": "Veritabanı kullanıcısı silindi ancak uzak erişim kaydı ya da güvenlik duvarı izni tamamen temizlenemedi. Uzak erişim ekranından kontrol edin; eski izin yeni açılacak aynı adlı kullanıcıya geçebilir.",
   "database.delete_cleanup_incomplete": "Veritabanı silindi ancak bağlı kayıtların temizliği tamamlanamadı. Kalan kayıtları kontrol edin.",
   "panel.appStore.wpReady": "WordPress kuruldu — hemen giriş yapabilirsin:",
   "panel.appStore.wpAdminUrl": "Yönetici adresi",
