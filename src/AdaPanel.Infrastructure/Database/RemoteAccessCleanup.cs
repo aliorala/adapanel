@@ -58,7 +58,7 @@ internal sealed class RemoteAccessCleanup(JsonFileStore store, RemoteFirewall fi
             var removedOrigins = fullRemoval
                 ? record.Origins.ToList()
                 : record.Origins.Where(origin => !remoteLeft.Contains(HostOf(origin), StringComparer.OrdinalIgnoreCase)).ToList();
-            if (removedOrigins.Count == 0)
+            if (removedOrigins.Count == 0 && !fullRemoval)
             {
                 return; // Another remote account of this name still exists; its record is still true.
             }

@@ -88,6 +88,22 @@ public sealed class DatabaseUserRemoteAccessCleanupTests : IDisposable
     }
 
     [Fact]
+    public async Task ClosedRecordWithNoOriginsIsDeletedWithTheUserAndTheWallIsUntouched()
+    {
+        var (service, provider, engine) = Setup(DbEngine.MariaDb, "mysqlHost");
+        provider.Hosts["closeduser"] = ["localhost"];
+        await Seed(engine, ("closeduser", "closed", []), ("stays", "anywhere", ["%"]));
+        firewall.Rule = ["Any"];
+        firewall.Scripts.Clear();
+        await service.DeleteUserAsync(engine, "closeduser", "localhost");
+        var state = await State();
+        Assert.False(state.Users.ContainsKey($"{engine}|closeduser"));
+        Assert.True(state.Users.ContainsKey($"{engine}|stays"));
+        Assert.Equal(["Any"], firewall.Rule);
+        Assert.DoesNotContain(firewall.Scripts, x => x.Contains("New-NetFirewallRule") || x.Contains("Set-NetFirewallRule") || x.Contains("Remove-NetFirewallRule"));
+    }
+
+    [Fact]
     public async Task LastRemoteUserRemovalRemovesTheRuleButNeverCreatesOne()
     {
         var (service, provider, engine) = Setup(DbEngine.MariaDb, "mysqlHost");
