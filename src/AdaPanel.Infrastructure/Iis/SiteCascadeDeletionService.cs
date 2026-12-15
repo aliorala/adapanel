@@ -351,6 +351,14 @@ public sealed class SiteCascadeDeletionService(
                 $"ssl:{siteName}");
         }
 
+        // 9c) ERİŞİM GÜNLÜĞÜ: günlük silinmez (geçmiş kayıt), ama IIS site numarasını (W3SVC<id>) sonradan açılan
+        //     yeni siteye verebilir; aynı klasörü kullanan yeni site eski sitenin trafiğini kendi istatistiği
+        //     sanardı. Klasör YENİDEN ADLANDIRILIR: veri durur, yeni site boş klasörle başlar.
+        if (site is not null && !result.Leftovers.Any(l => l.Kind == SiteLeftoverKinds.Site))
+        {
+            ArchiveSiteLogs(result, site.Id, siteName, (LogDirectoryResolver ?? IisLogPaths.ResolveSiteDirectory)(site.Id), DateTime.UtcNow);
+        }
+
         // 10) Dosyalar (en son; site kaldırıldıktan sonra). Uygulama kökü, fiziksel yolu
         //     da kapsıyorsa onunla birlikte gider.
         if (deleteFiles && silmePolitikasi is not null)
@@ -372,6 +380,39 @@ public sealed class SiteCascadeDeletionService(
         }
 
         return result;
+    }
+
+    /// <summary>Test için: IIS günlük klasörünü çözen işlev (varsayılan gerçek IIS ayarı).</summary>
+    internal Func<long, string>? LogDirectoryResolver { get; init; }
+
+    /// <summary>
+    /// Silinen sitenin <c>W3SVC&lt;id&gt;</c> günlük klasörünü ADLANDIRARAK kenara alır (silmez). Başarısızlık sessiz
+    /// değildir: sonuçta uyarı + kalıntı olarak görünür, çünkü yeni site o klasörü devralabilir.
+    /// </summary>
+    internal static void ArchiveSiteLogs(SiteDeletionResultDto result, long siteId, string siteName, string logDirectory, DateTime nowUtc)
+    {
+        try
+        {
+            if (!Directory.Exists(logDirectory))
+            {
+                return;
+            }
+
+            var trimmed = logDirectory.TrimEnd('\\', '/');
+            var target = $"{trimmed}.deleted-{nowUtc:yyyyMMddHHmmss}";
+            for (var attempt = 1; Directory.Exists(target); attempt++)
+            {
+                target = $"{trimmed}.deleted-{nowUtc:yyyyMMddHHmmss}-{attempt}";
+            }
+
+            Directory.Move(trimmed, target);
+            result.Warnings.Add($"Erişim günlükleri silinmedi, '{Path.GetFileName(target)}' adıyla saklandı (yeni site eski trafiği devralmasın diye).");
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            result.Warnings.Add($"Erişim günlük klasörü ayrılamadı ({exception.Message}); aynı site numarasıyla açılan yeni site eski trafiği görebilir.");
+            Kalinti(result, SiteLeftoverKinds.Other, $"logs:W3SVC{siteId}", $"günlük klasörü yeniden adlandırılamadı ({exception.Message}); site '{siteName}' silindi ama eski günlükler aynı yerde duruyor");
+        }
     }
 
     // ---- Kaynak çözümleyiciler ----
