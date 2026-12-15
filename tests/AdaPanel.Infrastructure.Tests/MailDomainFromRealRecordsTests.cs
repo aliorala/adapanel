@@ -66,6 +66,32 @@ public sealed class MailDomainFromRealRecordsTests : IDisposable
     }
 
     [Fact]
+    public async Task Punycode_ve_Unicode_ayni_alan_sayilir()
+    {
+        var kapsam = Kapsam(Site("web-site", "www.bücher.example"));
+        await kapsam.SetScopeAsync(Musteri, ["web-site"], 5, 1024);
+        var izinli = (await kapsam.GetAllowedMailDomainsAsync(Musteri)).ToArray();
+        Assert.Contains("xn--bcher-kva.example", izinli);
+        Assert.Contains("bücher.example", izinli);
+
+        var kapsam2 = Kapsam(Site("xn--bcher-kva.example", "www.bücher.example"));
+        await kapsam2.SetScopeAsync(Musteri, ["xn--bcher-kva.example"], 5, 1024);
+        Assert.Contains("xn--bcher-kva.example", await kapsam2.GetAllowedMailDomainsAsync(Musteri));   // ad bağlamayla (farklı yazımla) örtüşür
+    }
+
+    [Fact]
+    public async Task Adi_gercek_alan_olup_yalniz_alt_alana_bagli_site_alanini_yitirmez()
+    {
+        var kapsam = Kapsam(Site("alan.com", "mail.alan.com", "blog.alan.com"));
+        await kapsam.SetScopeAsync(Musteri, ["alan.com"], 5, 1024);
+        Assert.Contains("alan.com", await kapsam.GetAllowedMailDomainsAsync(Musteri));
+        // ... ama adı bağlamaların üst alanı OLMAYAN site (sahte IIS adı) yine daralır.
+        var sahte = Kapsam(Site("web-alan.com", "mail.alan.com"));
+        await sahte.SetScopeAsync(Musteri, ["web-alan.com"], 5, 1024);
+        Assert.DoesNotContain("web-alan.com", await sahte.GetAllowedMailDomainsAsync(Musteri));
+    }
+
+    [Fact]
     public async Task Ad_baglamayla_ortusuyorsa_korunur()
     {
         var kapsam = Kapsam(Site("ornek.com", "www.ornek.com"));

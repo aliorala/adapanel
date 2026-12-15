@@ -115,6 +115,30 @@ public sealed class MailRelaySecretTests
         Assert.Null(MailService.ResolveRelayPassword(guncel, koruyucu));
     }
 
+    /// <summary>Madde 31 (tur 2): aynı hedefte TLS'i zayıflatmak (doğrudan TLS'i kapatmak, geçersiz sertifikaya izin vermek) parolayı yeniden ister; güçlendirmek istemez.</summary>
+    [Theory]
+    [InlineData(true, false, false, false, false)]   // doğrudan TLS kapatıldı -> parola gider
+    [InlineData(false, false, false, true, false)]   // geçersiz sertifikaya izin -> parola gider
+    [InlineData(false, false, true, false, true)]    // doğrudan TLS açıldı -> parola kalır
+    [InlineData(false, true, false, false, true)]    // geçersiz sertifika izni kaldırıldı -> kalır
+    public void Ayni_hedefte_TLS_zayiflatma_parolayi_dusurur(bool eskiTls, bool eskiGecersiz, bool yeniTls, bool yeniGecersiz, bool parolaKalir)
+    {
+        var koruyucu = new SahteKoruyucu();
+        var ilk = MailService.MergeRelayStore(null, new SetMailRelayRequest
+        {
+            Enabled = true, Host = "smtp.saglayici.com", Port = 587, Username = "apikey", Password = Parola,
+            ImplicitTls = eskiTls, AllowInvalidCerts = eskiGecersiz
+        }, koruyucu);
+
+        var guncel = MailService.MergeRelayStore(ilk, new SetMailRelayRequest
+        {
+            Enabled = true, Host = "smtp.saglayici.com", Port = 587, Username = "apikey", Password = null,
+            ImplicitTls = yeniTls, AllowInvalidCerts = yeniGecersiz
+        }, koruyucu);
+
+        Assert.Equal(parolaKalir, MailService.ResolveRelayPassword(guncel, koruyucu) == Parola);
+    }
+
     /// <summary>Hedef değişse bile YENİ parola verildiyse o saklanır.</summary>
     [Fact]
     public void Hedef_degisince_yeni_parola_verilirse_o_saklanir()

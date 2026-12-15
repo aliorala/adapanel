@@ -244,6 +244,27 @@ public sealed class CustomerScopeService(
         }, cancellationToken);
     }
 
+    private static readonly System.Globalization.IdnMapping Idn = new();
+
+    /// <summary>Punycode (xn--) ile Unicode yazım AYNI alandır: karşılaştırma ASCII (punycode) biçiminde yapılır.</summary>
+    private static string ToAscii(string host)
+    {
+        try { return Idn.GetAscii(host); } catch (ArgumentException) { return host; }
+    }
+
+    private static string ToUnicode(string host)
+    {
+        try { return Idn.GetUnicode(host); } catch (ArgumentException) { return host; }
+    }
+
+    /// <summary>Alanı hem punycode hem Unicode biçimiyle ekler; çağıranlar hangi yazımı sorarsa eşleşir.</summary>
+    private static void AddBothForms(ISet<string> domains, string host)
+    {
+        domains.Add(host);
+        domains.Add(ToAscii(host));
+        domains.Add(ToUnicode(host));
+    }
+
     public async Task<IReadOnlyCollection<string>> GetAllowedMailDomainsAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var assigned = await GetAssignedSitesAsync(userId, cancellationToken);
@@ -275,7 +296,7 @@ public sealed class CustomerScopeService(
             // SiteDomainSelection.WebDomain ile aynıdır (ikinci bir kural yok): ad, bağlamasız (IP tabanlı) sitede ya da
             // bağlamalardan biriyle (tam/www.) örtüşüyorsa alan adıdır. Bağlamalar OKUNAMADIYSA ad korunur: "ölçülemedi"
             // "alan adı değil" demek değildir, müşteri erişimini kaybetmesin.
-            var name = siteName.Trim().TrimEnd('.').ToLowerInvariant();
+            var name = ToAscii(siteName.Trim().TrimEnd('.').ToLowerInvariant());
             var measured = false;
             var realHosts = new HashSet<string>(StringComparer.Ordinal);
             try
@@ -290,11 +311,12 @@ public sealed class CustomerScopeService(
                         continue;
                     }
 
-                    domains.Add(host);
-                    if (SiteDomainSelection.IsRealDomain(host.TrimEnd('.'))) realHosts.Add(host.TrimEnd('.'));
+                    AddBothForms(domains, host);
+                    var ascii = ToAscii(host.TrimEnd('.'));
+                    if (SiteDomainSelection.IsRealDomain(ascii)) realHosts.Add(ascii);
                     if (host.StartsWith("www.", StringComparison.Ordinal))
                     {
-                        domains.Add(host[4..]);
+                        AddBothForms(domains, host[4..]);
                     }
                 }
             }
@@ -303,9 +325,13 @@ public sealed class CustomerScopeService(
                 // Site IIS'te bulunamadıysa yalnızca adıyla devam edilir.
             }
 
-            if (!measured || realHosts.Count == 0 || realHosts.Contains(name) || realHosts.Contains("www." + name))
+            // Ad korunur: bağlamasız/okunamayan site, adı bağlamayla (tam/www.) örtüşen site VE bağlamalarının TAMAMI adın
+            // alt alanı olan site (alan.com adlı site yalnız mail.alan.com/blog.alan.com'a bağlı: o alanda posta kutusu olan
+            // müşteri erişimini yitirmesin; ad zaten oluşturmada EnsureDomainClaim'den geçti, başka kiracı iddiası yoktur).
+            if (!measured || realHosts.Count == 0 || realHosts.Contains(name) || realHosts.Contains("www." + name)
+                || realHosts.All(host => host.EndsWith("." + name, StringComparison.Ordinal)))
             {
-                domains.Add(siteName.ToLowerInvariant());
+                AddBothForms(domains, siteName.ToLowerInvariant());
             }
         }
 

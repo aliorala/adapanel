@@ -4799,7 +4799,11 @@ public sealed partial class MailService(
             && string.Equals(mevcut.Host, yeniHost, StringComparison.OrdinalIgnoreCase)
             && mevcut.Port == yeniPort
             && string.Equals(mevcut.Username, yeniKullanici, StringComparison.Ordinal)
-            && yeniKullanici.Length > 0;
+            && yeniKullanici.Length > 0
+            // TLS'i ZAYIFLATMAK da saklı parolayı açığa düşürür: doğrudan TLS'i kapatma ya da geçersiz sertifikaya izin verme
+            // yeni parola ister. TLS'i AÇMA yönündeki değişiklik parolayı korur.
+            && !(mevcut.ImplicitTls && !istek.ImplicitTls)
+            && !(!mevcut.AllowInvalidCerts && istek.AllowInvalidCerts);
 
         var korunmus = string.IsNullOrEmpty(istek.Password)
             ? (ayniHedef ? mevcut!.PasswordProtected : string.Empty)
