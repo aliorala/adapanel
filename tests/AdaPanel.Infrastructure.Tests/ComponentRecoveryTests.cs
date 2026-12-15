@@ -825,6 +825,36 @@ public sealed class ComponentRecoveryTests : IDisposable
         Assert.Equal(RuntimeState.Missing, missingAny);
     }
 
+    // ---- Tur 4: kayıtsız + yarım taşıma günlüğü silinmez ----
+    [Fact]
+    public async Task Without_a_record_a_locked_undo_keeps_the_journal_and_previous_folder_and_a_later_start_recovers()
+    {
+        DieAfterSwap();
+        FileStream held = new(Path.Combine(Install, "bin", "redis-server.exe"), FileMode.Open, FileAccess.Read, FileShare.None);
+        try { await Worker(out _).RecoverAsync(default, repair: (_, _, _) => Task.CompletedTask, runtime: new FakeRuntime()); }
+        finally { held.Dispose(); }
+
+        Assert.Single(Directory.GetFiles(SwapJournals, "*.json"));
+        Assert.True(Directory.Exists(ComponentSwap.PreviousPathFor(Install)));
+
+        await Worker(out _).RecoverAsync(default, repair: (_, _, _) => Task.CompletedTask, runtime: new FakeRuntime());
+
+        Assert.Equal("OLD binary", File.ReadAllText(Path.Combine(Install, "bin", "redis-server.exe")));
+        Assert.False(Directory.Exists(ComponentSwap.PreviousPathFor(Install)));
+    }
+
+    [Fact]
+    public async Task Without_a_record_a_service_stop_over_30_seconds_keeps_the_journal_and_previous_folder()
+    {
+        DieAfterSwap();
+
+        await Worker(out _).RecoverAsync(default, repair: (_, _, _) => Task.CompletedTask,
+            runtime: new FakeRuntime { OnStop = (_, _) => throw new AppException("software.process_failed") });
+
+        Assert.Single(Directory.GetFiles(SwapJournals, "*.json"));
+        Assert.True(Directory.Exists(ComponentSwap.PreviousPathFor(Install)));
+    }
+
     // ---- Küçük: veri silme yanıtı ----
     [Fact]
     public async Task The_response_does_not_claim_the_data_was_deleted_when_it_is_still_on_disk()
