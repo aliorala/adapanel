@@ -613,6 +613,7 @@ public sealed class SubscriptionBackupScheduleService(
             RemoteUserName = kayit.RemoteUserName,
             RemoteRegion = kayit.RemoteRegion,
             RemotePasswordSet = !string.IsNullOrWhiteSpace(kayit.RemotePasswordProtected),
+            RemoteSingleObject = BackupRemoteAddress.IsSingleObject(kayit.TargetType, kayit.RemoteUrl, kayit.RemoteUserName),
             LastRunUtc = kayit.LastRunUtc,
             LastStatus = kayit.LastStatus,
             LastDetails = kayit.LastDetails,

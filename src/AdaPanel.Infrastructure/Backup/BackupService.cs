@@ -4273,6 +4273,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             return $"Bu hedef turunun uzak kopyasi silinemiyor: {record.TargetType}";
         }
 
+        // Aynı uzak adrese SONRADAN başka bir yedek yazıldıysa (tek nesne adresi) o nesne artık
+        // BU kaydın değil: silmek, daha yeni yedeğin TEK uzak kopyasını yok ederdi.
+        var index = await fileStore.ReadAsync(IndexPath, Array.Empty<BackupRecordDto>(), cancellationToken);
+        if (index.Any(other => other.Id != record.Id && other.CreatedAtUtc > record.CreatedAtUtc
+            && SameRemoteObject(other, record)))
+        {
+            return null;
+        }
+
         if (remote is null)
         {
             // Kayıtlı bir uzak hedef yok (kullanıcı yerele döndü ya da hiç kurmadı): kimlik
@@ -4899,9 +4908,41 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         await fileStore.UpdateAsync(
             IndexPath,
             Array.Empty<BackupRecordDto>(),
-            existing => existing.Append(record).ToArray(),
+            existing =>
+            {
+                // TEK NESNE ADRESİ ÜSTÜNE YAZILDI: aynı uzak adrese yazılmış önceki kayıtların uzak
+                // kopyası artık YOK (yerini bu yedek aldı). "Var" göstermek, felaket anında
+                // olmayan bir off-site kopyaya güvenmek demekti.
+                if (!string.IsNullOrWhiteSpace(record.RemoteUri))
+                {
+                    var now = DateTime.UtcNow;
+                    foreach (var previous in existing.Where(item => item.Id != record.Id
+                        && SameRemoteObject(item, record)))
+                    {
+                        previous.RemoteState = BackupPresence.Missing;
+                        previous.RemoteMissing = true;
+                        previous.RemoteVerifiedUtc = now;
+                        if (!previous.Warnings.Any(warning => warning.MessageKey == "backup.remote_overwritten"))
+                        {
+                            previous.Warnings.Add(new BackupRestoreWarningDto
+                            {
+                                MessageKey = "backup.remote_overwritten",
+                                Target = previous.TargetType,
+                                Detail = $"overwritten_by={record.Name}"
+                            });
+                        }
+                    }
+                }
+
+                return existing.Append(record).ToArray();
+            },
             cancellationToken);
     }
+
+    private static bool SameRemoteObject(BackupRecordDto left, BackupRecordDto right) =>
+        !string.IsNullOrWhiteSpace(left.RemoteUri)
+        && string.Equals(left.TargetType, right.TargetType, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.RemoteUri.Trim(), right.RemoteUri.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private async Task UpsertRecordAsync(BackupRecordDto record, CancellationToken cancellationToken)
     {
@@ -5023,6 +5064,26 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
             if (string.IsNullOrWhiteSpace(record.RemoteUri))
             {
+                continue;
+            }
+
+            // ÜSTÜNE YAZILMIŞ KAYIT: aynı uzak adrese sonradan başka bir yedek yazıldıysa (tek nesne
+            // adresi) bu kaydın kendi uzak kopyası artık YOKTUR; adreste duran nesne yeni yedeğindir.
+            // Yoklama "var" derdi ve eski kayıt yeniden "uzak kopya var" damgasını alırdı.
+            if (records.Any(other => other.Id != record.Id && other.CreatedAtUtc > record.CreatedAtUtc
+                && SameRemoteObject(other, record)))
+            {
+                uzakDurum[record.Id] = BackupPresence.Missing;
+                sonuc.MissingRemote++;
+                sonuc.Issues.Add(new BackupVerificationIssueDto
+                {
+                    BackupId = record.Id,
+                    Name = record.Name,
+                    Source = record.Source,
+                    TargetType = record.TargetType,
+                    MessageKey = "backup.verify.missing_remote",
+                    Detail = "remote_object=overwritten_by_newer_backup"
+                });
                 continue;
             }
 
@@ -5272,20 +5333,57 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             // olsaydı yasak hedefe zaten yazılmış olurdu ve "reddedildi" yanıtı yalan olurdu.
             await EnsureRemoteTargetAllowedAsync(target, cancellationToken);
 
-            // TEST DE GERÇEK YEDEĞİN YOLUNU KULLANIR: <taban>/<gün>/connection-test/<sabit ad>.
+            var remoteOptions = new BackupPruneRemoteOptions
+            {
+                RemoteUrl = request.RemoteUrl,
+                UserName = target.UserName,
+                Password = target.Password,
+                Region = target.Region
+            };
+
+            // TEST YEDEĞİN ADINA ASLA YAZMAZ.
             //
-            // Neden gün klasörü açılıyor: gecelik yedeğin uzak hedefe inememesinin en olası sebebi
-            // artık "yazma izni yok" değil, "ALT DİZİN AÇILAMIYOR"dur (FTP'de MKD, WebDAV'da MKCOL
-            // izni ayrıdır; chroot'lu hesaplarda sık kapalıdır). Testi tabana düz bir dosya atarak
-            // yapmak, bu kurulumlarda "bağlantı tamam" deyip geceleri sessizce başarısız olmak
-            // demekti — kullanıcının kontrol düğmesine güvenip yanılmasının tam tarifi.
-            //
-            // Kategori BİLEREK "connection-test": gerçek kategori klasörlerini kirletmez, insan
-            // baktığında ne olduğunu anlar. Dosya adı sabittir → her test öncekinin üzerine yazar,
-            // hedefte birikme olmaz.
+            // ÖLÇÜLEN HATA: http ve presigned S3 hedefinde (ve ".../yedek.zip" gibi tek dosyaya
+            // sabitlenmiş adreste) test, uzaktaki TEK yedek nesnesinin üstüne test metnini yazıyordu;
+            // yedek bozuluyordu. Adres tek nesneyi gösteriyorsa ayrı ad üretilemez: YAZMA
+            // DENENMEZ, ölçülebilen (erişim/okuma) ölçülür ve sonuç "yazma denenmedi" der.
+            if (target.Uri is not null && BackupRemoteAddress.IsSingleObject(target.Type, target.Uri, target.UserName))
+            {
+                return await MeasureWithoutWritingAsync(target, remoteOptions, cancellationToken);
+            }
+
+            // Adres klasör/yer tutuculu: her test AYRI, tek kullanımlık bir ad kullanır ve sonra
+            // SİLİNİR. Gün klasörü açılır (gecelik yedeğin en olası arızası "alt dizin açılamıyor"
+            // olduğundan test de aynı yolu izler); kategori BİLEREK "connection-test": gerçek
+            // kategori klasörlerini kirletmez.
+            var testName = $"adapanel-connection-test-{Guid.NewGuid():N}.txt";
             var testPlacement = BackupLayout.RemoteOnly("connection-test", DateTime.Now);
-            await UploadToRemoteAsync(tempFile, "adapanel-connection-test.txt", target, testPlacement, cancellationToken);
-            return new BackupRemoteTestResultDto { Success = true, Message = "backup.remote_test.ok" };
+            var uploaded = await UploadToRemoteAsync(tempFile, testName, target, testPlacement, cancellationToken);
+
+            string? cleanupFailure = null;
+            try
+            {
+                cleanupFailure = await TryDeleteRemoteBackupAsync(
+                    new BackupRecordDto { RemoteUri = uploaded, TargetType = target.Type }, remoteOptions, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                cleanupFailure = exception.Message;
+            }
+
+            // Yazma çalıştı ama test dosyası silinemedi: BAŞARI DİYE SESSİZ GEÇİLMEZ.
+            return cleanupFailure is null
+                ? new BackupRemoteTestResultDto { Success = true, Message = "backup.remote_test.ok" }
+                : new BackupRemoteTestResultDto
+                {
+                    Success = true,
+                    Message = "backup.remote_test.ok_cleanup_failed",
+                    Details = $"test_file={testName}; cleanup=failed; reason={cleanupFailure}"
+                };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -5313,6 +5411,63 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 // geçici dosya temizliği best-effort
             }
         }
+    }
+
+    /// <summary>
+    /// Tek nesne adresinde YAZMADAN ölçer: presigned S3/http'de ana makineye erişimi, diğerlerinde
+    /// (sabitlenmiş dosya adresi) okuma yoklamasını. Başarılı olsa bile mesaj "yazma denenmedi" der.
+    /// </summary>
+    private async Task<BackupRemoteTestResultDto> MeasureWithoutWritingAsync(
+        BackupTarget target, BackupPruneRemoteOptions remote, CancellationToken cancellationToken)
+    {
+        const string suffix = "write=not_attempted; reason=single_object_address";
+        if (target.Type is "http" or "s3")
+        {
+            try
+            {
+                var client = CreateRemoteHttpClient();
+                using var head = new HttpRequestMessage(HttpMethod.Head, target.Uri);
+                using var response = await client.SendAsync(head, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                // Her HTTP yanıtı "sunucuya ulaşıldı" demektir; imzalı PUT adresine HEAD 403 alabilir.
+                return new BackupRemoteTestResultDto
+                {
+                    Success = true,
+                    Message = "backup.remote_test.write_not_attempted",
+                    Details = $"reachable=true; status={(int)response.StatusCode}; {suffix}"
+                };
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                return new BackupRemoteTestResultDto
+                {
+                    Success = false,
+                    Message = "backup.remote_test.failed",
+                    Details = $"reachable=false; reason={exception.Message}; {suffix}"
+                };
+            }
+        }
+
+        var probe = new BackupRecordDto
+        {
+            RemoteUri = SanitizeUri(target.Uri!),
+            TargetType = target.Type
+        };
+        var (presence, detail) = await ProbeRemoteAsync(probe, remote, cancellationToken);
+        return presence == RemotePresence.Unreachable
+            ? new BackupRemoteTestResultDto
+            {
+                Success = false, Message = "backup.remote_test.failed", Details = $"{detail}; {suffix}"
+            }
+            : new BackupRemoteTestResultDto
+            {
+                Success = true,
+                Message = "backup.remote_test.write_not_attempted",
+                Details = $"read={presence.ToString().ToLowerInvariant()}; {suffix}"
+            };
     }
 
     /// <summary>
@@ -5415,8 +5570,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 // kılar (imza tam yolu kapsar) ve "/upload" gibi bir uç noktayı 404'e düşürür —
                 // yani ÇALIŞAN kurulumları bozardı. Klasör düzeni bu iki hedefte hedefin
                 // sözleşmesi gereği YOKTUR; adres neyi gösteriyorsa yedek oraya gider.
-                await UploadHttpPutAsync(localPath, target.Uri, target, cancellationToken);
-                return SanitizeUri(target.Uri);
+                //
+                // İSTİSNA (yalnız http): adreste {file} yer tutucusu varsa ya da adres bir KLASÖR
+                // ("/" ile biter) ise her yedek KENDİ adıyla yazılır (bkz. BackupRemoteAddress).
+                // Anahtarsız (presigned) S3 hiçbir koşulda ad üretemez: imza tek nesneye atılmıştır.
+                var httpUri = target.Type == "http"
+                    ? BackupRemoteAddress.ResolveHttpObject(target.Uri, fileName)
+                    : target.Uri;
+                await UploadHttpPutAsync(localPath, httpUri, target, cancellationToken);
+                return SanitizeUri(httpUri);
             }
         }
         catch (AppException)
@@ -5870,7 +6032,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// her ad değil. Üretilen adlar: <c>…zip</c> (BackupService'teki dört ad üretimi) ve
     /// şifreliyse <c>…zip.enc</c> (<see cref="BackupArchiveCipher.EncryptedExtension"/>).
     /// </remarks>
-    private static bool IsPinnedArchiveTarget(string lastSegment)
+    internal static bool IsPinnedArchiveTarget(string lastSegment)
         => lastSegment.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
             || lastSegment.EndsWith(".zip" + BackupArchiveCipher.EncryptedExtension, StringComparison.OrdinalIgnoreCase);
 

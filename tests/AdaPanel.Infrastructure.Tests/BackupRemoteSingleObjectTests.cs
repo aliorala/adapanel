@@ -1,0 +1,154 @@
+using System.Net;
+using AdaPanel.Core.Dtos.Backup;
+using AdaPanel.Infrastructure.Backup;
+using Xunit;
+
+namespace AdaPanel.Infrastructure.Tests;
+
+/// <summary>
+/// H1 madde 3 ve 4: tek nesne adresinde yedekler birbirinin üstüne yazılır ve bu SÖYLENİR; ayrı ad
+/// mümkünse her yedek kendi adıyla gider; "bağlantıyı test et" yedeğin adına ASLA yazmaz.
+/// </summary>
+public sealed class BackupRemoteSingleObjectTests
+{
+    [Theory]
+    [InlineData("http", "https://depo.example.test/yukle/{file}", "", false)]
+    [InlineData("http", "https://depo.example.test/yukle/", "", false)]
+    [InlineData("http", "https://depo.example.test/yukle/yedek", "", true)]
+    [InlineData("http", "https://depo.example.test/yukle/yedek.zip", "", true)]
+    [InlineData("s3", "https://kova.s3.example.test/yedek.zip?X-Amz-Signature=abc", "", true)]
+    [InlineData("s3", "https://s3.example.test/kova/yedekler", "ANAHTAR", false)]
+    [InlineData("s3", "https://s3.example.test/kova/yedek.zip", "ANAHTAR", true)]
+    [InlineData("webdav", "https://dav.example.test/yedekler", "u", false)]
+    [InlineData("webdav", "https://dav.example.test/yedekler/tek.zip", "u", true)]
+    [InlineData("ftp", "ftp://ftp.example.test/yedekler", "u", false)]
+    public void SingleObjectRule_FollowsTheAddress(string type, string url, string user, bool expected) =>
+        Assert.Equal(expected, BackupRemoteAddress.IsSingleObject(type, url, user));
+
+    [Theory]
+    [InlineData("https://depo.example.test/yukle/{file}")]
+    [InlineData("https://depo.example.test/yukle/")]
+    public async Task Http_target_with_placeholder_or_folder_writes_every_backup_under_its_own_name(string url)
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+
+        var first = await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+        var second = await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+
+        var puts = bulut.Istekler.Where(item => item.Method == "PUT").Select(item => item.Url).ToArray();
+        Assert.Equal(2, puts.Length);
+        Assert.NotEqual(puts[0], puts[1]);
+        Assert.Contains(Uri.EscapeDataString(first.Name), puts[0], StringComparison.Ordinal);
+        Assert.Contains(Uri.EscapeDataString(second.Name), puts[1], StringComparison.Ordinal);
+        Assert.NotEqual(first.RemoteUri, second.RemoteUri);
+        var records = await servis.GetBackupsAsync(alan.Iptal);
+        Assert.All(records, record => Assert.NotEqual(BackupPresence.Missing, record.RemoteState));
+    }
+
+    [Theory]
+    [InlineData("http", "https://depo.example.test/yukle/yedek", "")]
+    [InlineData("s3", "https://kova.s3.example.test/yedek.zip?X-Amz-Signature=abc", "")]
+    public async Task SingleObject_second_backup_overwrites_and_the_first_record_no_longer_claims_a_remote_copy(
+        string type, string url, string user)
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+
+        var first = await servis.BackupSiteAsync(Istek(type, url, user), alan.Iptal);
+        var second = await servis.BackupSiteAsync(Istek(type, url, user), alan.Iptal);
+
+        Assert.Equal(first.RemoteUri, second.RemoteUri);
+        var records = (await servis.GetBackupsAsync(alan.Iptal)).ToDictionary(record => record.Id);
+        Assert.Equal(BackupPresence.Missing, records[first.Id].RemoteState);
+        Assert.True(records[first.Id].RemoteMissing);
+        Assert.Contains(records[first.Id].Warnings, warning => warning.MessageKey == "backup.remote_overwritten");
+        Assert.NotEqual(BackupPresence.Missing, records[second.Id].RemoteState);
+    }
+
+    [Fact]
+    public async Task Deleting_the_overwritten_record_never_deletes_the_newer_backups_remote_object()
+    {
+        using var alan = new BulutAlani();
+        var url = "https://depo.example.test/yukle/yedek";
+        await alan.UzakHedefiYazAsync("http", url, "", "");
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+        var first = await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+        await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+
+        await servis.DeleteBackupAsync(first.Id, alan.Iptal);
+
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method == "DELETE");
+    }
+
+    [Theory]
+    [InlineData("http", "https://depo.example.test/yukle/yedek", "")]
+    [InlineData("s3", "https://kova.s3.example.test/yedek.zip?X-Amz-Signature=abc", "")]
+    [InlineData("webdav", "https://dav.example.test/yedekler/tek.zip", "u")]
+    public async Task Connection_test_never_writes_to_a_single_object_address(string type, string url, string user)
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut { VarsayilanDurum = HttpStatusCode.Forbidden };
+
+        var result = await alan.ServisKur(bulut).TestRemoteTargetAsync(new BackupRemoteTestRequest
+        {
+            TargetType = type, RemoteUrl = url, RemoteUserName = user, RemotePassword = "p"
+        }, alan.Iptal);
+
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method is "PUT" or "POST" or "DELETE");
+        Assert.NotEqual("backup.remote_test.ok", result.Message);
+        Assert.Contains("write=not_attempted", result.Details, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("http", "https://depo.example.test/yukle/", "")]
+    [InlineData("webdav", "https://dav.example.test/yedekler", "u")]
+    [InlineData("s3", "https://s3.example.test/kova/yedekler", "ANAHTAR")]
+    public async Task Connection_test_uses_a_unique_name_and_deletes_it_afterwards(string type, string url, string user)
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut { VarsayilanDurum = HttpStatusCode.OK };
+
+        var result = await alan.ServisKur(bulut).TestRemoteTargetAsync(new BackupRemoteTestRequest
+        {
+            TargetType = type, RemoteUrl = url, RemoteUserName = user, RemotePassword = "gizli-anahtar-1234567890"
+        }, alan.Iptal);
+
+        Assert.True(result.Success, result.Details);
+        Assert.Equal("backup.remote_test.ok", result.Message);
+        var put = Assert.Single(bulut.Istekler, item => item.Method == "PUT");
+        var delete = Assert.Single(bulut.Istekler, item => item.Method == "DELETE");
+        Assert.Equal(put.Url, delete.Url);
+        Assert.Contains("adapanel-connection-test-", put.Url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Connection_test_reports_a_left_over_test_file_instead_of_plain_success()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut().Yanit("DELETE", "adapanel-connection-test-", HttpStatusCode.Forbidden);
+
+        var result = await alan.ServisKur(bulut).TestRemoteTargetAsync(new BackupRemoteTestRequest
+        {
+            TargetType = "webdav", RemoteUrl = "https://dav.example.test/yedekler", RemoteUserName = "u", RemotePassword = "p"
+        }, alan.Iptal);
+
+        Assert.True(result.Success);
+        Assert.Equal("backup.remote_test.ok_cleanup_failed", result.Message);
+        Assert.Contains("cleanup=failed", result.Details, StringComparison.Ordinal);
+    }
+
+    private static BackupSiteRequest Istek(string type, string url, string user = "") => new()
+    {
+        SiteName = BulutAlani.Site,
+        IncludeFiles = true,
+        IncludeConfig = false,
+        TargetType = type,
+        RemoteUrl = url,
+        RemoteUserName = user,
+        RemotePassword = "p"
+    };
+}

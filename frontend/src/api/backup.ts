@@ -517,6 +517,8 @@ export type SubscriptionBackupSchedule = {
   remoteRegion: string;
   /** Parolanın KENDİSİ asla dönmez; yalnız kayıtlı olup olmadığı bilinir. */
   remotePasswordSet: boolean;
+  /** Kayıtlı uzak adres tek nesneyi gösteriyor: her yedek aynı adrese yazılır, uzakta yalnız son yedek kalır. */
+  remoteSingleObject?: boolean;
   lastRunUtc: string | null;
   /** "" | "completed" | "completed_with_errors" | "failed". */
   lastStatus: string;

@@ -140,8 +140,11 @@ public sealed class BackupCloudTargetTests
         }, alan.Iptal);
         Assert.True(sonuc.Success);
 
-        // Kucuk dosya (baglanti testi) TEK istekle gitti: esik gercekten calisiyor.
-        Assert.Equal(["POST https://content.dropboxapi.com/2/files/upload"], bulut.Ozetler);
+        // Kucuk dosya (baglanti testi) TEK istekle gitti (oturumlu degil): esik gercekten calisiyor;
+        // ardindan tek kullanimlik test dosyasi silindi (H1 madde 4).
+        Assert.Equal(
+            ["POST https://content.dropboxapi.com/2/files/upload", "POST https://api.dropboxapi.com/2/files/delete_v2"],
+            bulut.Ozetler);
     }
 
     [Fact]
@@ -379,11 +382,13 @@ public sealed class BackupCloudTargetTests
         Assert.True(sonuc.Success, sonuc.Details);
 
         var gun = DateTime.Now.ToString("yyyy-MM-dd");
-        var istek = Assert.Single(bulut.Istekler);
+        // Yukleme + tek kullanimlik test dosyasinin silinmesi (H1 madde 4): test yedegin adina yazmaz.
+        var istek = bulut.Istekler.First();
         var izlenenYol = istek.DropboxArg ?? istek.Url;
 
         // Test TABANA duz dosya atmaz: gecelik yedegin gidecegi gun/kategori yolunu dener.
-        Assert.Contains($"/{gun}/connection-test/adapanel-connection-test.txt", izlenenYol, StringComparison.Ordinal);
+        Assert.Contains($"/{gun}/connection-test/adapanel-connection-test-", izlenenYol, StringComparison.Ordinal);
+        Assert.Equal(2, bulut.Istekler.Count);
     }
 
     [Theory]

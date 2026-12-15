@@ -1219,6 +1219,9 @@
               <span class="field-label">{{ t("panel.backup.remoteRegion") }}</span>
               <input v-model="scheduleForm.remoteRegion" placeholder="eu-central-1" />
             </label>
+            <p v-if="scheduleForm.remoteSingleObject" class="notice warn" role="alert">
+              {{ t("panel.backup.remoteSingleObjectWarning") }}
+            </p>
           </template>
         </div>
         </fieldset>
@@ -1941,6 +1944,7 @@ type ScheduleFormState = {
   planName: string;
   maxBackupsPerDay: number;
   remotePasswordSet: boolean;
+  remoteSingleObject: boolean;
   enabled: boolean;
   /** Ortak program biçimi; alanlar BackupScheduleFields ile düzenlenir. */
   plan: BackupSchedulePlan;
@@ -3025,6 +3029,7 @@ function applyScheduleToForm(dto: SubscriptionBackupSchedule) {
     planName: dto.planName,
     maxBackupsPerDay: dto.maxBackupsPerDay,
     remotePasswordSet: dto.remotePasswordSet,
+    remoteSingleObject: dto.remoteSingleObject === true,
     enabled: dto.enabled,
     // KOTAYA ÇEKİLMİŞ değer: formu istenen değerle doldurmak, kabul edilmemiş bir sıklığı
     // kayıtlı göstermek olurdu.
