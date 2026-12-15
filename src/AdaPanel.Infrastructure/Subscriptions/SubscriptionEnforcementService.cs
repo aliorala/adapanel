@@ -41,13 +41,39 @@ public sealed class SubscriptionEnforcementService(
         ?? new SubscriptionResourceSuspender(
             customerScopes, iisSiteService, Microsoft.Extensions.Logging.Abstractions.NullLogger<SubscriptionResourceSuspender>.Instance);
 
+    /// <summary>Kullanım ekranı trafik ölçümü için süreç geneli kısa önbellek (tek uçuş).</summary>
+    internal static class UsageTrafficCache
+    {
+        internal static TimeSpan Ttl = TimeSpan.FromSeconds(60);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTime ExpiresUtc, string Key, Lazy<Task<(long, bool)>> Value)> Entries = new();
+
+        public static async Task<(long Bytes, bool Measured)> GetAsync(
+            Guid userId, object source, IReadOnlyCollection<string> sites, Func<Task<(long Bytes, bool Measured)>> measure, CancellationToken cancellationToken)
+        {
+            var key = string.Join('|', sites.OrderBy(site => site, StringComparer.OrdinalIgnoreCase)) + "@" + DateTime.UtcNow.ToString("yyyy-MM-dd") + "#" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(source);
+            var now = DateTime.UtcNow;
+            var entry = Entries.AddOrUpdate(
+                userId,
+                _ => (now + Ttl, key, new Lazy<Task<(long, bool)>>(() => measure())),
+                (_, existing) => existing.ExpiresUtc > now && existing.Key == key
+                    ? existing
+                    : (now + Ttl, key, new Lazy<Task<(long, bool)>>(() => measure())));
+            return await entry.Value.Value.WaitAsync(cancellationToken);
+        }
+
+        internal static void Clear() => Entries.Clear();
+    }
+
     /// <inheritdoc />
     public async Task<SubscriptionUsageDto> GetUsageAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var scope = await customerScopes.GetScopeAsync(userId, cancellationToken);
         var kullanici = await dbContext.Users.FirstOrDefaultAsync(item => item.Id == userId, cancellationToken);
 
-        var (bayt, olculebildi) = await TrafikOlcAsync(scope.Sites, cancellationToken);
+        // Kullanım EKRANI için ölçüm: kısa önbellek + tek uçuş (aynı abonelik için eşzamanlı/ardışık açılışlar
+        // bütün ayın günlüğünü yeniden okutmasın). Zorlama (EnforceAllAsync) önbellek KULLANMAZ.
+        var (bayt, olculebildi) = await UsageTrafficCache.GetAsync(
+            userId, webStatistics, scope.Sites, () => TrafikOlcAsync(scope.Sites, CancellationToken.None), cancellationToken);
 
         // DİSK DE TRAFİK GİBİ: sayının yanında "ölçülebildi mi" de taşınır. Bu ekran müşterinin
         // kotasına ne kadar kaldığını okuduğu yerdir; kesilmiş bir ölçümü tam değer gibi yazmak,

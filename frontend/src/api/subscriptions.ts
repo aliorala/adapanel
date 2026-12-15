@@ -49,6 +49,20 @@ export async function getMySubscription() {
   return response.data.data;
 }
 
+/** Yalnız askı/süre durumu (kayıttan): periyodik tazeleme için hafif uç, günlük okutmaz. */
+export type SubscriptionStatus = {
+  isSuspended: boolean;
+  suspendReason: string | null;
+  suspendedAtUtc: string | null;
+  expiresAtUtc: string | null;
+  isExpired: boolean;
+};
+
+export async function getMySubscriptionStatus() {
+  const response = await apiClient.get<ApiEnvelope<SubscriptionStatus>>("/subscriptions/me/status");
+  return response.data.data;
+}
+
 export async function getSubscription(userId: string) {
   const response = await apiClient.get<ApiEnvelope<SubscriptionUsage>>(`/subscriptions/${encodeURIComponent(userId)}`);
   return response.data.data;

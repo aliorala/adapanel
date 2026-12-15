@@ -246,6 +246,36 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         Assert.True(kapsam.Askida);
     }
 
+    [Fact]
+    public async Task Kullanim_ekrani_trafik_olcumunu_KISA_ONBELLEKTEN_okur_gunluk_her_acilista_okunmaz()
+    {
+        var sayac = new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true });
+        var servis = new SubscriptionEnforcementService(
+            new SahteAbonelik(trafikGb: 2), sayac, new SahteSiteKontrol(), new RecordingAuditService(), dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+        await Task.WhenAll(servis.GetUsageAsync(Musteri), servis.GetUsageAsync(Musteri), servis.GetUsageAsync(Musteri));
+        await servis.GetUsageAsync(Musteri);
+
+        Assert.Equal(1, sayac.Cagri);
+    }
+
+    private sealed class SayanTrafikIstatistik(SiteTrafficDto trafik) : IWebStatisticsService
+    {
+        private int cagri;
+        public int Cagri => cagri;
+
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref cagri);
+            await Task.Delay(30, cancellationToken);
+            return trafik;
+        }
+    }
+
     private sealed class SahteTrafikIstatistik(SiteTrafficDto trafik) : IWebStatisticsService
     {
         public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)

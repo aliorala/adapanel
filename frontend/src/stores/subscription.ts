@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 
 import { getSessionEpoch, setReadOnlyMode } from "../api/client";
-import { getMySubscription, type SubscriptionUsage } from "../api/subscriptions";
+import { getMySubscription, getMySubscriptionStatus, type SubscriptionUsage } from "../api/subscriptions";
 
 /**
  * Oturum açan kiracının kendi aboneliği — ASKI DURUMUNUN TEK KAYNAĞI.
@@ -66,9 +66,27 @@ export const useSubscriptionStore = defineStore("subscription", {
       const epoch = getSessionEpoch();
       refreshing = true;
       try {
-        const usage = await getMySubscription();
+        // HAFİF uç: yalnız askı/süre durumu. Tam kullanım (trafik günlüğü, disk) burada ÖLÇÜLMEZ.
+        const status = await getMySubscriptionStatus();
         if (epoch !== getSessionEpoch()) return;
-        this.usage = usage;
+        if (this.usage) {
+          this.usage = {
+            ...this.usage,
+            isSuspended: status.isSuspended,
+            suspendReason: status.suspendReason ?? "",
+            suspendedAtUtc: status.suspendedAtUtc,
+            expiresAtUtc: status.expiresAtUtc,
+            isExpired: status.isExpired
+          } as SubscriptionUsage;
+        } else {
+          this.usage = {
+            isSuspended: status.isSuspended,
+            suspendReason: status.suspendReason ?? "",
+            suspendedAtUtc: status.suspendedAtUtc,
+            expiresAtUtc: status.expiresAtUtc,
+            isExpired: status.isExpired
+          } as SubscriptionUsage;
+        }
         this.loaded = true;
         this.applyReadOnly();
       } catch {

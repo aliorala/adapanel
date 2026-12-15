@@ -2,12 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 
 const getMySubscription = vi.fn();
-vi.mock("../api/subscriptions", () => ({ getMySubscription: (...args: unknown[]) => getMySubscription(...args) }));
+const getMySubscriptionStatus = vi.fn();
+vi.mock("../api/subscriptions", () => ({
+  getMySubscription: (...args: unknown[]) => getMySubscription(...args),
+  getMySubscriptionStatus: (...args: unknown[]) => getMySubscriptionStatus(...args)
+}));
 
 import { isReadOnlyMode } from "../api/client";
 import { SUBSCRIPTION_REFRESH_MS, useSubscriptionStore } from "./subscription";
 
 const usage = (isSuspended: boolean) => ({ isSuspended, suspendReason: "manual" });
+const status = (isSuspended: boolean) => ({ isSuspended, suspendReason: "manual", suspendedAtUtc: null, expiresAtUtc: null, isExpired: false });
 
 /**
  * Madde 20: askı kaldırılınca/konunca müşteri ekranı sayfa yenilenmeden yetişir.
@@ -20,6 +25,7 @@ describe("subscription store auto refresh", () => {
     vi.stubGlobal("window", new EventTarget());
     setActivePinia(createPinia());
     getMySubscription.mockReset();
+    getMySubscriptionStatus.mockReset();
   });
   afterEach(() => {
     useSubscriptionStore().reset();
@@ -35,15 +41,18 @@ describe("subscription store auto refresh", () => {
     expect(store.isSuspended).toBe(true);
     expect(isReadOnlyMode()).toBe(true);
 
-    getMySubscription.mockResolvedValueOnce(usage(false));
+    getMySubscriptionStatus.mockResolvedValueOnce(status(false));
     await vi.advanceTimersByTimeAsync(SUBSCRIPTION_REFRESH_MS);
     expect(store.isSuspended).toBe(false);
     expect(isReadOnlyMode()).toBe(false);
 
-    getMySubscription.mockResolvedValueOnce(usage(true));
+    getMySubscriptionStatus.mockResolvedValueOnce(status(true));
     await vi.advanceTimersByTimeAsync(SUBSCRIPTION_REFRESH_MS);
     expect(store.isSuspended).toBe(true);
     expect(isReadOnlyMode()).toBe(true);
+    // Tazeleme AĞIR kullanım ucunu (trafik günlüğü + disk) bir daha çağırmaz: yalnız ilk yükleme çağırdı.
+    expect(getMySubscription).toHaveBeenCalledTimes(1);
+    expect(getMySubscriptionStatus).toHaveBeenCalledTimes(2);
   });
 
   it("okuma başarısız olursa son bilinen durum korunur", async () => {
@@ -52,7 +61,7 @@ describe("subscription store auto refresh", () => {
     await store.fetchMine();
     store.startAutoRefresh();
 
-    getMySubscription.mockRejectedValueOnce(new Error("ağ"));
+    getMySubscriptionStatus.mockRejectedValueOnce(new Error("ağ"));
     await vi.advanceTimersByTimeAsync(SUBSCRIPTION_REFRESH_MS);
     expect(store.isSuspended).toBe(true);
     expect(isReadOnlyMode()).toBe(true);
@@ -65,7 +74,7 @@ describe("subscription store auto refresh", () => {
     store.startAutoRefresh();
     await vi.advanceTimersByTimeAsync(15_000);
 
-    getMySubscription.mockResolvedValueOnce(usage(false));
+    getMySubscriptionStatus.mockResolvedValueOnce(status(false));
     window.dispatchEvent(new Event("focus"));
     await vi.advanceTimersByTimeAsync(0);
     expect(store.isSuspended).toBe(false);
@@ -73,10 +82,11 @@ describe("subscription store auto refresh", () => {
 
   it("reset zamanlayıcıyı durdurur (çıkıştan sonra istek atılmaz)", async () => {
     const store = useSubscriptionStore();
-    getMySubscription.mockResolvedValue(usage(false));
+    getMySubscriptionStatus.mockResolvedValue(status(false));
     store.startAutoRefresh();
     store.reset();
     await vi.advanceTimersByTimeAsync(SUBSCRIPTION_REFRESH_MS * 3);
     expect(getMySubscription).not.toHaveBeenCalled();
+    expect(getMySubscriptionStatus).not.toHaveBeenCalled();
   });
 });
