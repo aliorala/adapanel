@@ -322,8 +322,8 @@ public sealed class SubscriptionResourceSuspender(
             return new SuspensionReport(legacySites.Count, legacyFailed, string.Empty, legacyFailed.Count > 0);
         }
 
-        // Hiç kapatılamayanlar zaten açık: geri açılacak bir şey yok.
-        state.OpenBefore.RemoveAll(item => state.PendingClose.Contains(item));
+        // Kapatılamayan (ya da durumu okunamayan) kaynak OpenBefore'da KALIR: açık olsa da başlatmak zararsızdır,
+        // ama silmek ödeyen müşterinin sitesini askı kalkınca kapalı bırakabilirdi.
         state.PendingClose.Clear();
 
         var failedSites = new List<string>();
@@ -442,6 +442,7 @@ public sealed class SubscriptionResourceSuspender(
         Guid userId, SubscriptionSuspensionState state, IReadOnlyCollection<string> sites, CancellationToken cancellationToken)
     {
         var changed = 0;
+        var mutated = false;
         var failed = new List<string>();
         foreach (var site in sites)
         {
@@ -454,6 +455,13 @@ public sealed class SubscriptionResourceSuspender(
                 if (!stopped)
                 {
                     changed++;
+                    // Askıdayken açılmış/atanmış çalışan site: askı kalkınca açık dönmesi için listeye girer.
+                    if (!state.OpenBefore.Contains(key))
+                    {
+                        state.OpenBefore.Add(key);
+                        mutated = true;
+                    }
+
                     await iisSiteService.StopSiteAsync(site, cancellationToken);
                 }
                 else if (current.AutoStart)
@@ -475,7 +483,7 @@ public sealed class SubscriptionResourceSuspender(
             return null;
         }
 
-        if (failed.Count > 0)
+        if (failed.Count > 0 || mutated)
         {
             await customerScopes.SetSuspensionStateAsync(userId, state, cancellationToken);
         }

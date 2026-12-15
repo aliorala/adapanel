@@ -266,13 +266,25 @@ public sealed partial class WebAdministrationSiteService(
 
     public async Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default)
     {
+        var previousAutoStart = (await ExecuteReadAsync(manager => MapSite(FindSite(GetSitesCollection(manager), siteName)),
+            "sites.read_failed", cancellationToken)).AutoStart;
         await SetSiteAutoStartAsync(siteName, false, cancellationToken);
-        return await ExecuteWriteAsync(serverManager =>
+        try
         {
-            var site = FindSite(GetSitesCollection(serverManager), siteName);
-            InvokeMethod(site, "Stop");
-            return MapSite(site);
-        }, "sites.write_failed", cancellationToken);
+            return await ExecuteWriteAsync(serverManager =>
+            {
+                var site = FindSite(GetSitesCollection(serverManager), siteName);
+                InvokeMethod(site, "Stop");
+                return MapSite(site);
+            }, "sites.write_failed", cancellationToken);
+        }
+        catch
+        {
+            // Durdurma düştü: site hâlâ çalışıyor; kalıcı ayar "kapalı" kalırsa yeniden başlatmada sessizce kapanırdı.
+            try { await SetSiteAutoStartAsync(siteName, previousAutoStart, CancellationToken.None); }
+            catch (Exception restoreFailure) { logger.LogError(restoreFailure, "Stop failed and previous serverAutoStart could not be restored for {Site}.", siteName); }
+            throw;
+        }
     }
 
     public Task<SiteDto> AddBindingAsync(string siteName, SiteBindingRequest request, CancellationToken cancellationToken = default)

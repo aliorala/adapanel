@@ -19,7 +19,7 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
     public void Dispose() { try { Directory.Delete(kok, true); } catch { } }
 
     // ---- IIS sahtesi: ServerAutoStart yalnız CommitChanges ile kalıcı olur ----
-    private sealed class State { public bool PersistedAutoStart = true; public string Running = "Started"; public bool FailCommit; }
+    private sealed class State { public bool PersistedAutoStart = true; public string Running = "Started"; public bool FailCommit; public bool FailStop; }
     private sealed class FakeSite(State state)
     {
         public long Id { get; } = 7;
@@ -27,7 +27,7 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
         public bool ServerAutoStart { get; set; } = state.PersistedAutoStart;
         public string State => state.Running;
         public void Start() => state.Running = "Started";
-        public void Stop() => state.Running = "Stopped";
+        public void Stop() { if (state.FailStop) throw new InvalidOperationException("stop failed"); state.Running = "Stopped"; }
     }
     private sealed class FakeManager(State state) : IDisposable
     {
@@ -75,9 +75,11 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
     {
         public Dictionary<string, (string State, bool Auto)> Map = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Calls = [];
+        public HashSet<string> GetFails = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> StopFails = new(StringComparer.OrdinalIgnoreCase);
         public Task<SiteDto> GetSiteAsync(string n, CancellationToken c = default)
-            => Task.FromResult(new SiteDto { Name = n, State = Map[n].State, AutoStart = Map[n].Auto });
-        public Task<SiteDto> StopSiteAsync(string n, CancellationToken c = default) { Calls.Add("stop:" + n); Map[n] = ("Stopped", false); return GetSiteAsync(n); }
+            => GetFails.Contains(n) ? throw new IOException("unreadable") : Task.FromResult(new SiteDto { Name = n, State = Map[n].State, AutoStart = Map[n].Auto });
+        public Task<SiteDto> StopSiteAsync(string n, CancellationToken c = default) { if (StopFails.Contains(n)) throw new IOException("stop"); Calls.Add("stop:" + n); Map[n] = ("Stopped", false); return GetSiteAsync(n); }
         public Task<SiteDto> StartSiteAsync(string n, CancellationToken c = default) { Calls.Add("start:" + n); Map[n] = ("Started", true); return GetSiteAsync(n); }
         public Task<SiteDto> SetSiteAutoStartAsync(string n, bool a, CancellationToken c = default) { Calls.Add($"auto:{n}:{a}"); Map[n] = (Map[n].State, a); return GetSiteAsync(n); }
         public Task<IReadOnlyCollection<SiteDto>> GetSitesAsync(CancellationToken c = default) => Task.FromResult<IReadOnlyCollection<SiteDto>>([]);
@@ -153,5 +155,46 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
         Assert.NotNull(rapor);
         Assert.True(rapor!.HasPending);
         Assert.Contains("x.test", rapor.SitesFailed);
+    }
+
+    [Fact]
+    public async Task Durum_okunamayan_ve_durdurulamayan_site_askidan_cikinca_yine_baslatilir()
+    {
+        var (k, scope, s) = Kur();
+        var user = Guid.NewGuid();
+        await scope.SetScopeAsync(user, ["x.test"], 5, 1024);
+        s.Map["x.test"] = ("Started", true);
+        s.GetFails.Add("x.test");
+        s.StopFails.Add("x.test");
+        await k.CloseAsync(user, ["x.test"], default);
+        s.GetFails.Clear(); s.StopFails.Clear();
+        s.Map["x.test"] = ("Stopped", false); // arada durmuş olabilir
+        await k.RestoreAsync(user, default);
+        Assert.Contains("start:x.test", s.Calls);
+        Assert.Equal("Started", s.Map["x.test"].State);
+    }
+
+    [Fact]
+    public async Task Askidayken_acilan_site_durdurulur_ve_askiyi_kaldirinca_acilir()
+    {
+        var (k, scope, s) = Kur();
+        var user = Guid.NewGuid();
+        await scope.SetScopeAsync(user, ["a.test", "new.test"], 5, 1024);
+        s.Map["a.test"] = ("Started", true);
+        await k.CloseAsync(user, ["a.test"], default);
+        s.Map["new.test"] = ("Started", true); // askıdayken atanan site
+        await k.RetryAsync(user, true, ["a.test", "new.test"], default);
+        Assert.Equal("Stopped", s.Map["new.test"].State);
+        await k.RestoreAsync(user, default);
+        Assert.Equal("Started", s.Map["new.test"].State);
+    }
+
+    [Fact]
+    public async Task Stop_dusunce_onceki_serverAutoStart_geri_yazilir()
+    {
+        var s = new State { FailStop = true };
+        await Assert.ThrowsAnyAsync<Exception>(() => Iis(s).StopSiteAsync("s.test"));
+        Assert.True(s.PersistedAutoStart);
+        Assert.Equal("Started", s.Running);
     }
 }
