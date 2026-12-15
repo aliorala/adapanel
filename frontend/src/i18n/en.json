@@ -5630,6 +5630,7 @@
   "sites.hosting_settings_rejected_by_iis": "Hosting settings were REJECTED: IIS could not read the web.config that was written (500.19 class). The previous content was restored.",
   "sites.hosting_settings_iis_unverified": "Hosting settings were written and read back, but IIS acceptance COULD NOT BE MEASURED. Verify the site with a request.",
   "panel.hosting.savedIisUnverified": "Saved, but IIS verification could not be performed",
+  "panel.hosting.webConfigUnreadable": "The site's web.config could not be read or is malformed. The values shown are not real; saving is refused so the file is not overwritten. Fix the file and reload the page.",
   "mail.domain_create_not_applied": "The mail domain was NOT CREATED: it was not found in the list after the write.",
   "mail.domain_create_unverified": "The mail domain was written but the result COULD NOT BE MEASURED. We are not claiming it was created.",
   "mail.domain_delete_not_applied": "The mail domain was NOT DELETED: it is still listed after the write.",

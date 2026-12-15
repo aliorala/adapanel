@@ -37,6 +37,8 @@ export type SiteHostingSettings = {
   hstsMaxAgeSeconds: number;
   hstsIncludeSubDomains: boolean;
   hstsPreload: boolean;
+  webConfigReadFailed?: boolean;
+  webConfigReadDetail?: string;
   // web.config DISKE indi mi ve IIS onu okuyabildi mi? UC DEGERLI olcum.
   webConfigWrite?: {
     reparsed: boolean;

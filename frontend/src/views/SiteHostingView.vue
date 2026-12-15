@@ -787,6 +787,9 @@ async function load(siteChanged = false) {
     if (isAdmin.value) await loadGitFor(context);
     if (!context.current()) return;
     settingsLoaded.value = true;
+    if (settings.webConfigReadFailed) {
+      showNotice(`${t("panel.hosting.webConfigUnreadable")}${settings.webConfigReadDetail ? ` (${settings.webConfigReadDetail})` : ""}`, true);
+    }
   } catch (error) {
     if (context.current()) showNotice(resolveApiMessage(error), true);
   } finally {

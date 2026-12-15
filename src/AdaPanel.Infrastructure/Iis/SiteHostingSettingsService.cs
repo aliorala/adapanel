@@ -63,7 +63,7 @@ public sealed class SiteHostingSettingsService(
             // OKUMA yolunda yazma ÖLÇÜMÜ YOKTUR. Geçmiş bir "doğrulandı"yı bugüne taşımak,
             // aradan geçen sürede elle bozulmuş bir web.config'i yeşil göstermek olurdu.
             existing.WebConfigWrite = WebConfigWriteMeasurement.Olculemedi();
-            return existing;
+            return OverlayWebConfig(site.PhysicalPath, existing).Values;
         }
 
         var zoneHost = site.Bindings
@@ -95,7 +95,145 @@ public sealed class SiteHostingSettingsService(
         // Yani kullanıcı hiçbir ayar kaydetmeden, yalnızca "Barındırma ayarları" sekmesini AÇARAK
         // siteyi düşürebiliyordu. Ayarlar zaten Update akışında yazılıyor; burada yazmanın bir
         // kazancı yoktu.
-        return state;
+        return OverlayWebConfig(site.PhysicalPath, state).Values;
+    }
+
+    /// <summary>
+    /// H1-13: ekran, panelin kendi durum dosyasını değil sitenin GERÇEK web.config'ini gösterir. Durum dosyasındaki
+    /// kayıt kopyalanır (saklanan kayıt değişmez), dosyadaki değerler üzerine yazılır.
+    /// </summary>
+    private static (SiteHostingSettingsDto Values, bool Failed) OverlayWebConfig(string root, SiteHostingSettingsDto stored)
+    {
+        var read = ReadWebConfigValues(root, stored);
+        return (read, read.WebConfigReadFailed);
+    }
+
+    private string WebConfigBackupPath(string siteName)
+    {
+        var safe = string.Concat(siteName.Trim().Select(character => Path.GetInvalidFileNameChars().Contains(character) ? '_' : character));
+        return Path.Combine(Path.GetDirectoryName(fileStore.ResolvePath(StatePath))!, "web-config-backups", safe + ".web.config.bak");
+    }
+
+    /// <summary>
+    /// Sitenin web.config'indeki panelin yönettiği değerleri okur ve <paramref name="stored"/> kaydının kopyası üzerine
+    /// yazar. Dosya yoksa kayıt aynen döner. Okunamayan / bozuk XML / kök &lt;configuration&gt; değilse
+    /// <see cref="SiteHostingSettingsDto.WebConfigReadFailed"/> işaretlenir (hata fırlatılmaz; kayıt yolu zaten durur).
+    /// </summary>
+    internal static SiteHostingSettingsDto ReadWebConfigValues(string root, SiteHostingSettingsDto stored)
+    {
+        var copy = new SiteHostingSettingsDto
+        {
+            SiteName = stored.SiteName,
+            TenantLimitsIgnored = stored.TenantLimitsIgnored,
+            MaximumBandwidthBytesPerSecond = stored.MaximumBandwidthBytesPerSecond,
+            MaximumConnections = stored.MaximumConnections,
+            DeniedIpAddresses = [.. stored.DeniedIpAddresses],
+            RedirectUrl = stored.RedirectUrl,
+            DirectoryBrowsingEnabled = stored.DirectoryBrowsingEnabled,
+            DefaultDocuments = [.. stored.DefaultDocuments],
+            DetailedErrorsEnabled = stored.DetailedErrorsEnabled,
+            StaticCompressionEnabled = stored.StaticCompressionEnabled,
+            DynamicCompressionEnabled = stored.DynamicCompressionEnabled,
+            MaximumUploadBytes = stored.MaximumUploadBytes,
+            HotlinkProtectionEnabled = stored.HotlinkProtectionEnabled,
+            AllowedReferrerHosts = [.. stored.AllowedReferrerHosts],
+            ProtectedExtensions = [.. stored.ProtectedExtensions],
+            CustomErrorPages = [.. stored.CustomErrorPages],
+            MimeTypes = [.. stored.MimeTypes],
+            HstsEnabled = stored.HstsEnabled,
+            HstsMaxAgeSeconds = stored.HstsMaxAgeSeconds,
+            HstsIncludeSubDomains = stored.HstsIncludeSubDomains,
+            HstsPreload = stored.HstsPreload,
+            WebConfigWrite = stored.WebConfigWrite
+        };
+
+        var path = Path.Combine(root, "web.config");
+        XDocument document;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return copy;
+            }
+
+            document = XDocument.Load(path, LoadOptions.None);
+        }
+        catch (Exception exception) when (exception is System.Xml.XmlException or IOException or UnauthorizedAccessException)
+        {
+            copy.WebConfigReadFailed = true;
+            copy.WebConfigReadDetail = exception.Message;
+            return copy;
+        }
+
+        var configuration = document.Element("configuration");
+        if (configuration is null)
+        {
+            copy.WebConfigReadFailed = true;
+            copy.WebConfigReadDetail = "root element is not <configuration>";
+            return copy;
+        }
+
+        var webServer = configuration.Element("system.webServer");
+
+        // Dosyada olmayan öğe = IIS varsayılanı (dosya gerçeği gösterir).
+        copy.DeniedIpAddresses = webServer?.Element("security")?.Element("ipSecurity")?.Elements("add")
+            .Where(item => string.Equals((string?)item.Attribute("allowed"), "false", StringComparison.OrdinalIgnoreCase))
+            .Select(item => (string?)item.Attribute("ipAddress") ?? string.Empty)
+            .Where(item => item.Length > 0).ToArray() ?? [];
+
+        var redirect = webServer?.Element("httpRedirect");
+        copy.RedirectUrl = redirect is not null && string.Equals((string?)redirect.Attribute("enabled"), "true", StringComparison.OrdinalIgnoreCase)
+            ? (string?)redirect.Attribute("destination") ?? string.Empty
+            : string.Empty;
+
+        copy.DirectoryBrowsingEnabled = string.Equals((string?)webServer?.Element("directoryBrowse")?.Attribute("enabled"), "true", StringComparison.OrdinalIgnoreCase);
+
+        var documents = webServer?.Element("defaultDocument")?.Element("files")?.Elements("add")
+            .Select(item => ((string?)item.Attribute("value") ?? string.Empty).Trim())
+            .Where(item => item.Length > 0).ToArray();
+        if (documents is { Length: > 0 })
+        {
+            copy.DefaultDocuments = documents;
+        }
+
+        var httpErrors = webServer?.Element("httpErrors");
+        copy.DetailedErrorsEnabled = string.Equals((string?)httpErrors?.Attribute("errorMode"), "Detailed", StringComparison.OrdinalIgnoreCase);
+        copy.CustomErrorPages = httpErrors?.Elements("error")
+            .Where(item => string.Equals((string?)item.Attribute("responseMode"), "ExecuteURL", StringComparison.OrdinalIgnoreCase)
+                           && int.TryParse((string?)item.Attribute("statusCode"), out _)
+                           && !string.IsNullOrWhiteSpace((string?)item.Attribute("path")))
+            .Select(item => new SiteErrorPageDto { StatusCode = int.Parse((string)item.Attribute("statusCode")!), Path = ((string)item.Attribute("path")!).Trim() })
+            .OrderBy(page => page.StatusCode).ToArray() ?? [];
+
+        var compression = webServer?.Element("urlCompression");
+        copy.StaticCompressionEnabled = compression?.Attribute("doStaticCompression") is { } staticAttribute
+            ? string.Equals(staticAttribute.Value, "true", StringComparison.OrdinalIgnoreCase)
+            : true;
+        copy.DynamicCompressionEnabled = string.Equals((string?)compression?.Attribute("doDynamicCompression"), "true", StringComparison.OrdinalIgnoreCase);
+
+        var limit = (string?)webServer?.Element("security")?.Element("requestFiltering")?.Element("requestLimits")?.Attribute("maxAllowedContentLength");
+        copy.MaximumUploadBytes = long.TryParse(limit, out var limitBytes) && limitBytes > 0 ? limitBytes : 30_000_000;
+
+        copy.MimeTypes = webServer?.Element("staticContent")?.Elements("mimeMap")
+            .Where(item => !string.IsNullOrWhiteSpace((string?)item.Attribute("fileExtension")) && !string.IsNullOrWhiteSpace((string?)item.Attribute("mimeType")))
+            .Select(item => new SiteMimeTypeDto { Extension = ((string)item.Attribute("fileExtension")!).Trim(), MimeType = ((string)item.Attribute("mimeType")!).Trim() })
+            .ToArray() ?? [];
+
+        var hsts = webServer?.Element("httpProtocol")?.Element("customHeaders")?.Elements("add")
+            .FirstOrDefault(item => string.Equals((string?)item.Attribute("name"), HstsHeaderName, StringComparison.OrdinalIgnoreCase));
+        copy.HstsEnabled = hsts is not null;
+        if (hsts is not null)
+        {
+            var value = (string?)hsts.Attribute("value") ?? string.Empty;
+            var maxAge = Regex.Match(value, @"max-age=(\d+)", RegexOptions.IgnoreCase);
+            if (maxAge.Success && int.TryParse(maxAge.Groups[1].Value, out var seconds)) copy.HstsMaxAgeSeconds = seconds;
+            copy.HstsIncludeSubDomains = value.Contains("includeSubDomains", StringComparison.OrdinalIgnoreCase);
+            copy.HstsPreload = value.Contains("preload", StringComparison.OrdinalIgnoreCase);
+        }
+
+        copy.HotlinkProtectionEnabled = webServer?.Element("rewrite")?.Element("rules")?.Elements("rule")
+            .Any(item => (string?)item.Attribute("name") == "AdaPanel.HotlinkProtection") ?? false;
+        return copy;
     }
 
     public Task<SiteHostingSettingsDto> UpdateAsync(
@@ -110,12 +248,30 @@ public sealed class SiteHostingSettingsService(
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
         Validate(site.PhysicalPath, request);
 
+        // H1-13: ekranın gösterdiği değerler (durum kaydı + web.config) = karşılaştırma tabanı. Yalnız bundan
+        // FARKLI gruplar yazılır; dosya okunamıyorsa UpdateWebConfig zaten HİÇ yazmaz.
+        var storedStates = await fileStore.ReadAsync(StatePath, Array.Empty<SiteHostingSettingsDto>(), cancellationToken);
+        var storedState = storedStates.FirstOrDefault(item => string.Equals(item.SiteName, siteName, StringComparison.OrdinalIgnoreCase))
+            ?? new SiteHostingSettingsDto
+            {
+                SiteName = site.Name,
+                DefaultDocuments = ["index.html", "index.php", "Default.aspx", "default.asp"],
+                StaticCompressionEnabled = true,
+                MaximumUploadBytes = 31_457_280,
+                ProtectedExtensions = ["jpg", "jpeg", "png", "gif", "webp", "svg", "mp4"]
+            };
+        // Dosya hiç yoksa korunacak bir şey de yok: eskisi gibi tüm yönetilen gruplar yazılır (baseline null).
+        var baseline = File.Exists(Path.Combine(site.PhysicalPath, "web.config"))
+            ? ReadWebConfigValues(site.PhysicalPath, storedState)
+            : null;
+
         // YAZ, SONRA GERİ OKU — ve IIS'e de SOR. Eskiden burada dönüş değeri olmayan bir çağrı
         // vardı; panel koşulsuz "kaydedildi" diyordu. XML olarak geçerli bir belge IIS için hâlâ
         // geçersiz olabilir (tanımsız bölüm → sitenin TAMAMINA 500.19), o yüzden ikinci bir
         // kapı var. IIS yoksa cevap "reddetti" DEĞİL, "ölçülemedi"dir.
         var yazma = UpdateWebConfig(site.PhysicalPath, request, () => (WebConfigurationProbe ?? IisWebConfigOkuyabiliyorMu)(site.Name),
-            configureStream: ConfigurationStream, cancellationToken: cancellationToken);
+            configureStream: ConfigurationStream, cancellationToken: cancellationToken,
+            baseline: baseline, backupPath: WebConfigBackupPath(site.Name));
         if (!yazma.Verified || (yazma.IisProbed && !yazma.IisAccepted))
         {
             // Diske inmeyen / IIS'in reddettiği bir yazma "kaydedildi" DEĞİLDİR; önceki içerik
@@ -1725,7 +1881,9 @@ public sealed class SiteHostingSettingsService(
         Func<bool?>? iisProbe = null,
         Func<string, XDocument>? geriOkuyucu = null,
         Func<Stream, Stream>? configureStream = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        SiteHostingSettingsDto? baseline = null,
+        string? backupPath = null)
     {
         var webConfigPath = Path.Combine(root, "web.config");
 
@@ -1764,8 +1922,49 @@ public sealed class SiteHostingSettingsService(
             };
         }
 
+        // H1-13: YALNIZ KULLANICININ DEĞİŞTİRDİĞİ, PANELİN YÖNETTİĞİ GRUPLAR YAZILIR.
+        // baseline = ekranın o an gösterdiği değerler (mevcut web.config'ten okunmuş). İstek bir grupta
+        // baseline ile aynıysa o gruba DOKUNULMAZ: elle yazılmış defaultDocument/httpErrors/mimeMap/ipSecurity
+        // girdileri, kaydet-oku turunda sessizce silinmez. baseline null ise (eski çağrılar) hepsi yazılır.
+        var all = baseline is null;
+        var denied = request.DeniedIpAddresses.Select(item => item.Trim()).Where(item => item.Length > 0).ToArray();
+        var pages = NormalizeErrorPages(root, request.CustomErrorPages);
+        var mimeTypes = NormalizeMimeTypes(request.MimeTypes);
+        var hstsValue = BuildHstsValue(request);
+        var uploadBytes = Math.Clamp(request.MaximumUploadBytes, 1_048_576, 4_294_967_295);
+        var ipChanged = all || !SameSet(denied, baseline!.DeniedIpAddresses);
+        var redirectChanged = all || !string.Equals(request.RedirectUrl.Trim(), (baseline!.RedirectUrl ?? string.Empty).Trim(), StringComparison.Ordinal);
+        var browseChanged = all || request.DirectoryBrowsingEnabled != baseline!.DirectoryBrowsingEnabled;
+        var docsChanged = all || !SameSequence(NormalizeDefaultDocuments(request.DefaultDocuments), baseline!.DefaultDocuments);
+        var detailChanged = all || request.DetailedErrorsEnabled != baseline!.DetailedErrorsEnabled;
+        var pagesChanged = all || !SameSet(pages.Select(page => $"{page.StatusCode} {page.Path}"), baseline!.CustomErrorPages.Select(page => $"{page.StatusCode} {page.Path}"));
+        var compressionChanged = all || request.StaticCompressionEnabled != baseline!.StaticCompressionEnabled
+            || request.DynamicCompressionEnabled != baseline.DynamicCompressionEnabled;
+        var uploadChanged = all || uploadBytes != Math.Clamp(baseline!.MaximumUploadBytes, 1_048_576, 4_294_967_295);
+        var mimeChanged = all || !SameSet(mimeTypes.Select(mime => $"{mime.Extension} {mime.MimeType}"), baseline!.MimeTypes.Select(mime => $"{mime.Extension} {mime.MimeType}"));
+        var hstsChanged = all || request.HstsEnabled != baseline!.HstsEnabled
+            || (request.HstsEnabled && (request.HstsMaxAgeSeconds != baseline.HstsMaxAgeSeconds
+                || request.HstsIncludeSubDomains != baseline.HstsIncludeSubDomains
+                || request.HstsPreload != baseline.HstsPreload));
+        var hotlinkChanged = all || request.HotlinkProtectionEnabled != baseline!.HotlinkProtectionEnabled
+            || (request.HotlinkProtectionEnabled
+                && (!SameSet(request.ProtectedExtensions.Select(item => item.Trim().TrimStart('.')), baseline.ProtectedExtensions.Select(item => item.Trim().TrimStart('.')))
+                    || !SameSet(request.AllowedReferrerHosts.Select(item => item.Trim()), baseline.AllowedReferrerHosts.Select(item => item.Trim()))));
+        if (!(ipChanged || redirectChanged || browseChanged || docsChanged || detailChanged || pagesChanged
+              || compressionChanged || uploadChanged || mimeChanged || hstsChanged || hotlinkChanged))
+        {
+            // Değişen yönetilen ayar yok: dosyaya DOKUNULMAZ (yedek de, yazma da yok).
+            return new WebConfigWriteMeasurement
+            {
+                Reparsed = true,
+                Matches = true,
+                Detail = "Yonetilen ayarlarda degisiklik yok; web.config'e dokunulmadi."
+            };
+        }
+
         var systemWebServer = Ensure(configuration, "system.webServer");
-        var security = Ensure(systemWebServer, "security");
+        XElement? securityElement = null;
+        XElement Security() => securityElement ??= Ensure(systemWebServer, "security");
 
         // KULLANILMAYAN BÖLÜM YAZILMAZ.
         //
@@ -1777,10 +1976,14 @@ public sealed class SiteHostingSettingsService(
         // Yazılmadıklarında davranış aynı kalır: ipSecurity'nin varsayılanı zaten "listelenmeyene
         // izin ver", httpRedirect'inki de "kapalı". Yani bu bölümler ancak GERÇEKTEN bir şey
         // değiştirdiklerinde yazılıyor; kapatıldıklarında ise kaldırılıyor ki artık kalmasın.
-        var engellenenler = request.DeniedIpAddresses.Select(item => item.Trim()).Where(item => item.Length > 0).ToArray();
-        if (engellenenler.Length > 0)
+        var engellenenler = denied;
+        if (!ipChanged)
         {
-            var ipSecurity = Ensure(security, "ipSecurity");
+            // dokunma
+        }
+        else if (engellenenler.Length > 0)
+        {
+            var ipSecurity = Ensure(Security(), "ipSecurity");
             ipSecurity.SetAttributeValue("allowUnlisted", "true");
             ipSecurity.Elements("add").Remove();
             foreach (var ip in engellenenler)
@@ -1790,11 +1993,16 @@ public sealed class SiteHostingSettingsService(
         }
         else
         {
-            security.Element("ipSecurity")?.Remove();
+            securityElement?.Element("ipSecurity")?.Remove();
+            systemWebServer.Element("security")?.Element("ipSecurity")?.Remove();
         }
 
         var yonlendirme = request.RedirectUrl.Trim();
-        if (yonlendirme.Length > 0)
+        if (!redirectChanged)
+        {
+            // dokunma
+        }
+        else if (yonlendirme.Length > 0)
         {
             var httpRedirect = Ensure(systemWebServer, "httpRedirect");
             httpRedirect.SetAttributeValue("enabled", "true");
@@ -1807,31 +2015,45 @@ public sealed class SiteHostingSettingsService(
             systemWebServer.Element("httpRedirect")?.Remove();
         }
 
-        var directoryBrowse = Ensure(systemWebServer, "directoryBrowse");
-        directoryBrowse.SetAttributeValue("enabled", request.DirectoryBrowsingEnabled ? "true" : "false");
-
-        var defaultDocument = Ensure(systemWebServer, "defaultDocument");
-        var defaultFiles = Ensure(defaultDocument, "files");
-        defaultFiles.RemoveNodes();
-        defaultFiles.Add(new XElement("clear"));
-        foreach (var documentName in NormalizeDefaultDocuments(request.DefaultDocuments))
+        if (browseChanged)
         {
-            defaultFiles.Add(new XElement("add", new XAttribute("value", documentName)));
+            var directoryBrowse = Ensure(systemWebServer, "directoryBrowse");
+            directoryBrowse.SetAttributeValue("enabled", request.DirectoryBrowsingEnabled ? "true" : "false");
         }
 
-        var httpErrors = Ensure(systemWebServer, "httpErrors");
-        httpErrors.SetAttributeValue("errorMode", request.DetailedErrorsEnabled ? "Detailed" : "DetailedLocalOnly");
-        httpErrors.SetAttributeValue("existingResponse", request.DetailedErrorsEnabled ? "PassThrough" : "Auto");
+        if (docsChanged)
+        {
+            var defaultDocument = Ensure(systemWebServer, "defaultDocument");
+            var defaultFiles = Ensure(defaultDocument, "files");
+            defaultFiles.RemoveNodes();
+            defaultFiles.Add(new XElement("clear"));
+            foreach (var documentName in NormalizeDefaultDocuments(request.DefaultDocuments))
+            {
+                defaultFiles.Add(new XElement("add", new XAttribute("value", documentName)));
+            }
+        }
+
+        if (detailChanged)
+        {
+            var httpErrorsMode = Ensure(systemWebServer, "httpErrors");
+            httpErrorsMode.SetAttributeValue("errorMode", request.DetailedErrorsEnabled ? "Detailed" : "DetailedLocalOnly");
+            httpErrorsMode.SetAttributeValue("existingResponse", request.DetailedErrorsEnabled ? "PassThrough" : "Auto");
+        }
 
         // ÖZEL HATA SAYFALARI (durum koduna göre).
         //
         // Koleksiyonun SAHİBİ paneldir: her kayıtta önce bizim yazdıklarımız silinip liste baştan
         // kurulur. Aksi halde ekrandan kaldırılan bir girdi dosyada yaşamaya devam ederdi —
         // kullanıcı "sildim" der, IIS hâlâ eski sayfayı sunardı.
-        httpErrors.Elements("error").Remove();
-        httpErrors.Elements("remove").Remove();
-        httpErrors.Elements("clear").Remove();
-        foreach (var page in NormalizeErrorPages(root, request.CustomErrorPages))
+        var httpErrors = pagesChanged ? Ensure(systemWebServer, "httpErrors") : new XElement("httpErrors-unused");
+        if (pagesChanged)
+        {
+            httpErrors.Elements("error").Remove();
+            httpErrors.Elements("remove").Remove();
+            httpErrors.Elements("clear").Remove();
+        }
+
+        foreach (var page in pagesChanged ? pages : Array.Empty<SiteErrorPageDto>())
         {
             // <remove> ŞART. IIS'in kendi applicationHost.config'i 401/403/404/405/406/412/500/501/502
             // için zaten birer <error> tanımlar; koleksiyon anahtarı statusCode+subStatusCode olduğundan
@@ -1856,7 +2078,11 @@ public sealed class SiteHostingSettingsService(
 
         // urlCompression sıkıştırma modüllerini gerektirir (yine kurulum betiğinde yok). Statik
         // açık + dinamik kapalı IIS'in kendi varsayılanıdır; o durumda bölüm hiç yazılmaz.
-        if (request.StaticCompressionEnabled && !request.DynamicCompressionEnabled)
+        if (!compressionChanged)
+        {
+            // dokunma
+        }
+        else if (request.StaticCompressionEnabled && !request.DynamicCompressionEnabled)
         {
             systemWebServer.Element("urlCompression")?.Remove();
         }
@@ -1867,16 +2093,18 @@ public sealed class SiteHostingSettingsService(
             compression.SetAttributeValue("doDynamicCompression", request.DynamicCompressionEnabled ? "true" : "false");
         }
 
-        var requestFiltering = Ensure(security, "requestFiltering");
-        var requestLimits = Ensure(requestFiltering, "requestLimits");
-        var uploadBytes = Math.Clamp(request.MaximumUploadBytes, 1_048_576, 4_294_967_295);
-        requestLimits.SetAttributeValue("maxAllowedContentLength", uploadBytes);
-        // ASP/ASPX'te de geçerli olsun: ASP.NET httpRuntime maxRequestLength (KB) IIS limitiyle birlikte yükselir
-        // (varsayılan ~4MB engeli kalkar). executionTimeout büyük yüklemeler için artırılır.
-        var systemWeb = Ensure(configuration, "system.web");
-        var httpRuntime = Ensure(systemWeb, "httpRuntime");
-        httpRuntime.SetAttributeValue("maxRequestLength", (int)Math.Min(uploadBytes / 1024, int.MaxValue));
-        httpRuntime.SetAttributeValue("executionTimeout", 600);
+        if (uploadChanged)
+        {
+            var requestFiltering = Ensure(Security(), "requestFiltering");
+            var requestLimits = Ensure(requestFiltering, "requestLimits");
+            requestLimits.SetAttributeValue("maxAllowedContentLength", uploadBytes);
+            // ASP/ASPX'te de geçerli olsun: ASP.NET httpRuntime maxRequestLength (KB) IIS limitiyle birlikte yükselir
+            // (varsayılan ~4MB engeli kalkar). executionTimeout büyük yüklemeler için artırılır.
+            var systemWeb = Ensure(configuration, "system.web");
+            var httpRuntime = Ensure(systemWeb, "httpRuntime");
+            httpRuntime.SetAttributeValue("maxRequestLength", (int)Math.Min(uploadBytes / 1024, int.MaxValue));
+            httpRuntime.SetAttributeValue("executionTimeout", 600);
+        }
 
         // MIME TÜRLERİ.
         //
@@ -1884,8 +2112,7 @@ public sealed class SiteHostingSettingsService(
         // varsayılan eşlemeler gider ve site her statik dosyaya 404.3 döndürür. Bu yüzden yalnız
         // bizim girdilerimiz silinip yeniden yazılır; <remove> de yine mükerrer anahtar (500.19)
         // içindir — kullanıcı var olan bir uzantıyı (.json gibi) EZMEK istediğinde tek yol budur.
-        var mimeTypes = NormalizeMimeTypes(request.MimeTypes);
-        var staticContent = mimeTypes.Length > 0 ? Ensure(systemWebServer, "staticContent") : systemWebServer.Element("staticContent");
+        var staticContent = !mimeChanged ? null : mimeTypes.Length > 0 ? Ensure(systemWebServer, "staticContent") : systemWebServer.Element("staticContent");
         if (staticContent is not null)
         {
             staticContent.Elements("mimeMap").Remove();
@@ -1913,8 +2140,7 @@ public sealed class SiteHostingSettingsService(
         // zaten kullandığı yol da bu (WafService X-Frame-Options'ı böyle yazıyor).
         // Başlığın düz HTTP üzerinde de gönderilmesi zararsızdır: RFC 6797, tarayıcının güvensiz
         // taşımadan gelen HSTS başlığını YOK SAYMASINI zorunlu kılar.
-        var hstsValue = BuildHstsValue(request);
-        var customHeaders = hstsValue is not null
+        var customHeaders = !hstsChanged ? null : hstsValue is not null
             ? Ensure(Ensure(systemWebServer, "httpProtocol"), "customHeaders")
             : systemWebServer.Element("httpProtocol")?.Element("customHeaders");
         if (customHeaders is not null)
@@ -1934,8 +2160,12 @@ public sealed class SiteHostingSettingsService(
 
         var rewrite = systemWebServer.Element("rewrite");
         var rules = rewrite?.Element("rules");
-        rules?.Elements("rule").Where(item => (string?)item.Attribute("name") == "AdaPanel.HotlinkProtection").Remove();
-        if (request.HotlinkProtectionEnabled)
+        if (hotlinkChanged)
+        {
+            rules?.Elements("rule").Where(item => (string?)item.Attribute("name") == "AdaPanel.HotlinkProtection").Remove();
+        }
+
+        if (hotlinkChanged && request.HotlinkProtectionEnabled)
         {
             rewrite ??= Ensure(systemWebServer, "rewrite");
             rules ??= Ensure(rewrite, "rules");
@@ -1958,8 +2188,34 @@ public sealed class SiteHostingSettingsService(
             }
         }
 
+        // YAZMADAN ÖNCE TEK YEDEK KOPYA (site köküne DEĞİL, panel veri klasörüne: web kökünde indirilebilir olmasın).
+        // Yedek alınamazsa YAZILMAZ.
+        if (backupPath is not null && File.Exists(webConfigPath))
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
+                File.Copy(webConfigPath, backupPath, overwrite: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new WebConfigWriteMeasurement
+                {
+                    WriteFailed = true,
+                    Detail = $"web.config yedegi alinamadi, HIC YAZILMADI: {exception.Message}"
+                };
+            }
+        }
+
         return KaydetVeGeriOku(webConfigPath, document, iisProbe, geriOkuyucu, configureStream, cancellationToken);
     }
+
+    private static bool SameSet(IEnumerable<string> left, IEnumerable<string> right) =>
+        left.Select(item => item.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            .SetEquals(right.Select(item => item.Trim()));
+
+    private static bool SameSequence(IEnumerable<string> left, IEnumerable<string> right) =>
+        left.Select(item => item.Trim()).SequenceEqual(right.Select(item => item.Trim()), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// web.config'i yazar ve YAZDIGINI GERİ OKUR. Geri okunan belge yazılmak isteneni

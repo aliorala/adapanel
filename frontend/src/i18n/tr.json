@@ -5630,6 +5630,7 @@
   "sites.hosting_settings_rejected_by_iis": "Barındırma ayarları REDDEDİLDİ: IIS yazılan web.config'i okuyamadı (500.19 sınıfı). Önceki içerik geri konuldu.",
   "sites.hosting_settings_iis_unverified": "Barındırma ayarları yazıldı ve geri okundu, ama IIS'in belgeyi kabul ettiği ÖLÇÜLEMEDİ. Siteyi bir istekle doğrulayın.",
   "panel.hosting.savedIisUnverified": "Kaydedildi, ancak IIS doğrulaması yapılamadı",
+  "panel.hosting.webConfigUnreadable": "Sitenin web.config dosyası okunamadı ya da bozuk. Gösterilen değerler gerçek değil; dosyanın üstüne yazılmaması için kayıt reddedilir. Dosyayı düzeltip sayfayı yenileyin.",
   "mail.domain_create_not_applied": "Alan adı OLUŞTURULAMADI: yazma sonrası listede bulunamadı.",
   "mail.domain_create_unverified": "Alan adı yazıldı ama sonuç ÖLÇÜLEMEDİ. \"Oluşturuldu\" demiyoruz.",
   "mail.domain_delete_not_applied": "Alan adı SİLİNEMEDİ: yazma sonrası hâlâ listede.",
