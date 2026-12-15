@@ -136,7 +136,8 @@
           </label>
           <label>
             <span class="field-label">{{ t("panel.security.requestsPerMinute") }}</span>
-            <input v-model.number="rateForm.requestsPerMinute" type="number" min="1" />
+            <input v-model.number="rateForm.requestsPerMinute" type="number" min="0" />
+            <small class="field-hint">{{ t("panel.security.requestsPerMinuteHint") }}</small>
           </label>
         </div>
         <!-- UCU DE IKINCIL. Bu uc dugme UC AYRI ayari uygular (izolasyon, klasor ACL, hiz
@@ -829,7 +830,7 @@ async function refreshSiteSecurity() {
     if (!current()) return;
     securityConfig.value = config;
     aclForm.principal = config.principal;
-    rateForm.requestsPerMinute = config.requestsPerMinute || 120;
+    rateForm.requestsPerMinute = config.requestsPerMinute ?? 120;
   } catch (error) {
     if (current()) showNotice(resolveApiMessage(error), true);
   } finally {
@@ -888,7 +889,7 @@ async function runSiteAction(action: "isolate" | "acl" | "rate" | "rules") {
   try {
     const config = action === "isolate" ? await isolateSite(site)
       : action === "acl" ? await applyAcl(site, aclForm.principal, aclForm.rights)
-      : action === "rate" ? await setRateLimit(site, rateForm.requestsPerMinute, 30)
+      : action === "rate" ? await setRateLimit(site, rateForm.requestsPerMinute)
       : await enableBasicRules(site);
     if (!current()) return;
     securityConfig.value = config;

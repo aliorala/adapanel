@@ -16,8 +16,13 @@ namespace AdaPanel.Infrastructure.Waf;
 public sealed class WafService(
     IIisSiteService iisSiteService,
     IConcurrencyLock concurrencyLock,
-    JsonFileStore fileStore) : IWafService
+    JsonFileStore fileStore,
+    Func<string, DynamicIpSecurityState>? dynamicIpSecurityProbe = null) : IWafService
 {
+    // Test dikişi: gerçek IIS'e dokunmadan "rol yok / bölüm kilitli" senaryoları sınanır.
+    private readonly Func<string, DynamicIpSecurityState> measureDynamicIpSecurity = dynamicIpSecurityProbe
+        ?? (siteName => DynamicIpSecurityGate.Measure(DynamicIpSecurityGate.DefaultApplicationHostPath(), siteName));
+
     private const string StatePath = "config/waf.json";
 
     /*
@@ -379,8 +384,42 @@ public sealed class WafService(
 
     public async Task<SiteSecurityConfigurationDto> SetRateLimitAsync(string siteName, SetSiteRateLimitRequest request, CancellationToken cancellationToken = default)
     {
+        // 0 = hız sınırı KAPALI; negatif değer geçersizdir (eski kod ikisini de sessizce "dakikada 1"e çeviriyordu).
+        if (request.RequestsPerMinute < 0)
+        {
+            throw new AppException("security.rate_limit_invalid", 400, 400);
+        }
+
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
         var webConfigPath = WebConfigPath(site.PhysicalPath);
+
+        if (request.RequestsPerMinute == 0)
+        {
+            // Kaldırma: bölüm kilitli/rol yok olsa da yazan değil SİLEN bir işlemdir, kapı sorulmaz.
+            if (File.Exists(webConfigPath))
+            {
+                var existing = XDocument.Load(webConfigPath, LoadOptions.PreserveWhitespace);
+                if (RemoveRateLimit(existing))
+                {
+                    existing.Save(webConfigPath);
+                }
+            }
+
+            return await SaveStateAsync(site, requestsPerMinute: 0, cancellationToken: cancellationToken);
+        }
+
+        // YAZMADAN ÖNCE: rol yoksa ya da bölüm kilitliyse web.config'e dynamicIpSecurity yazmak SİTEYİ
+        // 500.19'a düşürür. Ölçülemeyen durumda da yazılmaz.
+        switch (measureDynamicIpSecurity(site.Name))
+        {
+            case DynamicIpSecurityState.RoleMissing:
+                throw new AppException("security.rate_limit_role_missing", 409, 409);
+            case DynamicIpSecurityState.Locked:
+                throw new AppException("security.rate_limit_section_locked", 409, 409);
+            case DynamicIpSecurityState.Unknown:
+                throw new AppException("security.rate_limit_unmeasured", 503, 503);
+        }
+
         Directory.CreateDirectory(site.PhysicalPath);
         var document = File.Exists(webConfigPath)
             ? XDocument.Load(webConfigPath, LoadOptions.PreserveWhitespace)
@@ -396,11 +435,57 @@ public sealed class WafService(
         dynamicIpSecurity.SetAttributeValue("enableLoggingOnlyMode", false);
         var rateRule = EnsureElement(dynamicIpSecurity, "denyByRequestRate");
         rateRule.SetAttributeValue("enabled", true);
-        rateRule.SetAttributeValue("maxRequests", Math.Max(1, request.RequestsPerMinute));
+        rateRule.SetAttributeValue("maxRequests", request.RequestsPerMinute);
         rateRule.SetAttributeValue("requestIntervalInMilliseconds", 60000);
 
         document.Save(webConfigPath);
-        return await SaveStateAsync(site, requestsPerMinute: Math.Max(1, request.RequestsPerMinute), cancellationToken: cancellationToken);
+        return await SaveStateAsync(site, requestsPerMinute: request.RequestsPerMinute, cancellationToken: cancellationToken);
+    }
+
+    /// <summary>Panelin yazdığı hız sınırını (ve eski şemanın geçersiz nitelikleri) kaldırır. Değişti mi?</summary>
+    internal static bool RemoveRateLimit(XDocument document)
+    {
+        var dynamicIpSecurity = document.Element("configuration")?
+            .Element("system.webServer")?
+            .Element("security")?
+            .Element("dynamicIpSecurity");
+        if (dynamicIpSecurity is null)
+        {
+            return false;
+        }
+
+        var changed = false;
+        foreach (var legacy in new[] { "denyByRequestRate", "maxRequests", "requestIntervalInMilliseconds" })
+        {
+            if (dynamicIpSecurity.Attribute(legacy) is { } attribute)
+            {
+                attribute.Remove();
+                changed = true;
+            }
+        }
+
+        // enableLoggingOnlyMode'u yalnız PANELİN yazdığı değer ("false") ise kaldır; yönetici "true" yazdıysa onundur.
+        if (string.Equals((string?)dynamicIpSecurity.Attribute("enableLoggingOnlyMode"), "false", StringComparison.OrdinalIgnoreCase))
+        {
+            dynamicIpSecurity.Attribute("enableLoggingOnlyMode")!.Remove();
+            changed = true;
+        }
+
+        var rule = dynamicIpSecurity.Element("denyByRequestRate");
+        if (rule is not null)
+        {
+            rule.Remove();
+            changed = true;
+        }
+
+        // Yöneticinin kendi eklediği başka dynamicIpSecurity ayarı (ör. denyByConcurrentRequests) varsa dokunma.
+        if (!dynamicIpSecurity.HasAttributes && !dynamicIpSecurity.Elements().Any())
+        {
+            dynamicIpSecurity.Remove();
+            changed = true;
+        }
+
+        return changed;
     }
 
     public async Task<SiteSecurityConfigurationDto> EnableBasicRulesAsync(string siteName, CancellationToken cancellationToken = default)

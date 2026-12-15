@@ -55,10 +55,9 @@ export async function applyAcl(siteName: string, principal: string, rights: stri
   return response.data.data;
 }
 
-export async function setRateLimit(siteName: string, requestsPerMinute: number, burst: number) {
+export async function setRateLimit(siteName: string, requestsPerMinute: number) {
   const response = await apiClient.post<ApiEnvelope<SiteSecurityConfiguration>>(`/sites/${encodeURIComponent(siteName)}/ratelimit`, {
-    requestsPerMinute,
-    burst
+    requestsPerMinute
   });
   return response.data.data;
 }
