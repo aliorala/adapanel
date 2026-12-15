@@ -11,6 +11,10 @@
       {{ notice }}
     </p>
 
+    <!-- Yarım kalmış SQL aktarımı kilidi her sekmede görünür: neden engellendiğini bilmeyen
+         yönetici motorun bozuk olduğunu sanır. Yalnız yönetici (uç da yönetici-only). -->
+    <DatabaseRestoreLocks v-if="isAdmin" :key="activeModule" />
+
     <div class="segmented-tabs primary-tabs" role="tablist">
       <button role="tab" :aria-selected="activeModule === 'databases'" :class="{ active: activeModule === 'databases' }" @click="activeModule = 'databases'">
         {{ t("panel.database.module.databases") }}
@@ -67,7 +71,7 @@
     <WebDbView v-else-if="activeModule === 'webdb'" />
     <CacheView v-else-if="activeModule === 'cache'" />
     <DbTransferView v-else-if="activeModule === 'transfer'" />
-    <DbToolSettingsView v-else-if="activeModule === 'settings'" />
+    <DbToolSettingsView v-else-if="activeModule === 'settings'" @open-user="openUserRemote" />
 
     <template v-else>
       <div class="module-toolbar engine-toolbar">
@@ -753,6 +757,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { CanceledError } from "axios";
 import { useI18n } from "vue-i18n";
+import DatabaseRestoreLocks from "../components/DatabaseRestoreLocks.vue";
 import PasswordField from "../components/PasswordField.vue";
 import QueryHistory from "../components/QueryHistory.vue";
 import ResourceConsumers from "../components/ResourceConsumers.vue";
@@ -1313,6 +1318,13 @@ function selectEngine(engine: string) {
   showDatabaseForm.value = false;
   showUserForm.value = false;
   databasesStore.selectEngine(engine);
+}
+
+// Uzak erişim özetinden bir kullanıcının ayarına git: Veritabanları > Uzak erişim bölümü.
+function openUserRemote(payload: { engine: string; userName: string }) {
+  activeModule.value = "databases";
+  selectEngine(payload.engine);
+  openSection("remote");
 }
 
 function openSection(section: WorkspaceSection) {

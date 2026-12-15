@@ -71,6 +71,19 @@ internal static partial class PostgreSqlHbaEditor
         return string.Join(newline, lines).TrimEnd('\n', '\r') + newline;
     }
 
+    /// <summary>
+    /// Bir rolün panel satırlarını <paramref name="entries"/> ile değiştirir; DİĞER rollerin panel
+    /// satırları korunur (blok tek parçadır: yalnız bu rolün satırlarıyla yeniden yazmak ötekilerini siler).
+    /// </summary>
+    public static string ReplaceUser(string? content, string userName, IReadOnlyList<HbaEntry> entries, string authMethod)
+    {
+        var merged = Read(content)
+            .Where(entry => !string.Equals(entry.User, userName, StringComparison.Ordinal))
+            .Concat(entries)
+            .ToList();
+        return Apply(content, merged, authMethod);
+    }
+
     /// <summary>Yönetilen bloktaki adresleri okur (panel "şu an ne yazıyor" diye motora sorabilsin).</summary>
     public static IReadOnlyList<HbaEntry> Read(string? content)
     {

@@ -56,28 +56,66 @@
         </div>
         <!-- Okunamadıysa DURUM ROZETİ GÖSTERİLMEZ: "Kapalı" demek, ölçemediğimizi ölçtük gibi
              sunmaktı ve kullanıcı açık olan bir erişimi kapalı sanıyordu. -->
-        <span v-if="remoteLoaded" :class="['status-pill', remote.enabled ? 'ok' : '']">
-          {{ remote.enabled ? t("panel.database.remote.on") : t("panel.database.remote.off") }}
+        <span v-if="remoteLoaded" :class="['status-pill', remoteStatus === 'on' ? 'ok' : remoteStatus === 'unknown' ? 'warn' : '']">
+          {{ t(`panel.database.remote.${remoteStatus}`) }}
         </span>
       </div>
       <p v-if="remoteError" class="notice error" role="alert">{{ remoteError }}</p>
       <p v-if="remoteLoading" class="empty-state" role="status">{{ t("panel.common.loading") }}</p>
-      <template v-if="remoteLoaded">
-      <div class="form-grid">
-        <label>
-          <span class="field-label">{{ t("panel.database.remote.ip") }}</span>
-          <input v-model.trim="remote.allowedIp" :disabled="remoteBusy" :placeholder="t('panel.database.remote.ipPlaceholder')" />
-        </label>
+      <!-- Durum okunamadıysa da kapatma düğmesi vardır: ölçemediğimiz bir portu kapatabilmek gerekir. -->
+      <div v-if="!remoteLoaded && !remoteLoading && remoteError" class="row-actions">
+        <button class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
+          {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.disable") }}
+        </button>
       </div>
+      <template v-if="remoteLoaded">
+      <!-- Kural durumu okunamadıysa "kapalı" denmez: ölçemediğimiz şeyi ölçtük gibi sunmak olurdu. -->
+      <p v-if="remote.warningKey" class="notice error" role="alert">{{ t(remote.warningKey) }}</p>
+
+      <div class="remote-block">
+        <span class="field-label">{{ t("panel.database.remote.openTo") }}</span>
+        <p v-if="remoteStatus === 'off'" class="hint">{{ t("panel.database.remote.closedNow", { port: remote.port }) }}</p>
+        <ul v-else-if="remoteStatus === 'on'" class="remote-list">
+          <li v-for="address in remote.firewallAddresses" :key="address">
+            <code>{{ isAnyAddress(address) ? t("panel.database.remote.everyone") : address }}</code>
+          </li>
+        </ul>
+        <p v-if="remote.anywhereOpen" class="notice error" role="alert">{{ t("panel.database.remote.anywhereOpenWarning", { port: remote.port }) }}</p>
+      </div>
+
+      <div class="remote-block">
+        <span class="field-label">{{ t("panel.database.remote.sourcesTitle") }}</span>
+        <p class="hint">{{ t("panel.database.remote.sourcesHint") }}</p>
+        <p v-if="remote.sources.length === 0" class="hint">{{ t("panel.database.remote.noSources") }}</p>
+        <ul v-else class="remote-list">
+          <li v-for="source in remote.sources" :key="source.userName" class="remote-source">
+            <strong>{{ source.userName }}</strong>
+            <span :class="['status-pill', source.mode === 'anywhere' ? 'danger' : 'warn']">
+              {{ t(`panel.database.remote.mode.${source.mode}`) }}
+            </span>
+            <code>{{ source.origins.map(origin => isAnyAddress(origin) ? t("panel.database.remote.everyone") : origin).join(", ") }}</code>
+            <button class="secondary compact" @click="emit('openUser', { engine: source.engine, userName: source.userName })">
+              {{ t("panel.database.remote.goToUser") }}
+            </button>
+          </li>
+        </ul>
+      </div>
+
+      <label v-if="!remote.enabled && hasAnywhereSource" class="checkbox-field remote-confirm">
+        <input v-model="confirmAnywhere" type="checkbox" :disabled="remoteBusy" />
+        <span>{{ t("panel.database.remote.confirmAnywhere") }}</span>
+      </label>
+
       <p v-if="remote.enabled" class="hint conn">
         {{ t("panel.database.remote.connInfo") }}
         <code>{{ remote.serverHost || "sunucu-ip" }}:{{ remote.port }}</code>
       </p>
       <div class="row-actions">
-        <button v-if="!remote.enabled" :disabled="remoteBusy" @click="setRemote(true)">
+        <button v-if="remoteStatus !== 'on'" :disabled="remoteBusy || !canEnable" @click="setRemote(true)">
           {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.enable") }}
         </button>
-        <button v-else class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
+        <!-- Kapatma her koşulda görünür: duvar durumu bilinmiyorken de (güvenli yön hiçbir koşula bağlanmaz). -->
+        <button v-if="remoteStatus !== 'off'" class="secondary" :disabled="remoteBusy" @click="setRemote(false)">
           {{ remoteBusy ? t("panel.database.remote.working") : t("panel.database.remote.disable") }}
         </button>
       </div>
@@ -88,14 +126,16 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { enableRedisExtension, getGlobalPhpSettings, updateGlobalPhpSettings, type SitePhpSettings } from "../api/php";
 import { getSessionEpoch } from "../api/client";
-import { getRemoteDbAccess, setRemoteDbAccess } from "../api/databases";
+import { getRemoteDbAccess, setRemoteDbAccess, type RemoteDbAccess } from "../api/databases";
 import { extractApiMessage } from "../stores/auth";
 
 const { t } = useI18n();
+// Kullanıcının uzak erişim ayarına git: üst ekran Veritabanları > Uzak erişim bölümünü açar.
+const emit = defineEmits<{ openUser: [payload: { engine: string; userName: string }] }>();
 const loading = ref(false);
 const saving = ref(false);
 const redisBusy = ref(false);
@@ -110,7 +150,20 @@ const form = reactive({
   maxExecutionTime: 300,
   displayErrors: false
 });
-const remote = reactive({ enabled: false, allowedIp: "", serverHost: "", port: 3306 });
+const remote = reactive<RemoteDbAccess>({
+  enabled: false, allowedIp: "", firewallAddresses: [], anywhereOpen: false, warningKey: "", sources: [], serverHost: "", port: 3306
+});
+const confirmAnywhere = ref(false);
+// Duvar kuralı OKUNAMADIYSA durum "bilinmiyor"dur, "kapalı" değil.
+const remoteStatus = computed<"on" | "off" | "unknown">(() => remote.warningKey ? "unknown" : remote.enabled ? "on" : "off");
+const hasAnywhereSource = computed(() => remote.sources.some(source => source.mode === "anywhere"));
+// Açılacak adres kullanıcı kayıtlarından gelir; kayıt yoksa açacak bir şey yok. "Her yer" kaydı ek onay ister.
+const canEnable = computed(() => remote.sources.length > 0 && (!hasAnywhereSource.value || confirmAnywhere.value));
+const isAnyAddress = (address: string) => ["any", "0.0.0.0/0", "::/0", "%"].includes(address.toLowerCase());
+function applyRemote(data: RemoteDbAccess) {
+  Object.assign(remote, data);
+  confirmAnywhere.value = false;
+}
 const remoteBusy = ref(false);
 const remoteLoading = ref(false);
 const remoteLoaded = ref(false);
@@ -198,10 +251,7 @@ async function loadRemote() {
   try {
     const data = await getRemoteDbAccess();
     if (!isCurrent()) return;
-    remote.enabled = data.enabled;
-    remote.allowedIp = data.allowedIp;
-    remote.serverHost = data.serverHost;
-    remote.port = data.port;
+    applyRemote(data);
     remoteLoaded.value = true;
   } catch (error) {
     // ÖLÇEMEDİK ≠ KAPALI. Sessizce geçilince `remote` başlangıç değerlerinde kalıyor
@@ -215,15 +265,18 @@ async function loadRemote() {
 }
 
 async function setRemote(enabled: boolean) {
-  if (!isCurrent() || !remoteLoaded.value || remoteLoading.value || remoteBusy.value) return;
+  if (!isCurrent() || remoteLoading.value || remoteBusy.value) return;
+  // Kapatma durum okunamasa da çalışır; etkinleştirme mevcut kayıtlar bilinmeden gitmez.
+  if (enabled && !remoteLoaded.value) return;
+  // Etkinleştirme yalnız kayıtlardan açılacak adres varsa ve (varsa) "her yer" onaylandıysa gider.
+  if (enabled && !canEnable.value) return;
   remoteBusy.value = true;
   try {
-    const data = await setRemoteDbAccess(enabled, remote.allowedIp);
+    const data = await setRemoteDbAccess(enabled, enabled && confirmAnywhere.value);
     if (!isCurrent()) return;
-    remote.enabled = data.enabled;
-    remote.allowedIp = data.allowedIp;
-    remote.serverHost = data.serverHost;
-    remote.port = data.port;
+    applyRemote(data);
+    remoteLoaded.value = true;
+    remoteError.value = "";
     showNotice(enabled ? t("panel.database.remote.enabledMsg") : t("panel.database.remote.disabledMsg"), false);
   } catch (error) {
     if (isCurrent()) showNotice(resolveApiMessage(error), true);
@@ -266,4 +319,8 @@ label:not(:where(.check-field, .checkbox-field, .checkbox-row)) { display: grid;
 .remote-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
 .remote-head h4 { margin: 0; }
 .conn code { font-weight: 700; }
+.remote-block { margin-top: 12px; }
+.remote-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.remote-source { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.remote-confirm { margin-top: 12px; }
 </style>

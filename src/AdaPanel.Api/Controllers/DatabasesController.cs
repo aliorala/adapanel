@@ -1,5 +1,6 @@
 using AdaPanel.Api.Extensions;
 using AdaPanel.Api.Security;
+using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Databases;
 using AdaPanel.Core.Interfaces;
@@ -293,7 +294,17 @@ public sealed class DatabasesController(
         [FromQuery] string host,
         CancellationToken cancellationToken)
     {
-        await databaseService.DeleteUserAsync(engine, userName, host, cancellationToken);
+        try
+        {
+            await databaseService.DeleteUserAsync(engine, userName, host, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey is "database.user_delete_cleanup_incomplete" or "database.user_delete_remote_cleanup_incomplete")
+        {
+            // The account itself is gone: the deletion must be in the audit trail even though cleanup was incomplete.
+            await WriteAuditAsync("database.user.deleted", engine, userName,
+                $"Database user for host '{host}' was removed, but cleanup was incomplete ({exception.MessageKey}): {exception.Details}");
+            throw;
+        }
         await WriteAuditAsync("database.user.deleted", engine, userName, $"Database user for host '{host}' was removed.");
         return Ok(ApiResponse<object>.Ok(new { engine, userName }, "database.user_deleted"));
     }
@@ -333,8 +344,8 @@ public sealed class DatabasesController(
         return Ok(ApiResponse<DatabaseTransferResultDto>.Ok(result, "database.transfer.success"));
     }
 
-    // profesyonel panel benzeri "Uzak Erişim": masaüstü istemcilerin (HeidiSQL/Workbench) bağlanabilmesi için 3306'yı
-    // yalnız belirtilen IP'ye açar/kapatır. MariaDB zaten dinler; gerçek kapı Windows Güvenlik Duvarı.
+    // "Uzak Erişim": 3306 portunu açar/kapatır. Açılacak adresler KULLANICI başına uzak erişim
+    // kayıtlarından gelir; bu uç adres kabul etmez. MariaDB zaten dinler; gerçek kapı Windows Güvenlik Duvarı.
     [HttpGet("remote-access")]
     public async Task<ActionResult<ApiResponse<RemoteDbAccessDto>>> GetRemoteAccessAsync(CancellationToken cancellationToken)
     {
@@ -351,8 +362,27 @@ public sealed class DatabasesController(
             request.Enabled ? "database.remote.enabled" : "database.remote.disabled",
             "mariadb",
             "mariadb",
-            $"Remote DB access enabled={request.Enabled}, ip={request.AllowedIp ?? "(any)"}.");
+            DescribeAppliedRemoteAccess(request, dto));
         return Ok(ApiResponse<RemoteDbAccessDto>.Ok(dto, request.Enabled ? "database.remote_enabled" : "database.remote_disabled"));
+    }
+
+    /// <summary>
+    /// Denetim kaydı İSTENENİ değil UYGULANANI yazar: güvenlik duvarından geri okunan adresler ve
+    /// onların hangi kullanıcı kayıtlarından geldiği. Kural okunamadıysa bu da açıkça yazılır.
+    /// </summary>
+    internal static string DescribeAppliedRemoteAccess(UpdateRemoteDbAccessRequest request, RemoteDbAccessDto applied)
+    {
+        var state = applied.WarningKey.Length > 0
+            ? $"rule state could not be verified ({applied.WarningKey})"
+            : applied.Enabled
+                ? $"rule now allows: {(applied.FirewallAddresses.Count == 0 ? "(nothing)" : string.Join(", ", applied.FirewallAddresses))}"
+                : "rule is not present (port closed)";
+        var sources = applied.Sources.Count == 0
+            ? "no user has remote access"
+            : "sources: " + string.Join("; ", applied.Sources.Select(source =>
+                $"{source.UserName} [{source.Mode}: {string.Join(", ", source.Origins)}]"));
+        return $"Remote DB access requested enabled={request.Enabled}, confirmAnywhere={request.ConfirmAnywhere}; "
+            + $"port {applied.Port} {state}; {sources}.";
     }
 
     /// <summary>
@@ -407,7 +437,9 @@ public sealed class DatabasesController(
             request.UserName,
             $"Remote access set to '{request.Mode}' (origins: {origins}); "
             + (request.ApplyFirewall
-                ? $"firewall rule for port {engine.Port} was rewritten."
+                ? $"firewall rule for port {engine.Port} was rewritten; it now allows: "
+                + (engine.WarningKey == "database.remote_firewall_unknown" ? "(could not be verified)"
+                    : engine.FirewallAllowedAddresses.Count == 0 ? "(nothing; rule removed)" : string.Join(", ", engine.FirewallAllowedAddresses)) + "."
                 : "firewall was NOT touched."));
 
         return Ok(ApiResponse<DatabaseRemoteAccessEngineDto>.Ok(engine, "database.remote_saved"));
