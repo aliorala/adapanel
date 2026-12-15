@@ -23,13 +23,25 @@ public sealed partial class PanelSecurityService(
     public async Task<SecuritySettingsDto> GetSettingsAsync(CancellationToken cancellationToken = default)
     {
         var secureEntryPath = await GetSecureEntryPathAsync(cancellationToken);
-        var allowedIpAddresses = await GetAllowedIpAddressesAsync(cancellationToken);
+        string[] allowedIpAddresses;
+        var corrupt = false;
+        try
+        {
+            allowedIpAddresses = await GetAllowedIpAddressesAsync(cancellationToken);
+        }
+        catch (StoredAllowListCorruptException)
+        {
+            // Ayar sayfası HATA vermesin: bozuk olduğu söylenir, kısıt geçerli sayılır (IsIpAllowedAsync kapalı kalır).
+            allowedIpAddresses = [];
+            corrupt = true;
+        }
 
         return new SecuritySettingsDto
         {
             SecureEntryPath = $"/{secureEntryPath}",
             AllowedIpAddresses = allowedIpAddresses,
-            HasIpRestrictions = allowedIpAddresses.Length > 0
+            HasIpRestrictions = allowedIpAddresses.Length > 0 || corrupt,
+            StoredListCorrupt = corrupt
         };
     }
 

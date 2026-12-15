@@ -7,6 +7,7 @@ using AdaPanel.Data.Persistence;
 using AdaPanel.Infrastructure.Subscriptions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using UsageTrafficCache = AdaPanel.Infrastructure.Subscriptions.SubscriptionEnforcementService.UsageTrafficCache;
@@ -260,6 +261,112 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         await servis.GetUsageAsync(Musteri);
 
         Assert.Equal(1, sayac.Cagri);
+    }
+
+    // --- ÜRETİM YOLU: gerçek ServiceCollection, Scoped ömürler, ValidateScopes açık ---
+
+    private sealed class OmurIzleyici
+    {
+        public int Okuma;
+        public readonly TaskCompletionSource Kapi = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Basladi = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly List<KapsamBagimliligi> Bagimliliklar = [];
+    }
+
+    /// <summary>İstek kapsamına bağlı Scoped bağımlılık (DbContext gibi): kapsam kapanınca kullanılamaz.</summary>
+    private sealed class KapsamBagimliligi(OmurIzleyici izleyici) : IDisposable
+    {
+        public bool Kapandi { get; private set; }
+        public void Kullan() => ObjectDisposedException.ThrowIf(Kapandi, this);
+        public void Dispose() => Kapandi = true;
+        public void Kaydet() { lock (izleyici.Bagimliliklar) izleyici.Bagimliliklar.Add(this); }
+    }
+
+    private sealed class OmurluIstatistik(KapsamBagimliligi bagimlilik, OmurIzleyici izleyici) : IWebStatisticsService
+    {
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+        {
+            bagimlilik.Kaydet();
+            Interlocked.Increment(ref izleyici.Okuma);
+            izleyici.Basladi.TrySetResult();
+            await izleyici.Kapi.Task.WaitAsync(cancellationToken);
+            bagimlilik.Kullan(); // kapsamı kapanmış bağımlılığa dokunulursa ObjectDisposedException
+            return new SiteTrafficDto { Bytes = 5, Measured = true };
+        }
+    }
+
+    private ServiceProvider UretimBenzeriKaynak(OmurIzleyici izleyici)
+    {
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        services.AddSingleton(izleyici);
+        services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(NullLoggerFactory.Instance);
+        services.AddSingleton(typeof(Microsoft.Extensions.Logging.ILogger<>), typeof(NullLogger<>));
+        // ServiceCollectionExtensions.cs ile AYNI ömürler: hepsi Scoped.
+        services.AddScoped(_ => new AdaPanelDbContext(new DbContextOptionsBuilder<AdaPanelDbContext>().UseSqlite(baglanti).Options));
+        services.AddScoped<ICustomerScopeService>(_ => new SahteAbonelik(trafikGb: 2));
+        services.AddScoped<IIisSiteService, SahteSiteKontrol>();
+        services.AddScoped<IAuditService, RecordingAuditService>();
+        services.AddScoped<KapsamBagimliligi>();
+        services.AddScoped<IWebStatisticsService, OmurluIstatistik>();
+        services.AddScoped<ISubscriptionEnforcementService, SubscriptionEnforcementService>();
+        return services.BuildServiceProvider(new Microsoft.Extensions.DependencyInjection.ServiceProviderOptions
+        {
+            ValidateScopes = true,
+            ValidateOnBuild = true
+        });
+    }
+
+    [Fact]
+    public async Task Uretim_yolu_iki_AYRI_istek_kapsami_tek_okuma_yapar_olcum_kapsami_kapanir()
+    {
+        UsageTrafficCache.Clear();
+        var izleyici = new OmurIzleyici();
+        izleyici.Kapi.SetResult();
+        await using var kaynak = UretimBenzeriKaynak(izleyici);
+
+        await using (var birinci = kaynak.CreateAsyncScope())
+            await birinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+        await using (var ikinci = kaynak.CreateAsyncScope())
+            await ikinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+
+        Assert.Equal(1, izleyici.Okuma);
+        // Ölçüm KENDİ kapsamında koştu ve iş bitince o kapsam kapandı (istek kapsamı olsaydı sızardı/ayrı olurdu).
+        var olcum = Assert.Single(izleyici.Bagimliliklar);
+        Assert.True(olcum.Kapandi);
+    }
+
+    [Fact]
+    public async Task Uretim_yolu_ilk_kapsam_olcum_surerken_kapanirsa_ikinci_istek_sonucu_alir_ObjectDisposed_yok()
+    {
+        UsageTrafficCache.Clear();
+        var izleyici = new OmurIzleyici();
+        await using var kaynak = UretimBenzeriKaynak(izleyici);
+
+        using var ilkIptal = new CancellationTokenSource();
+        var birinci = kaynak.CreateAsyncScope();
+        var ilkCagri = birinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>()
+            .GetUsageAsync(Musteri, ilkIptal.Token);
+        await izleyici.Basladi.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var ikinci = kaynak.CreateAsyncScope();
+        var ikinciCagri = ikinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+
+        // İlk istek kopar ve KAPSAMI kapanır; ölçüm hâlâ sürüyor.
+        ilkIptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ilkCagri);
+        await birinci.DisposeAsync();
+
+        izleyici.Kapi.SetResult();
+        var kullanim = await ikinciCagri;
+        await ikinci.DisposeAsync();
+
+        Assert.Equal(1, izleyici.Okuma);
+        Assert.True(kullanim.TrafficMeasured);
+        var olcum = Assert.Single(izleyici.Bagimliliklar);
+        Assert.True(olcum.Kapandi);
     }
 
     private SubscriptionEnforcementService YeniServis(IWebStatisticsService istatistik)

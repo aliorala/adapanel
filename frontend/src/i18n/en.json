@@ -378,6 +378,7 @@
   "panel.security.addCallerIp": "Add my address to the list",
   "panel.security.callerIpWarning": "If the list is not empty it must also include this address; a list without it is not saved.",
   "panel.security.loopbackWarning": "The list contains 127.0.0.1 / ::1. If the panel sits behind a reverse proxy (Nginx, IIS ARR), every outside request appears to come from this address, so this entry may open the panel to everyone. Keep it only if the panel listens directly.",
+  "panel.security.storedListCorrupt": "The stored IP allow-list is corrupt; the panel stays closed to everyone for safety. Recovery: create config\\recover-access.flag on the server and restart the service (the list is cleared), then define the list again.",
   "sites.traffic_logging.repaired": "The log field (sc-bytes) was enabled.",
   "sites.traffic_logging.unchanged": "The log field was left unchanged.",
   "panel.users.title": "User management",

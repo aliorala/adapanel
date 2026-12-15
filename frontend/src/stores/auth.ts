@@ -59,6 +59,7 @@ export type SecuritySettings = {
   hasIpRestrictions: boolean;
   /** Sunucunun isteği yapan kişiyi gördüğü adres (liste bu adresi içermiyorsa kayıt reddedilir). */
   callerIpAddress?: string;
+  storedListCorrupt?: boolean;
 };
 
 export type ManagedUser = {

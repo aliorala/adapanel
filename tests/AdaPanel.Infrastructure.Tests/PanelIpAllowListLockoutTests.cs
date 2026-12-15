@@ -149,4 +149,17 @@ public sealed class PanelIpAllowListLockoutTests : IDisposable
         // Başka bozuk değer ayrı sayılır.
         Assert.True(PanelSecurityService.ShouldLogCorruption(key + "-baska", t0.AddSeconds(5)));
     }
+
+    [Fact]
+    public async Task SettingsScreen_DoesNotThrow_OnCorruptList_AndSaysSo()
+    {
+        db.Settings.Add(new AdaPanel.Core.Entities.PanelSetting { Key = PanelSettingKeys.AllowedIpAddresses, Value = "bozuk-adres", UpdatedAtUtc = DateTime.UtcNow });
+        await db.SaveChangesAsync();
+
+        var ayarlar = await servis.GetSettingsAsync();
+
+        Assert.True(ayarlar.StoredListCorrupt);
+        Assert.True(ayarlar.HasIpRestrictions); // kısıt geçerli sayılır, "kısıt yok" gibi görünmez
+        Assert.True(ayarlar.WithCaller("1.2.3.4").StoredListCorrupt);
+    }
 }

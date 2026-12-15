@@ -378,6 +378,7 @@
   "panel.security.addCallerIp": "Adresimi listeye ekle",
   "panel.security.callerIpWarning": "Liste doluysa bu adres de listede olmalıdır; olmayan liste kaydedilmez.",
   "panel.security.loopbackWarning": "Listede 127.0.0.1 / ::1 var. Panel öndeki bir ters vekilin (Nginx, IIS ARR) arkasındaysa dışarıdan gelen her istek bu adresten görünür; bu kayıt herkese kapıyı açabilir. Yalnızca panel doğrudan dinliyorsa tutun.",
+  "panel.security.storedListCorrupt": "Kayıtlı IP izin listesi bozuk; panel güvenlik için herkese kapalı. Çıkış yolu: sunucuda config\\recover-access.flag dosyasını oluşturup servisi yeniden başlatın (liste temizlenir), sonra listeyi yeniden tanımlayın.",
   "sites.traffic_logging.repaired": "Günlük alanı (sc-bytes) açıldı.",
   "sites.traffic_logging.unchanged": "Günlük alanında değişiklik yapılmadı.",
   "panel.users.title": "Kullanıcı yönetimi",

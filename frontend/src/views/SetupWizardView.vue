@@ -647,6 +647,7 @@
               {{ t("panel.security.callerIp", { ip: callerIpAddress }) }}
               <button v-if="!callerIpListed" type="button" class="compact" data-testid="security-add-caller-ip" @click="addCallerIpToList">{{ t("panel.security.addCallerIp") }}</button>
             </span>
+            <span v-if="authStore.securitySettings?.storedListCorrupt" class="notice error" role="alert" data-testid="security-list-corrupt">{{ t("panel.security.storedListCorrupt") }}</span>
             <span class="meta">{{ t("panel.security.callerIpWarning") }}</span>
             <span v-if="hasLoopbackEntry" class="notice error" role="alert" data-testid="security-loopback-warning">{{ t("panel.security.loopbackWarning") }}</span>
           </label>
