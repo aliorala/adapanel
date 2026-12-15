@@ -3837,6 +3837,7 @@
   "backup.database_dump_empty": "Veritabanı dökümü boş döndü, yedeğe girmedi: {target}",
   "backup.database_dump_failed": "Veritabanı dökümü alınamadı: {target}",
   "backup.mail_domain_failed": "Posta alan adı okunamadı: {target}",
+  "backup.mail_messages_failed": "Posta iletileri bu yedeğe KONMADI ({target}); yedek uyarılarla tamamlandı. Neden kaydın uyarı ayrıntısında yazar (ör. posta sunucusunun JMAP adresine TLS bağlantısı kurulamadı). Posta hesapları bu yedekten geri getirilemez.",
   "backup.site_config_missing": "Yedekte sitenin yapılandırması yok; site yeniden kurulamadı: {target}",
   "backup.site_target_unavailable": "IIS sitesi veya hedef klasör doğrulanamadığı için bu site atlandı: {target}",
   "backup.site_create_failed": "Site yeniden kurulamadı: {target}",

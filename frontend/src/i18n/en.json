@@ -3837,6 +3837,7 @@
   "backup.database_dump_empty": "The database dump came back empty and was not included: {target}",
   "backup.database_dump_failed": "Could not dump the database: {target}",
   "backup.mail_domain_failed": "Could not read the mail domain: {target}",
+  "backup.mail_messages_failed": "Mailbox messages were NOT included in this backup ({target}); it completed with warnings. The reason is in the warning detail (for example the TLS connection to the mail server's JMAP address failed). Mailboxes cannot be restored from this backup.",
   "backup.site_config_missing": "The archive has no site configuration, so the site could not be recreated: {target}",
   "backup.site_target_unavailable": "The IIS site or destination directory could not be verified. Site skipped: {target}",
   "backup.site_create_failed": "The site could not be recreated: {target}",

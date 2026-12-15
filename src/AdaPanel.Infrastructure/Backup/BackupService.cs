@@ -74,7 +74,10 @@ public sealed partial class BackupService(
     IMailBackupRuntime? mailBackupRuntime = null,
     IConcurrencyLock? concurrencyLock = null,
     BackupNetworkTrustService? networkTrust = null,
-    IBackupSnapshotRuntime? snapshotRuntime = null) : IBackupService
+    IBackupSnapshotRuntime? snapshotRuntime = null,
+    // İSTEĞE BAĞLI: yedek "uyarılarla tamamlandı" olduğunda (ör. posta alınamadı) yöneticiye haber
+    // verir. Verilmezse yalnız kayıt/liste uyarısı kalır.
+    INotificationService? notificationService = null) : IBackupService
 {
     private readonly IConcurrencyLock siteGates = concurrencyLock ?? new AdaPanel.Infrastructure.Services.ConcurrencyLock();
 
@@ -1316,6 +1319,7 @@ public sealed partial class BackupService(
         var includedDatabases = new List<BackupDatabaseRef>();
         var includedComponents = new List<BackupComponentRef>();
         var mailMessages = MailMessageOutcome.NotRequested;
+        List<BackupRestoreWarningDto> postaBildirimi = [];
         using var artifact = PendingBackupArtifact.Reserve(targetPath);
         await using (var zipStream = new FileStream(targetPath, FileMode.Open, FileAccess.Write))
         using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
@@ -1364,35 +1368,69 @@ public sealed partial class BackupService(
 
             if (request.IncludeMail)
             {
-                var mailDomain = site.Name.ToLowerInvariant();
-
-                try
-                {
-                    // (1) ENVANTER: hesap/alias/yönlendirme listesi. TEK BİR İLETİ İÇERMEZ.
-                    // İletiler (2)'de ayrıca arşivlenir; envanter, iletiler alınamasa bile hesapların
-                    // yeniden kurulabilmesi için değerlidir ve bu yüzden korunuyor.
-                    var mailWorkspace = await mailService.GetWorkspaceAsync(mailDomain, cancellationToken);
-                    var mailJson = System.Text.Json.JsonSerializer.Serialize(mailWorkspace, BackupJsonOptions);
-                    AddTextEntry(archive, $"mail/{mailDomain}.json", mailJson);
-                    includedParts.Add("mail-inventory");
-                    includedComponents.Add(new() { Kind = "mail-inventory", Source = mailDomain });
-                }
-                catch
-                {
-                    // Mail kurulu değilse/alan adı yoksa sessizce atla — yedek yine de tamam.
-                }
-
-                // (2) GERÇEK POSTA (İLETİLER). Hesap başına vandelay arşivi; sunucu ÇALIŞIRKEN.
+                // POSTA ALAN ADI SİTE ADINDAN TÜRETİLMEZ: gerçek posta alan adı kayıtlarından bulunur.
                 //
-                // KISMİ BAŞARI DÜRÜSTÇE TAŞINIR: tek bir hesap bile alınamazsa "mail-messages"
-                // parçası EKLENMEZ ve manifest neyin eksik olduğunu söyler. Geri yüklenemeyecek bir
-                // arşiv üretip "yedeklendi" demek, hiç yedeklememekten KÖTÜDÜR.
-                mailMessages = await TryArchiveMailMessagesAsync(archive, mailDomain, cancellationToken);
-                if (mailMessages.Included)
+                // ÖLÇÜLEN HATA: alan adı `site.Name.ToLowerInvariant()` idi. Site "www.ornek.com" ya da
+                // "ornek-panel" adındaysa posta alan adı ("ornek.com") ile eşleşmiyor; envanter
+                // sessizce atlanıyor (boş catch), iletiler de yanlış ada soruluyordu. Alınamayan posta
+                // kullanıcıya HİÇ söylenmiyordu.
+                var postaUyarilari = new List<BackupRestoreWarningDto>();
+                var domainler = await ResolveSiteMailDomainsAsync(site, postaUyarilari, cancellationToken);
+                var tumIletiler = domainler.Count > 0;
+                var iletiNedenleri = new List<string>();
+                foreach (var mailDomain in domainler)
                 {
-                    includedParts.Add("mail-messages");
-                    includedComponents.Add(new() { Kind = "mail-messages", Source = mailDomain });
+                    try
+                    {
+                        // (1) ENVANTER: hesap/alias/yönlendirme listesi. TEK BİR İLETİ İÇERMEZ.
+                        // İletiler (2)'de ayrıca arşivlenir; envanter, iletiler alınamasa bile hesapların
+                        // yeniden kurulabilmesi için değerlidir ve bu yüzden korunuyor.
+                        var mailWorkspace = await mailService.GetWorkspaceAsync(mailDomain, cancellationToken);
+                        var mailJson = System.Text.Json.JsonSerializer.Serialize(mailWorkspace, BackupJsonOptions);
+                        AddTextEntry(archive, $"mail/{mailDomain}.json", mailJson);
+                        includedParts.Add("mail-inventory");
+                        includedComponents.Add(new() { Kind = "mail-inventory", Source = mailDomain });
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        postaUyarilari.Add(new BackupRestoreWarningDto
+                        {
+                            MessageKey = "backup.mail_domain_failed",
+                            Target = mailDomain,
+                            Detail = exception.Message
+                        });
+                    }
+
+                    // (2) GERÇEK POSTA (İLETİLER). Hesap başına vandelay arşivi; sunucu ÇALIŞIRKEN.
+                    //
+                    // KISMİ BAŞARI DÜRÜSTÇE TAŞINIR: tek bir hesap bile alınamazsa "mail-messages"
+                    // parçası EKLENMEZ ve manifest neyin eksik olduğunu söyler. Geri yüklenemeyecek bir
+                    // arşiv üretip "yedeklendi" demek, hiç yedeklememekten KÖTÜDÜR.
+                    var sonucIleti = await TryArchiveMailMessagesAsync(archive, mailDomain, cancellationToken);
+                    if (sonucIleti.Included)
+                    {
+                        includedParts.Add("mail-messages");
+                        includedComponents.Add(new() { Kind = "mail-messages", Source = mailDomain });
+                    }
+                    else
+                    {
+                        tumIletiler = false;
+                        if (sonucIleti.Failed)
+                        {
+                            iletiNedenleri.Add($"{mailDomain}: {sonucIleti.Reason}");
+                            postaUyarilari.Add(new BackupRestoreWarningDto
+                            {
+                                MessageKey = "backup.mail_messages_failed",
+                                Target = mailDomain,
+                                Detail = sonucIleti.Reason
+                            });
+                        }
+                    }
                 }
+
+                mailMessages = new MailMessageOutcome(tumIletiler, string.Join(" | ", iletiNedenleri));
+                postaBildirimi = postaUyarilari;
+                icerikUyarilari.AddRange(postaUyarilari);
             }
 
             WriteChainEntries(archive, plan.Stamp, indeks, fark);
@@ -1426,7 +1464,7 @@ public sealed partial class BackupService(
             includedComponents.Add(new() { Kind = "files", Source = site.Name });
 
         artifact.Keep(); // Ownership passes to finalization, including cancellation after publication.
-        return await FinalizeBackupAsync(
+        var siteKaydi = await FinalizeBackupAsync(
             targetPath,
             fileName,
             "site",
@@ -1442,6 +1480,87 @@ public sealed partial class BackupService(
             contentWarnings: icerikUyarilari,
             includedDatabases: includedDatabases,
             includedComponents: includedComponents);
+        await NotifyMailWarningsAsync(site.Name, siteKaydi, postaBildirimi, cancellationToken);
+        return siteKaydi;
+    }
+
+    /// <summary>
+    /// Siteye ait POSTA ALAN ADLARINI gerçek posta alan adı kayıtlarından bulur: alan adı site adına ya da
+    /// bağlama ana makinelerinden birine eşit ya da onların üst alan adıdır (en uzun eşleşme kazanır).
+    /// Eşleşme yoksa sitede posta YOKTUR ve uyarı üretilmez; posta hizmeti okunamıyorsa (kuruluysa) uyarı üretilir.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> ResolveSiteMailDomainsAsync(
+        AdaPanel.Core.Dtos.Sites.SiteDto site, List<BackupRestoreWarningDto> warnings, CancellationToken cancellationToken)
+    {
+        AdaPanel.Core.Dtos.Mail.MailWorkspaceDto workspace;
+        try
+        {
+            workspace = await mailService.GetWorkspaceAsync(null, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            warnings.Add(new BackupRestoreWarningDto
+            {
+                MessageKey = "backup.mail_domain_failed",
+                Target = site.Name,
+                Detail = exception.Message
+            });
+            return [];
+        }
+
+        if (!workspace.Installed) return [];   // Posta hizmeti hiç kurulu değil: sitede posta yok, uyarı yok.
+        if (!workspace.Configured)
+        {
+            // Kurulu ama sunucuya bağlanılamıyor: sitenin postası var mı BİLİNEMİYOR; söylenir.
+            warnings.Add(new BackupRestoreWarningDto
+            {
+                MessageKey = "backup.mail_domain_failed",
+                Target = site.Name,
+                Detail = "mail_service=not_configured_or_unreachable"
+            });
+            return [];
+        }
+
+        var hosts = new[] { site.Name }
+            .Concat(site.Bindings.Select(binding => binding.HostName))
+            .Select(host => (host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(host => host.Length > 0 && host != "*")
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var secilen = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var host in hosts)
+        {
+            var eslesen = workspace.Domains
+                .Select(domain => domain.Name.Trim().TrimEnd('.').ToLowerInvariant())
+                .Where(ad => ad.Length > 0 && (host == ad || host.EndsWith("." + ad, StringComparison.Ordinal)))
+                .OrderByDescending(ad => ad.Length)
+                .FirstOrDefault();
+            if (eslesen is not null) secilen.Add(eslesen);
+        }
+
+        return secilen.ToArray();
+    }
+
+    /// <summary>Posta uyarısı olan yedek için yöneticiye e-posta/webhook gönderir (ayar varsa). Hata yutulmaz, günlüğe yazılır.</summary>
+    private async Task NotifyMailWarningsAsync(
+        string siteName, BackupRecordDto record, IReadOnlyCollection<BackupRestoreWarningDto> warnings, CancellationToken cancellationToken)
+    {
+        if (notificationService is null || warnings.Count == 0) return;
+        var subject = $"AdaPanel: {siteName} yedeği uyarılarla tamamlandı (posta)";
+        var body = $"Yedek: {record.Name}\r\nDurum: {record.Status}\r\n" + string.Join("\r\n",
+            warnings.Select(warning => $"- {warning.MessageKey} [{warning.Target}] {warning.Detail}"));
+        try
+        {
+            var settings = await notificationService.GetSettingsAsync(cancellationToken);
+            if (await notificationService.IsEmailConfiguredAsync(cancellationToken) && !string.IsNullOrWhiteSpace(settings.ToEmail))
+                await notificationService.SendEmailAsync(subject, body, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(settings.WebhookUrl))
+                await notificationService.SendWebhookAsync("adapanel.backup.warning", body, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogWarning(exception, "Yedek uyarısı bildirimi gönderilemedi: {Site}", siteName);
+        }
     }
 
     private async Task<string> ResolveSiteArchiveOwnerAsync(
@@ -1473,7 +1592,7 @@ public sealed partial class BackupService(
     internal const string MailMessagesPrefix = "mail-messages/";
 
     /// <summary>Posta iletilerinin arşive girip girmediği ve GİRMEDİYSE nedeni.</summary>
-    internal readonly record struct MailMessageOutcome(bool Included, string Reason)
+    internal readonly record struct MailMessageOutcome(bool Included, string Reason, bool Failed = true)
     {
         internal static readonly MailMessageOutcome NotRequested = new(false, string.Empty);
     }
@@ -1503,6 +1622,7 @@ public sealed partial class BackupService(
                 "Posta arşivleyici (vandelay) yapılandırılmamış; bu yedek posta İLETİLERİNİ içermiyor.");
         }
 
+        // (mailArchiver yoksa yukarıdaki dönüş Failed=true: kullanıcı posta istedi, iletiler alınamadı.)
         // Hesap arşivleri önce geçici bir klasöre yazılır: vandelay dosyaya yazan bir araçtır,
         // doğrudan zip akışına yazamaz.
         var temp = Path.Combine(Path.GetTempPath(), "ada-mail-" + Guid.NewGuid().ToString("N"));
@@ -1515,7 +1635,8 @@ public sealed partial class BackupService(
                     ? string.Join(" | ", sonuc.Failures)
                     : $"'{mailDomain}' için arşivlenecek posta hesabı bulunamadı.";
                 logger?.LogWarning("Site yedeğine posta iletileri KONMADI ({Domain}): {Reason}", mailDomain, neden);
-                return new MailMessageOutcome(false, neden);
+                // Hesabı olmayan alan adı HATA DEĞİLDİR (uyarı üretmez); başarısızlık listesi doluysa hatadır.
+                return new MailMessageOutcome(false, neden, Failed: sonuc.Failures.Count > 0);
             }
 
             foreach (var hesap in sonuc.Accounts)

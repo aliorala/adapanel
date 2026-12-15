@@ -284,6 +284,84 @@ public sealed class MailPerSiteBackupTests
         }
     }
 
+    // ===========================================================================================
+    // H1 madde 9: posta alan adı gerçek kayıtlardan bulunur; alınamayan posta SÖYLENİR
+    // ===========================================================================================
+
+    [Fact]
+    public async Task Mail_domain_is_found_from_real_domain_records_not_from_the_site_name()
+    {
+        using var alan = new PostaAlani();
+        var servis = alan.ServisKur(SahteArsivleyici.Basarili(["kutu@" + Site]));
+
+        // Site adı "www.ornek.com"; posta alan adı kayıtlarda "ornek.com".
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi("www." + Site), alan.Iptal);
+
+        Assert.Contains($"mail/{Site}.json", alan.Girdiler(kayit));
+        Assert.Equal($"mail-messages/{Site}/kutu@{Site}.sqlite", Assert.Single(alan.PostaGirdileri(kayit)));
+        Assert.Empty(kayit.Warnings);
+    }
+
+    [Fact]
+    public async Task Failed_mail_messages_make_the_backup_completed_with_warnings_and_notify()
+    {
+        using var alan = new PostaAlani();
+        var bildirim = new SahteBildirim();
+        var arsivleyici = SahteArsivleyici.OnKontrolDusuyor(
+            "Stalwart'in duyurdugu JMAP adresi bu sunucudan ulasilamiyor: The SSL connection could not be established");
+        var servis = alan.ServisKur(arsivleyici, bildirim: bildirim);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+
+        Assert.Equal("created_with_errors", kayit.Status);
+        var uyari = Assert.Single(kayit.Warnings, w => w.MessageKey == "backup.mail_messages_failed");
+        Assert.Equal(Site, uyari.Target);
+        Assert.Contains("SSL", uyari.Detail, StringComparison.Ordinal);
+        Assert.Single(bildirim.Epostalar);
+        Assert.Single(bildirim.Webhooklar);
+        var listelenen = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
+        Assert.Equal("created_with_errors", listelenen.Status);
+    }
+
+    [Fact]
+    public async Task Site_without_any_mail_domain_gets_no_warning_and_no_notification()
+    {
+        using var alan = new PostaAlani();
+        var bildirim = new SahteBildirim();
+        var servis = alan.ServisKur(SahteArsivleyici.OnKontrolDusuyor("kullanilmamali"), postaDomainleri: ["baska.com"], bildirim: bildirim);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+
+        Assert.Empty(kayit.Warnings);
+        Assert.Equal("created", kayit.Status);
+        Assert.Empty(bildirim.Epostalar);
+    }
+
+    [Fact]
+    public async Task Mail_service_not_installed_means_no_mail_and_no_warning()
+    {
+        using var alan = new PostaAlani();
+        var servis = alan.ServisKur(SahteArsivleyici.OnKontrolDusuyor("kullanilmamali"), postaKurulu: false);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+
+        Assert.Empty(kayit.Warnings);
+    }
+
+    private sealed class SahteBildirim : INotificationService
+    {
+        public List<string> Epostalar { get; } = [];
+        public List<string> Webhooklar { get; } = [];
+        public Task<AdaPanel.Core.Dtos.Notifications.NotificationSettingsDto> GetSettingsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new AdaPanel.Core.Dtos.Notifications.NotificationSettingsDto { ToEmail = "yonetici@example.test", WebhookUrl = "https://hook.example.test/x" });
+        public Task<AdaPanel.Core.Dtos.Notifications.NotificationSettingsDto> UpdateSettingsAsync(AdaPanel.Core.Dtos.Notifications.UpdateNotificationSettingsRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task SendEmailAsync(string subject, string body, CancellationToken cancellationToken = default) { Epostalar.Add(subject); return Task.CompletedTask; }
+        public Task SendEmailToAsync(string toEmail, string subject, string body, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> IsEmailConfiguredAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task SendWebhookAsync(string eventName, string body, CancellationToken cancellationToken = default) { Webhooklar.Add(eventName); return Task.CompletedTask; }
+        public Task TestAsync(AdaPanel.Core.Dtos.Notifications.TestNotificationRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
     private sealed class PostaAlani : IDisposable
     {
         private readonly CancellationTokenSource _iptal = new(TimeSpan.FromSeconds(60));
@@ -310,10 +388,11 @@ public sealed class MailPerSiteBackupTests
 
         public CancellationToken Iptal => _iptal.Token;
 
-        public BackupService ServisKur(IMailAccountArchiver? arsivleyici) =>
+        public BackupService ServisKur(IMailAccountArchiver? arsivleyici, string[]? postaDomainleri = null,
+            INotificationService? bildirim = null, bool postaKurulu = true) =>
             new(new SahteSiteServisi(SiteKoku),
                 null!,
-                new SahtePostaServisi(),
+                new SahtePostaServisi(postaDomainleri ?? [Site], postaKurulu),
                 new SahteTercihServisi(YedekKoku),
                 null!,
                 DosyaDeposu,
@@ -322,11 +401,12 @@ public sealed class MailPerSiteBackupTests
                 logger: null,
                 customerScopes: null,
                 databaseOwnership: null,
-                mailArchiver: arsivleyici);
+                mailArchiver: arsivleyici,
+                notificationService: bildirim);
 
-        public BackupSiteRequest SiteIstegi() => new()
+        public BackupSiteRequest SiteIstegi(string? siteAdi = null) => new()
         {
-            SiteName = Site,
+            SiteName = siteAdi ?? Site,
             IncludeFiles = true,
             IncludeConfig = false,
             IncludeMail = true,
@@ -398,10 +478,14 @@ public sealed class MailPerSiteBackupTests
         }
     }
 
-    private sealed class SahtePostaServisi : IMailService
+    private sealed class SahtePostaServisi(string[] domainler, bool kurulu = true) : IMailService
     {
         public Task<MailWorkspaceDto> GetWorkspaceAsync(string? domain, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new MailWorkspaceDto { Installed = true, Configured = true, SelectedDomain = domain ?? string.Empty });
+            Task.FromResult(new MailWorkspaceDto
+            {
+                Installed = kurulu, Configured = kurulu, SelectedDomain = domain ?? string.Empty,
+                Domains = domainler.Select(ad => new MailDomainDto { Name = ad }).ToArray()
+            });
 
         public Task<MailWorkspaceDto> ConfigureAsync(ConfigureMailRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<MailWorkspaceDto> CreateDomainAsync(CreateMailDomainRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
