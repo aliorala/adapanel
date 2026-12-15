@@ -57,6 +57,8 @@ export type SecuritySettings = {
   secureEntryPath: string;
   allowedIpAddresses: string[];
   hasIpRestrictions: boolean;
+  /** Sunucunun isteği yapan kişiyi gördüğü adres (liste bu adresi içermiyorsa kayıt reddedilir). */
+  callerIpAddress?: string;
 };
 
 export type ManagedUser = {

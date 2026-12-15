@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using AdaPanel.Core.Common;
 using AdaPanel.Core.Constants;
 using AdaPanel.Core.Dtos.Security;
 using AdaPanel.Core.Entities;
@@ -49,6 +50,15 @@ public sealed partial class PanelSecurityService(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+        // KENDİNİ KİLİTLEME KORUMASI: liste doluysa KAYDEDENİN sunucunun gördüğü adresi listede
+        // olmak zorunda. Aksi hâlde kayıt anında yönetici panelin dışında kalır; ters vekil
+        // olmadığı için konsoldan (127.0.0.1) bile girilemez. Adres bilinmiyorsa da reddedilir
+        // (kapalı kalan taraf: bilmediğimiz adresi "izinli" saymayız). Kayıt YAZILMADAN reddedilir.
+        if (normalizedIps.Length > 0 && !ContainsAddress(normalizedIps, ipAddress))
+        {
+            throw new AppException("security.ip_self_lockout", 400, 400, ipAddress ?? string.Empty);
+        }
+
         UpsertSetting(PanelSettingKeys.SecureEntryPath, secureEntryPath);
         UpsertSetting(PanelSettingKeys.AllowedIpAddresses, string.Join(',', normalizedIps));
 
@@ -82,6 +92,16 @@ public sealed partial class PanelSecurityService(
             return true;
         }
 
+        if (string.IsNullOrWhiteSpace(ipAddress))
+        {
+            return false;
+        }
+
+        return ContainsAddress(allowedIpAddresses, ipAddress);
+    }
+
+    private static bool ContainsAddress(string[] allowedIpAddresses, string? ipAddress)
+    {
         if (string.IsNullOrWhiteSpace(ipAddress))
         {
             return false;

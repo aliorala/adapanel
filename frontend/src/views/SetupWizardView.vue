@@ -643,6 +643,11 @@
           <label class="stacked-field">
             <span class="field-label">{{ t("panel.security.allowedIps") }}</span>
             <textarea v-model="securityForm.allowedIpAddressesText" rows="4" :placeholder="t('panel.security.allowedIpsPlaceholder')"></textarea>
+            <span v-if="callerIpAddress" class="meta" data-testid="security-caller-ip">
+              {{ t("panel.security.callerIp", { ip: callerIpAddress }) }}
+              <button v-if="!callerIpListed" type="button" class="compact" data-testid="security-add-caller-ip" @click="addCallerIpToList">{{ t("panel.security.addCallerIp") }}</button>
+            </span>
+            <span class="meta">{{ t("panel.security.callerIpWarning") }}</span>
           </label>
         </div>
         <div class="row-actions">
@@ -1862,6 +1867,18 @@ async function loadPanelUpdate() {
 
 async function saveSecuritySettings() {
   try {
+const callerIpAddress = computed(() => authStore.securitySettings?.callerIpAddress ?? "");
+const callerIpListed = computed(() => {
+  const entries = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
+  return entries.length === 0 || entries.includes(callerIpAddress.value);
+});
+
+function addCallerIpToList() {
+  if (!callerIpAddress.value || callerIpListed.value) return;
+  const current = securityForm.allowedIpAddressesText.trim();
+  securityForm.allowedIpAddressesText = current ? `${current}\n${callerIpAddress.value}` : callerIpAddress.value;
+}
+
     const allowedIpAddresses = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
     const previousPath = readSecureEntryPath();
     const updated = await authStore.updateSecuritySettings({

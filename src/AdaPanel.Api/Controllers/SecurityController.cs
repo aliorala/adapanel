@@ -87,7 +87,7 @@ public sealed class SecurityController(
     public async Task<ActionResult<ApiResponse<SecuritySettingsDto>>> GetSettingsAsync(CancellationToken cancellationToken)
     {
         var settings = await panelSecurityService.GetSettingsAsync(cancellationToken);
-        return Ok(ApiResponse<SecuritySettingsDto>.Ok(settings));
+        return Ok(ApiResponse<SecuritySettingsDto>.Ok(settings.WithCaller(HttpContext.Connection.RemoteIpAddress?.ToString())));
     }
 
     [HttpPut("settings")]
@@ -101,7 +101,7 @@ public sealed class SecurityController(
             HttpContext.Connection.RemoteIpAddress?.ToString(),
             cancellationToken);
 
-        return Ok(ApiResponse<SecuritySettingsDto>.Ok(settings, "security.settings.updated"));
+        return Ok(ApiResponse<SecuritySettingsDto>.Ok(settings.WithCaller(HttpContext.Connection.RemoteIpAddress?.ToString()), "security.settings.updated"));
     }
 
     [HttpGet("/api/v1/sites/{siteName}/security")]

@@ -27,6 +27,7 @@
   "setup.webdb_deploy_failed": "phpMyAdmin was installed but its IIS publication could not be completed.",
   "security.invalid_entry_path": "The secure entry path could not be validated.",
   "security.ip_not_allowed": "This IP address is not allowed to access the panel.",
+  "security.ip_self_lockout": "This list does not include your current address; saving it would lock you out of the panel. Add your address and save again.",
   "security.invalid_ip_address": "The IP restriction list contains an invalid address.",
   "security.settings.updated": "Security settings were updated.",
   "auth.unauthorized": "You need to sign in first.",

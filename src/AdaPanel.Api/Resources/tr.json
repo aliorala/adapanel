@@ -27,6 +27,7 @@
   "setup.webdb_deploy_failed": "phpMyAdmin kuruldu ancak IIS yayını tamamlanamadı.",
   "security.invalid_entry_path": "Güvenli giriş yolu doğrulanamadı.",
   "security.ip_not_allowed": "Bu IP adresinin panele erişimine izin verilmiyor.",
+  "security.ip_self_lockout": "Bu liste şu anki adresinizi içermiyor; kaydedilirse panelin dışında kalırdınız. Adresinizi ekleyip yeniden kaydedin.",
   "security.invalid_ip_address": "IP kısıt listesinde geçersiz bir adres var.",
   "security.settings.updated": "Güvenlik ayarları güncellendi.",
   "auth.unauthorized": "Oturum açmanız gerekiyor.",
