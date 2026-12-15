@@ -20,6 +20,24 @@ public static class CustomerAccess
 
     public static bool IsReseller(ClaimsPrincipal user) => user.IsInRole("Reseller");
 
+    /// <summary>
+    /// Sitenin sahibi; sahip BELİRSİZSE (<c>sites.owner_ambiguous</c>) YÖNETİCİ için null döner (kota hiç kimseye
+    /// yazılmaz, işlem sürer; uyarıyı kapsam servisi günlüğe yazar), kiracı için istisna aynen yükselir (kapalı kalır).
+    /// Yöneticinin yetkisi sahipliğe bağlı değildir.
+    /// </summary>
+    public static async Task<Guid?> ResolveSiteOwnerForActorAsync(
+        ICustomerScopeService scopes, ClaimsPrincipal user, string siteName, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await scopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+        }
+        catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous" && user.IsInRole("Administrator"))
+        {
+            return null;
+        }
+    }
+
     /// <summary>Kapsam denetimine tabi rol mü (Customer veya Reseller).</summary>
     public static bool IsScoped(ClaimsPrincipal user) => IsCustomer(user) || IsReseller(user);
 

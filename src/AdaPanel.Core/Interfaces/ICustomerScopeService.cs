@@ -24,11 +24,20 @@ public sealed record CustomerScope(
     DateTime? SuspendedAtUtc = null,
     string SuspendReason = "")
 {
+    /// <summary>
+    /// Limitlerin kaynağı PLAN mı? Plan bağı VAR ve plan hâlâ duruyor (silinmiş planın son değerleri
+    /// kayıttadır ve düzenlenebilir). Sunucu (kullanıcı güncelleme) ve ekran aynı soruyu buradan sorar.
+    /// </summary>
+    public bool IsPlanManaged => PlanId.Length > 0 && PlanName.Length > 0;
+
     /// <summary>Abonelik şu an askıda mı (askı, giriş engelinden AYRI bir durumdur).</summary>
     public bool IsSuspended => SuspendedAtUtc is not null;
 
-    /// <summary>Süresi dolmuş mu (süresiz aboneliklerde daima false).</summary>
-    public bool IsExpired => ExpiresAtUtc is { } bitis && bitis <= DateTime.UtcNow;
+    /// <summary>
+    /// Süresi dolmuş mu (süresiz aboneliklerde daima false). Bitiş GÜNÜNÜN sonunda (Türkiye saati)
+    /// dolar — kural tek kaynakta: <see cref="Common.SubscriptionExpiry"/>.
+    /// </summary>
+    public bool IsExpired => Common.SubscriptionExpiry.IsExpired(ExpiresAtUtc, DateTime.UtcNow);
 }
 
 /// <summary>
@@ -165,6 +174,13 @@ public interface ICustomerScopeService
     /// buradan hesaplanır.
     /// </remarks>
     Task SetPlanAsync(Guid userId, string? planId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verilen plana bağlı bütün aboneliklerin kaydına planın O ANKİ limitlerini yazar (bağ kalır). Plan
+    /// silinmeden önce çağrılır: silinen planın yerine kayıttaki ESKİ (bağlama anından kalma) değerler
+    /// geçerli olurdu, yani kimse bilmeden toplam değişirdi. Varsayılan: işlem yok (yalnız test sahtelerinde).
+    /// </summary>
+    Task FreezePlanLimitsAsync(string planId, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
     /// <summary>Aboneliğin bitiş tarihini elle ayarlar (null = süresiz).</summary>
     Task SetExpiryAsync(Guid userId, DateTime? expiresAtUtc, CancellationToken cancellationToken = default);

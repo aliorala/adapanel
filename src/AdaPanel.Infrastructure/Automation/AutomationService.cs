@@ -1705,7 +1705,18 @@ public sealed class AutomationService(
             // can supplement the ownership catalogue with an unowned database.
             if (!siteOwners.TryGetValue(siteName, out var owner))
             {
-                owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+                try
+                {
+                    owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+                }
+                catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
+                {
+                    // Sahip belirsiz = sahipli say: yönetici sitesi gibi davranıp bağlı veritabanını
+                    // yedeğe EKLEMEK, kiracı yalıtımını gevşetirdi. Atlanır — ve SESSİZ değil.
+                    logger.LogWarning(exception, "Site sahibi belirsiz, bağlı veritabanı yedeğe eklenmedi: {Site}", siteName);
+                    owner = Guid.Empty;
+                }
+
                 siteOwners[siteName] = owner;
             }
             if (owner is not null) continue;

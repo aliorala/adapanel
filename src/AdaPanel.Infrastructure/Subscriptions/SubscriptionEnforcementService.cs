@@ -445,10 +445,24 @@ public sealed class SubscriptionEnforcementService(
                 return await DegisimAsync(userId, "resumed", "traffic", cancellationToken);
             }
         }
-        else if (trafikBayrakliydi)
+        else
         {
-            // Kota kaldırıldı: eski "ölçülemedi" uyarısı yetim kalmasın.
-            await customerScopes.SetTrafficUnmeasuredAsync(userId, null, cancellationToken);
+            if (trafikBayrakliydi)
+            {
+                // Kota kaldırıldı: eski "ölçülemedi" uyarısı yetim kalmasın.
+                await customerScopes.SetTrafficUnmeasuredAsync(userId, null, cancellationToken);
+            }
+
+            // KOTA KALKTI (plan sınırsız trafiğe çevrildi ya da plan bağı kalkıp özel limit 0 oldu):
+            // trafik kotası YÜZÜNDEN askıya alınmış abonelik açılır. Bu dal olmadan kota sınırsız
+            // olunca "traffic" askısını açacak hiçbir kural kalmıyordu ve abonelik, artık var olmayan
+            // bir sınır yüzünden sonsuza dek kapalı duruyordu. YALNIZ "traffic" sebebi açılır: elle
+            // ("manual"), ödeme ya da süre ("expired") yüzünden askıda olan hesaba dokunulmaz.
+            if (scope.IsSuspended && scope.SuspendReason == "traffic" && !scope.IsExpired)
+            {
+                await ResumeAsync(userId, cancellationToken);
+                return await DegisimAsync(userId, "resumed", "traffic", cancellationToken);
+            }
         }
 
         // 3) SÜRESİ UZATILMIŞSA geri aç. "expired" ile askıya alınmış ama artık süresi dolu

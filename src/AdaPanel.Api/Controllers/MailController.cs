@@ -305,7 +305,7 @@ public sealed class MailController(
         await CustomerAccess.EnsureMailDomainAsync(customerScopes, User, request.Domain, cancellationToken);
         await EnsureAddressDomainAsync(request.Address, request.Domain, cancellationToken);
         await LicenseGate.EnsureCanCreateAsync(HttpContext, Core.Dtos.Licensing.LicensedResource.Mailbox, cancellationToken);
-        await EnsureMailboxQuotaAsync(cancellationToken);
+        await EnsureMailboxQuotaAsync(request.Domain, cancellationToken);
         var workspace = await mailService.CreateAccountAsync(request, cancellationToken);
 
         // request.Password KAYDA GİRMEZ.
@@ -1134,27 +1134,63 @@ public sealed class MailController(
             : Ok(ApiResponse<MailClientSettingsDto>.Ok(settings));
     }
 
-    // M1 (panel MaxMailboxes): admin olmayan kullanıcının posta kutusu kotası doldu mu? Müşterinin etkin
-    // mail domainlerindeki kutuları sayar. Admin sınırsız; MaxMailboxes=0 = limitsiz.
-    private async Task EnsureMailboxQuotaAsync(CancellationToken cancellationToken)
+    // M1 (panel MaxMailboxes): posta kutusu kotası doldu mu? Kota, alan adının ABONELİK SAHİBİNİN kotasıdır
+    // (müşteri ya da bayinin müşterisi). Admin sınırsız; MaxMailboxes=0 = limitsiz.
+    //
+    // ESKİDEN kota HER ZAMAN işlemi yapanın kapsamından okunuyordu: bayi müşterisinin alan adında kutu
+    // açtığında bayinin kendi kaydına bakılıyordu (bayinin kaydında limit tutulmaz → 0 = limitsiz) ve
+    // müşterinin kotası fiilen yoktu. Artık kotası uygulanacak kişi alan adını taşıyan abonelik(ler)dir.
+    private async Task EnsureMailboxQuotaAsync(string domain, CancellationToken cancellationToken)
     {
         if (User.IsInRole("Administrator"))
         {
             return;
         }
 
-        var scope = await customerScopes.GetScopeAsync(User.GetRequiredUserId(), cancellationToken);
+        var actorId = User.GetRequiredUserId();
+        var istenen = (domain ?? string.Empty).Trim().TrimEnd('.');
+        var aboneler = new List<Guid>();
+
+        if (CustomerAccess.IsReseller(User))
+        {
+            var adaylar = new List<Guid> { actorId };
+            adaylar.AddRange(await customerScopes.GetOwnedUserIdsAsync(actorId, cancellationToken));
+            foreach (var aday in adaylar)
+            {
+                var izinli = await customerScopes.GetAllowedMailDomainsAsync(aday, cancellationToken);
+                if (izinli.Any(ad => string.Equals((ad ?? string.Empty).Trim().TrimEnd('.'), istenen, StringComparison.OrdinalIgnoreCase)))
+                {
+                    aboneler.Add(aday);
+                }
+            }
+
+            // Alan adı birden çok aboneliğin kapsamındaysa HEPSİNİN kotası aranır (belirsizlikte kapatan taraf).
+            if (aboneler.Count == 0)
+            {
+                aboneler.Add(actorId);
+            }
+        }
+        else
+        {
+            // Alt-kullanıcıda kota parent aboneliğindedir.
+            aboneler.Add(await CustomerAccess.GetSubscriptionUserIdAsync(customerScopes, User, cancellationToken));
+        }
+
+        foreach (var abone in aboneler)
+        {
+            await EnsureSubscriptionMailboxQuotaAsync(abone, cancellationToken);
+        }
+    }
+
+    private async Task EnsureSubscriptionMailboxQuotaAsync(Guid subscriptionId, CancellationToken cancellationToken)
+    {
+        var scope = await customerScopes.GetScopeAsync(subscriptionId, cancellationToken);
         if (scope.MaxMailboxes <= 0)
         {
             return;
         }
 
-        var allowed = await CustomerAccess.GetEffectiveMailDomainsAsync(customerScopes, User, cancellationToken);
-        if (allowed is null)
-        {
-            return;
-        }
-
+        var allowed = await customerScopes.GetAllowedMailDomainsAsync(subscriptionId, cancellationToken);
         var count = 0;
         foreach (var domain in allowed)
         {

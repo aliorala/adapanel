@@ -10,6 +10,8 @@ using AdaPanel.Infrastructure.Audit;
 using AdaPanel.Infrastructure.Database;
 using AdaPanel.Infrastructure.Iis;
 using AdaPanel.Infrastructure.Security;
+using AdaPanel.Infrastructure.Subscriptions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using System.Security.Cryptography;
@@ -685,6 +687,13 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
                 // M4: lisans "Kısıtlı" ise YENİ site açılmaz (yönetici dahil; mevcut siteler etkilenmez).
                 await LicenseGate.EnsureCanCreateAsync(HttpContext, Core.Dtos.Licensing.LicensedResource.Site, cancellationToken);
 
+                // BAYİ TAVANI: denetim (EnsureSiteQuotaAsync) ile kayıt (AssignSiteToActorAsync) arasında
+                // başka bir tavan yazarı (müşteri düzenleme, plan bağlama) giremez; yoksa eşzamanlı iki
+                // istek tavanın son payını birlikte alırdı. Kilit bayi başına, yalnız bayi için alınır.
+                using var tavanKilidi = CustomerAccess.IsReseller(User)
+                    ? await ResellerQuotaGuard.EnterAsync(User.GetRequiredUserId(), cancellationToken)
+                    : null;
+
                 // M1 (profesyonel paneller gibi): Admin sınırsız; Bayi yalnız planının MaxSites kotası kadar site açabilir.
                 await EnsureSiteQuotaAsync(cancellationToken);
 
@@ -1129,6 +1138,15 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
         if (scope.MaxSites > 0 && scope.Sites.Count >= scope.MaxSites)
         {
             throw new Core.Common.AppException("sites.quota_exceeded", 403, 403);
+        }
+
+        // BAYİ: kendi sitesi, müşterilerine dağıttığı paylarla BİRLİKTE tavanı aşamaz. Yukarıdaki
+        // sayım yalnız bayinin kendi sitelerine bakıyordu; müşterilere verilmiş pay hesapta yoktu.
+        if (CustomerAccess.IsReseller(User))
+        {
+            await ResellerQuotaGuard.EnsureOwnSiteFitsAsync(
+                HttpContext.RequestServices.GetRequiredService<IResellerQuotaService>(),
+                customerScopes, User.GetRequiredUserId(), cancellationToken);
         }
     }
 

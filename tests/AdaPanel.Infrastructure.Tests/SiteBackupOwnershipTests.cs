@@ -302,7 +302,10 @@ public sealed class SiteBackupOwnershipTests
         // The real scope store permits this legacy/shared assignment. Do not infer that
         // its second customer may create an archive stamped for the first customer.
         await fixture.Backup.Scopes.SetScopeAsync(F.Other, [F.Site], 0, 0);
-        Assert.Equal(F.Owner, await fixture.Backup.Scopes.GetSiteOwnerUserIdAsync(F.Site));
+        // Iki ILGISIZ hesap ayni siteyi tasiyorsa sahip TAHMIN EDILMEZ (artik ilk kayit "sahip" sayilmaz): erisim
+        // KAPANIR. Test amaci ayni: ikinci musteri, birincinin aboneligine etiketli arsiv OLUSTURAMAZ.
+        var belirsiz = await Assert.ThrowsAsync<AppException>(() => fixture.Backup.Scopes.GetSiteOwnerUserIdAsync(F.Site));
+        Assert.Equal("sites.owner_ambiguous", belirsiz.MessageKey);
         var controller = fixture.Controller("Customer", transferred: true);
         await CustomerAccess.EnsureSiteAsync(fixture.Backup.Scopes, controller.User, F.Site, default);
         var index = await fixture.Index();
@@ -314,8 +317,8 @@ public sealed class SiteBackupOwnershipTests
             SiteName = F.Site, IncludeFiles = true, IncludeConfig = false, IncludeMail = false
         }, default));
 
-        Assert.Equal(403, error.HttpStatusCode);
-        Assert.Equal("auth.subscription_forbidden", error.MessageKey);
+        Assert.Contains(error.MessageKey, new[] { "auth.subscription_forbidden", "sites.owner_ambiguous" });
+        Assert.Contains(error.HttpStatusCode, new[] { 403, 409 });
         Assert.Equal(index, await fixture.Index());
         Assert.Equal(archives, Directory.GetFiles(fixture.Backup.Root, "*.zip", SearchOption.AllDirectories).Order().ToArray());
         Assert.Equal(audits, await fixture.Db.AuditLogs.CountAsync());

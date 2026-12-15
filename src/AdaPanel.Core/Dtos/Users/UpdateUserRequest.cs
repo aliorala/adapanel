@@ -25,18 +25,21 @@ public sealed class UpdateUserRequest
     /// <summary>Customer rolü için erişebileceği site adları.</summary>
     public string[] AssignedSites { get; init; } = [];
 
-    /// <summary>Customer için en fazla atanabilecek site sayısı (0 = sınırsız).</summary>
-    public int MaxSites { get; init; }
+    /// <summary>
+    /// Customer için en fazla atanabilecek site sayısı (0 = sınırsız). Limit alanları <b>gönderilmezse</b> (null) mevcut
+    /// değer korunur; eskiden eksik alan 0 = sınırsız sayılıyordu.
+    /// </summary>
+    public int? MaxSites { get; init; }
 
     /// <summary>Customer için toplam disk kotası MB (0 = sınırsız).</summary>
-    public int MaxDiskMb { get; init; }
+    public int? MaxDiskMb { get; init; }
 
     /// <summary>Customer için en fazla veritabanı kotası (panel MaxDatabases; 0 = sınırsız).</summary>
-    public int MaxDatabases { get; init; }
+    public int? MaxDatabases { get; init; }
 
     /// <summary>Customer için en fazla posta kutusu kotası (panel MaxMailboxes; 0 = sınırsız).</summary>
-    public int MaxMailboxes { get; init; }
+    public int? MaxMailboxes { get; init; }
 
     /// <summary>Customer için en fazla planlı görev kotası (panel MaxScheduledTasks; 0 = sınırsız).</summary>
-    public int MaxScheduledTasks { get; init; }
+    public int? MaxScheduledTasks { get; init; }
 }
