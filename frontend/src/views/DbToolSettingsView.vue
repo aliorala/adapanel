@@ -74,8 +74,8 @@
 
       <div class="remote-block">
         <span class="field-label">{{ t("panel.database.remote.openTo") }}</span>
-        <p v-if="!remote.enabled" class="hint">{{ t("panel.database.remote.closedNow", { port: remote.port }) }}</p>
-        <ul v-else class="remote-list">
+        <p v-if="remoteStatus === 'off'" class="hint">{{ t("panel.database.remote.closedNow", { port: remote.port }) }}</p>
+        <ul v-else-if="remoteStatus === 'on'" class="remote-list">
           <li v-for="address in remote.firewallAddresses" :key="address">
             <code>{{ isAnyAddress(address) ? t("panel.database.remote.everyone") : address }}</code>
           </li>

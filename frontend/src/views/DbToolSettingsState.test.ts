@@ -103,3 +103,20 @@ it("closing works even when the first status read failed", async () => {
   await state.setRemote(false); expect(setRemoteDbAccess).toHaveBeenCalledWith(false, false);
   expect(state.remoteLoaded).toBe(true);
 });
+// Vitest compiles the SFC for SSR (ssrRender), so the real template is rendered to text with the live setup state.
+async function renderedText(): Promise<string> {
+  const state = await mount();
+  const html: string[] = [];
+  const ssrRender = (DbToolSettingsView as unknown as { ssrRender: (...args: unknown[]) => void }).ssrRender;
+  ssrRender({}, (chunk: string) => html.push(chunk), null, {}, {}, state, {}, {});
+  return html.join("");
+}
+it("shows 'port closed' only when the wall is really read as closed, never when it is unreadable", async () => {
+  vi.mocked(getRemoteDbAccess).mockResolvedValue({ ...remote, enabled: false, firewallAddresses: [], warningKey: "database.remote_firewall_unknown" });
+  const unknown = await renderedText();
+  expect(unknown).toContain("database.remote_firewall_unknown");
+  expect(unknown).not.toContain("panel.database.remote.closedNow");
+  app?.unmount(); app = undefined;
+  vi.mocked(getRemoteDbAccess).mockResolvedValue({ ...remote, enabled: false, firewallAddresses: [], warningKey: "" });
+  expect(await renderedText()).toContain("panel.database.remote.closedNow");
+});
