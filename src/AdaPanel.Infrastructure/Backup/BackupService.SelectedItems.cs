@@ -19,15 +19,16 @@ public sealed partial class BackupService
         var snapshot = await EnterRecordAsync(backupId, cancellationToken, beforeRead);
         using var sourceLease = snapshot.Lease;
         var record = snapshot.Record;
-        ValidateZipRecord(record);
-        using var content = await OpenContentAsync(record, password, cancellationToken);
-        using var archive = ZipFile.OpenRead(content.FilePath);
+        // Yerel dosya yoksa uzak kopya indirilir (Y1); artımlı zincirde zincirin birleşik görünümü okunur (25).
+        ValidateZipRecord(record, allowRemoteCopy: true);
+        using var view = await OpenChainViewAsync(record, snapshot.Records, password,
+            useCache: true, enforceRemoteLimit: true, cancellationToken);
         var selected = new List<(ZipArchiveEntry Entry, string Name)>();
         var matched = new bool[items.Length];
         var selection = items.Select((name, index) => (name, index))
             .ToDictionary(item => item.name, item => item.index, StringComparer.OrdinalIgnoreCase);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in archive.Entries)
+        foreach (var entry in view.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var normalized = entry.FullName.Replace('\\', '/');

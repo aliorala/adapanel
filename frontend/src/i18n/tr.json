@@ -3875,6 +3875,7 @@
   "backup.remote_delete_failed": "Yedeğin uzak kopyası silinemedi. Yerel dosya silindi ama hedefteki kopya duruyor; kayıt bilerek korundu, yoksa panel o dosyayı bir daha ne görebilir ne silebilirdi. Erişimi düzeltip tekrar silmeyi deneyin.",
   "backup.remote_list_failed": "Uzak hedef listelenemedi; hedefte kaydı olmayan (yetim) dosyalar taranamadı.",
   "backup.file_missing": "Yedeğin dosyası bulunamadı ve kullanılabilir bir uzak kopyası da yok. Kayıt panelde duruyor ama dosya diskte yok — büyük olasılıkla elle silinmiş ya da taşınmış. Bu yedek geri yüklenemez.",
+  "backup.remote_browse_too_large": "Yedeğin yerel dosyası yok ve uzak kopyası gözatmak için indirilemeyecek kadar büyük. Boyut ve sınır ayrıntıda yazar. Dosyayı elle indirip yedek klasörüne koyun ya da yedeği tümüyle geri yükleyin.",
   "backup.remote_download_unsupported": "Yerel dosya yok ve bu uzak hedef indirmeyi desteklemiyor (erişim anahtarsız/imzalı adres yalnız yazmak içindir). Geri yüklemek için dosyayı elle indirip yedek klasörüne koyun ya da erişim anahtarlı hedef tanımlayın.",
   "backup.remote_download_failed": "Yedek uzak kopyadan indirilemedi. Canlı dosyalara DOKUNULMADI. Hedef erişimini ve kimliğini kontrol edip yeniden deneyin.",
   "backup.remote_download_incomplete": "Uzak kopya eksik indi (boyut kayıtla uyuşmuyor). Canlı dosyalara DOKUNULMADI; yeniden deneyin.",

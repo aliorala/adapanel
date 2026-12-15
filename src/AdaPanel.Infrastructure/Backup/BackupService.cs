@@ -4054,7 +4054,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// </summary>
     public async Task<BackupEntriesDto> GetEntriesAsync(string backupId, string? prefix, CancellationToken cancellationToken = default)
     {
-        var record = await FindZipRecordAsync(backupId, cancellationToken);
+        var (record, backups) = await FindZipRecordAsync(backupId, cancellationToken);
         var normalizedPrefix = NormalizeArchivePath(prefix ?? string.Empty);
         if (normalizedPrefix.Length > 0 && !normalizedPrefix.EndsWith('/'))
         {
@@ -4067,9 +4067,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         // GÖZATMA yalnız panelde KAYITLI parolayı kullanır. Parolayı bu GET ucuna sorgu dizesiyle
         // taşımak, onu IIS erişim günlüklerine ve tarayıcı geçmişine yazmak olurdu.
-        using var content = await OpenContentAsync(record, null, cancellationToken);
-        using var archive = ZipFile.OpenRead(content.FilePath);
-        foreach (var entry in archive.Entries)
+        //
+        // Artımlı zincirde görünüm TÜM halkaların birleşimidir (madde 25); yerelde dosyası olmayan ama uzak
+        // kopyası duran yedek indirilip (kısa ömürlü önbellek) açılır (Y1).
+        using var view = await OpenChainViewAsync(record, backups, null, useCache: true, enforceRemoteLimit: true, cancellationToken);
+        foreach (var entry in view.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = NormalizeArchivePath(entry.FullName);
@@ -4209,14 +4211,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "temiz" damgalanmış bir önek iş sürerken bağlantıya dönüşemez).
         var denetlenenOnekler = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        using var chainContents = await PrepareChainAsync(
-            record,
-            new BackupChainDto { Links = [new BackupChainLinkDto { BackupId = record.Id, Name = record.Name }] },
-            [record],
-            request.EncryptionPassword,
-            cancellationToken);
-        using var archive = ZipFile.OpenRead(chainContents.PathFor(record.Id));
-        foreach (var entry in archive.Entries)
+        // Artımlı zincirde seçilen dosya hangi halkada değiştiyse oradan alınır (madde 25): tek halkaya
+        // bakmak, son halkada değişmemiş dosyaları "bulunamadı" yapıyordu.
+        using var view = await OpenChainViewAsync(record, snapshot.Records, request.EncryptionPassword,
+            useCache: false, enforceRemoteLimit: false, cancellationToken);
+        foreach (var entry in view.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = NormalizeArchivePath(entry.FullName);
@@ -4292,13 +4291,16 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         };
     }
 
-    private async Task<BackupRecordDto> FindZipRecordAsync(string backupId, CancellationToken cancellationToken)
+    private async Task<(BackupRecordDto Record, IReadOnlyCollection<BackupRecordDto> Backups)> FindZipRecordAsync(
+        string backupId, CancellationToken cancellationToken)
     {
-        var record = (await GetBackupsAsync(cancellationToken)).FirstOrDefault(item => item.Id == backupId)
+        var backups = await GetBackupsAsync(cancellationToken);
+        var record = backups.FirstOrDefault(item => item.Id == backupId)
             ?? throw new AppException("backup.not_found", 404, 404);
 
-        ValidateZipRecord(record);
-        return record;
+        // Yerel dosya yoksa uzak kopya gözatma için indirilebilir (Y1).
+        ValidateZipRecord(record, allowRemoteCopy: true);
+        return (record, backups);
     }
 
     private static void ValidateZipRecord(BackupRecordDto record, bool allowRemoteCopy = false)
@@ -4755,6 +4757,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         using var sourceLease = snapshot.Lease;
         var records = snapshot.Records;
         var record = snapshot.Record;
+        // Silinen yedeğin gözatma için indirilmiş geçici kopyası bellekte/diskte kalmasın.
+        RemoteBrowseCache.Evict(record.Id);
 
         // ZİNCİR TUZAĞI: bu yedek silinirse ondan SONRAKİ artımsal halkalar geri yüklenemez hâle
         // gelir — ama panelde "yedek" olarak görünmeye devam ederler. Kullanıcı bunu ancak felaket
@@ -4824,6 +4828,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         using var sourceLease = snapshot.Lease;
         var records = snapshot.Records;
         var record = snapshot.Record;
+        RemoteBrowseCache.Evict(record.Id);
 
         // The graph selects only this record and its descendants. HTTP callers must also
         // supply the exact IDs shown in their confirmation, checked under the source lease.

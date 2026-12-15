@@ -3875,6 +3875,7 @@
   "backup.remote_delete_failed": "The remote copy of the backup could not be deleted. The local file was removed but the copy on the target is still there; the record was deliberately kept, otherwise the panel could never see or delete that file again. Fix access and try deleting again.",
   "backup.remote_list_failed": "The remote target could not be listed; files on the target with no panel record (orphans) could not be scanned.",
   "backup.file_missing": "The backup file was not found and there is no usable remote copy either. The record is still in the panel but the file is gone from disk - most likely deleted or moved by hand. This backup cannot be restored.",
+  "backup.remote_browse_too_large": "The backup has no local file and its remote copy is too large to download just for browsing. The size and the limit are in the details. Download the file by hand into the backup folder, or restore the backup as a whole.",
   "backup.remote_download_unsupported": "The local file is missing and this remote target does not support download (a keyless/signed address is write-only). Download the file by hand into the backup folder or configure a target with an access key.",
   "backup.remote_download_failed": "The backup could not be downloaded from the remote copy. Live files were NOT touched. Check target access and credentials and retry.",
   "backup.remote_download_incomplete": "The remote copy downloaded incompletely (size does not match the record). Live files were NOT touched; retry.",
