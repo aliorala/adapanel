@@ -463,7 +463,7 @@ internal sealed class PostgreSqlDatabaseProvider : IDatabaseEngineProvider
             }
         }
 
-        var updated = PostgreSqlHbaEditor.Apply(content, entries, PostgreSqlHbaEditor.DetectAuthMethod(content));
+        var updated = PostgreSqlHbaEditor.ReplaceUser(content, userName, entries, PostgreSqlHbaEditor.DetectAuthMethod(content));
         await PublishHbaAsync(connection, hbaPath, updated, cancellationToken);
     }
 
@@ -477,10 +477,7 @@ internal sealed class PostgreSqlDatabaseProvider : IDatabaseEngineProvider
         await using var connection = await OpenConnectionAsync(profile, cancellationToken);
         var hbaPath = await ShowAsync(connection, "hba_file", cancellationToken);
         var content = ReadHbaFile(hbaPath);
-        var kept = PostgreSqlHbaEditor.Read(content)
-            .Where(entry => !string.Equals(entry.User, userName, StringComparison.Ordinal))
-            .ToList();
-        var updated = PostgreSqlHbaEditor.Apply(content, kept, PostgreSqlHbaEditor.DetectAuthMethod(content));
+        var updated = PostgreSqlHbaEditor.ReplaceUser(content, userName, [], PostgreSqlHbaEditor.DetectAuthMethod(content));
         await PublishHbaAsync(connection, hbaPath, updated, cancellationToken);
     }
 
