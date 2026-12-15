@@ -265,6 +265,59 @@ public sealed class BackupRemoteSingleObjectTests
         Assert.Equal("deleted_remote_failed", Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).Status);
     }
 
+    [Fact]
+    public async Task Old_record_without_query_marker_is_not_deleted_when_the_current_setting_address_has_a_query()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+        await alan.UzakHedefiYazAsync("http", "https://depo.example.test/yukle/{file}", "", "");
+        var kayit = await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/{file}"), alan.Iptal);
+        var eski = KeyiSil((await servis.GetBackupsAsync(alan.Iptal)).Single());
+        eski.RemoteUriHadQuery = false;
+        await alan.KayitlariYazAsync(eski);
+        // Ayar sonradan sorgulu adrese cevrildi: eski kaydin gercek adresi artik BILINMIYOR.
+        await alan.UzakHedefiYazAsync("http", "https://depo.example.test/yukle/{file}?user=a", "", "");
+
+        await Assert.ThrowsAsync<AdaPanel.Core.Common.AppException>(() => servis.DeleteBackupAsync(kayit.Id, alan.Iptal));
+
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method == "DELETE");
+        Assert.Equal("deleted_remote_failed", Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).Status);
+    }
+
+    [Fact]
+    public async Task Pruning_continues_with_the_next_expired_record_after_a_remote_delete_failure()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut().Yanit("DELETE", "/e2.zip", HttpStatusCode.InternalServerError);
+        await alan.UzakHedefiYazAsync("http", "https://depo.example.test/yukle/{file}", "u", SahteKoruyucu.Onek + "p");
+        BackupRecordDto Kayit(string id, int gun)
+        {
+            var yol = Path.Combine(alan.Kok, id + ".zip");
+            File.WriteAllText(yol, "x");
+            return new BackupRecordDto
+            {
+                Id = id, Name = id + ".zip", Type = "site", Source = BulutAlani.Site, Path = yol, Format = "zip",
+                CreatedAtUtc = DateTime.UtcNow.AddDays(-gun), TargetType = "http",
+                RemoteUri = "https://depo.example.test/yukle/" + id + ".zip", Status = "created_remote_synced",
+                IntegrityState = BackupIntegrity.Sound
+            };
+        }
+
+        await alan.KayitlariYazAsync(Kayit("taze", 0), Kayit("e1", 40), Kayit("e2", 41), Kayit("e3", 42));
+        var servis = alan.ServisKur(bulut);
+
+        var sonuc = await servis.PruneAsync(14,
+            new BackupPruneRemoteOptions { RemoteUrl = "https://depo.example.test/yukle/{file}", UserName = "u", Password = "p" }, alan.Iptal);
+
+        Assert.True(sonuc.RemoteDeleteFailed == 1, string.Join(" | ", sonuc.Failures));
+        Assert.Equal(2, sonuc.Removed);
+        var kalan = (await servis.GetBackupsAsync(alan.Iptal)).Select(item => item.Id).ToHashSet();
+        Assert.Contains("e2", kalan);
+        Assert.DoesNotContain("e1", kalan);
+        Assert.DoesNotContain("e3", kalan);
+    }
+
     private static BackupRecordDto KeyiSil(BackupRecordDto record)
     {
         record.RemoteObjectKey = string.Empty;

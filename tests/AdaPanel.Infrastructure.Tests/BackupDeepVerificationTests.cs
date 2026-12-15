@@ -146,6 +146,23 @@ public sealed class BackupDeepVerificationTests
     }
 
     [Fact]
+    public async Task Creation_stamped_unsound_backup_shows_as_a_row_in_the_verify_result_even_when_it_now_measures_sound()
+    {
+        using var alan = new BulutAlani();
+        var kayit = await SifreliKayit(alan, "damgali");
+        kayit.IntegrityState = BackupIntegrity.Unsound;
+        kayit.IntegritySource = "create";
+        await alan.KayitlariYazAsync(kayit);
+        var servis = alan.ServisKur(new SahteBulut());
+
+        var sonuc = await servis.VerifyBackupsAsync(alan.Iptal);
+
+        var satir = Assert.Single(sonuc.Issues, item => item.BackupId == kayit.Id && item.MessageKey == "backup.verify.unsound");
+        Assert.Contains("stamped_unsound=true", satir.Detail, StringComparison.Ordinal);
+        Assert.Equal(1, sonuc.Unsound);
+    }
+
+    [Fact]
     public async Task Verification_written_unsound_stamp_records_its_source_and_is_cleared_only_by_verification()
     {
         using var alan = new BulutAlani();

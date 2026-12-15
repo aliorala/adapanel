@@ -4491,6 +4491,9 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             // Settings and actor authority can change during the preceding remote DELETE.
             // Finish publishing that completed delete, then recheck before starting another.
             if (beforeMutation is not null) await beforeMutation(cancellationToken);
+            // Bağımlısı (daha yeni halka) silinemeyip kayıtta kaldıysa taban silinmez: zincir kırılmasın.
+            if (BackupChainPlanner.GetDependents(allRecords, record).Any(item => selectedIds.Contains(item.Id) && !removedIds.Contains(item.Id)))
+                continue;
             var sonuc = await TryDeleteBackupFilesAsync(record, cozumleyici.For(record), cancellationToken);
             using var publication = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             if (sonuc.Success)
@@ -4515,7 +4518,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 sonuclar.Failures.Add($"{record.Name}: remote_delete_failed; {sonuc.RemoteFailure}");
                 logger?.LogWarning(
                     "Yedegin uzak kopyasi silinemedi, kayit isaretlendi: {Ad}", record.Name);
-                break;
+                // Sonraki kayıtlara geçilir: biri takılınca yerel yedekler birikmesin (iptal ayrı: ThrowIfCancellationRequested).
+                continue;
             }
         }
 
@@ -4905,7 +4909,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         // Sorgulu http/webdav adresi: kayıt sorguyu (kimlik/jeton) SAKLAMAZ; sorgusuz DELETE başka bir
         // nesneye/yola giderdi. Silme HİÇ denenmez ve söylenir (uzak kopya elle silinmeli).
-        if (record.RemoteUriHadQuery && record.TargetType is "http" or "webdav")
+        // ESKİ KAYIT (RemoteObjectKey boş: işaret hiç yazılmamış): kayıttaki bilgi güvenilmez; AYARDAKİ güncel adres
+        // sorgu taşıyorsa kayıt da sorgulu olabilirdi, bu yüzden sorgusuz DELETE yine gönderilmez.
+        var eskiKayitAyarSorgulu = string.IsNullOrWhiteSpace(record.RemoteObjectKey) && uri.Query.Length == 0
+            && Uri.TryCreate(remote.RemoteUrl, UriKind.Absolute, out var ayarAdresi) && ayarAdresi.Query.Length > 0;
+        if ((record.RemoteUriHadQuery || eskiKayitAyarSorgulu) && record.TargetType is "http" or "webdav")
         {
             return "Uzak adres sorgu (?...) iceriyor; kayit sorguyu saklamadigi icin uzak kopya silinemedi, elle silin.";
         }
@@ -5574,6 +5582,25 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                     });
                     break;
             }
+        }
+
+        // OLUŞTURMADA BOZUK DAMGALI kayıt, yeniden ölçüm "sağlam" ya da "ölçülemedi" dese de doğrulama sonucunda SATIR
+        // olarak görünür (damga korunuyor; sessizce listeden düşmesi "sorun yok" gibi okunurdu).
+        foreach (var damgali in records.Where(item => item.IntegrityState == BackupIntegrity.Unsound
+            && !string.Equals(item.IntegritySource, "verify", StringComparison.Ordinal)))
+        {
+            if (sonuc.Issues.Any(satir => satir.BackupId == damgali.Id
+                && satir.MessageKey is "backup.verify.unsound" or "backup.verify.hash_mismatch")) continue;
+            sonuc.Unsound++;
+            sonuc.Issues.Add(new BackupVerificationIssueDto
+            {
+                BackupId = damgali.Id,
+                Name = damgali.Name,
+                Source = damgali.Source,
+                TargetType = damgali.TargetType,
+                MessageKey = "backup.verify.unsound",
+                Detail = "stamped_unsound=true; stamp_source=" + (string.IsNullOrEmpty(damgali.IntegritySource) ? "unknown" : damgali.IntegritySource)
+            });
         }
 
         // ZİNCİR: bozuk (ya da daha önce bozuk ölçülmüş) bir halkaya DAYANAN sonraki halkalar da
