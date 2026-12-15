@@ -11,6 +11,10 @@
       {{ notice }}
     </p>
 
+    <!-- Yarım kalmış SQL aktarımı kilidi her sekmede görünür: neden engellendiğini bilmeyen
+         yönetici motorun bozuk olduğunu sanır. Yalnız yönetici (uç da yönetici-only). -->
+    <DatabaseRestoreLocks v-if="isAdmin" :key="activeModule" />
+
     <div class="segmented-tabs primary-tabs" role="tablist">
       <button role="tab" :aria-selected="activeModule === 'databases'" :class="{ active: activeModule === 'databases' }" @click="activeModule = 'databases'">
         {{ t("panel.database.module.databases") }}
@@ -753,6 +757,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { CanceledError } from "axios";
 import { useI18n } from "vue-i18n";
+import DatabaseRestoreLocks from "../components/DatabaseRestoreLocks.vue";
 import PasswordField from "../components/PasswordField.vue";
 import QueryHistory from "../components/QueryHistory.vue";
 import ResourceConsumers from "../components/ResourceConsumers.vue";

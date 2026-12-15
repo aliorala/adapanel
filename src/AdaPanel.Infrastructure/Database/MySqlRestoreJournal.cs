@@ -1,3 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AdaPanel.Core.Common;
 using AdaPanel.Infrastructure.Support;
 
@@ -9,9 +13,29 @@ namespace AdaPanel.Infrastructure.Database;
 /// never an automatic replay of a dump's DROP TABLE / INSERT statements.
 /// Callers hold the database lifecycle lease throughout validation, execution and completion.
 /// </summary>
+/// <remarks>
+/// <para>
+/// The lock protects a possibly half-written database. It is therefore scoped to the DATABASE the
+/// import targeted (an import without a target database still blocks the whole engine, because its
+/// write scope is unknown). An attempt that provably never ran SQL (login or connection failure,
+/// process could not start) is removed immediately and leaves no lock.
+/// </para>
+/// <para>
+/// The file is written before the SQL starts, so a panel crash cannot lose the lock. Records written
+/// by older versions (no reason fields) stay readable and keep locking; properties this version does
+/// not know are preserved on rewrite, and content that cannot be parsed at all fails closed
+/// (<see cref="JsonException"/>) instead of being overwritten.
+/// </para>
+/// </remarks>
 internal sealed class MySqlRestoreJournal(JsonFileStore store)
 {
     internal const string StatePath = "config/mysql-restore-attempts.json";
+
+    internal const string ReasonRunning = "running";
+    internal const string ReasonSqlFailed = "sql_failed";
+    internal const string ReasonUnconfirmed = "unconfirmed";
+    internal const string ReasonCancelled = "cancelled";
+    internal const string ReasonPostImportFailed = "post_import_failed";
 
     internal sealed class Attempt
     {
@@ -19,7 +43,19 @@ internal sealed class MySqlRestoreJournal(JsonFileStore store)
         public string Engine { get; set; } = string.Empty;
         public string DatabaseName { get; set; } = string.Empty;
         public DateTime StartedAtUtc { get; set; }
+
+        /// <summary>Empty on records written by older versions.</summary>
+        public string Reason { get; set; } = string.Empty;
+        public string Detail { get; set; } = string.Empty;
+        public DateTime? FailedAtUtc { get; set; }
+
+        /// <summary>Unknown properties are kept so a rewrite never silently drops them.</summary>
+        [JsonExtensionData]
+        public Dictionary<string, JsonElement>? Extra { get; set; }
     }
+
+    internal sealed record LockView(
+        string Key, string Engine, string DatabaseName, DateTime StartedAtUtc, string Reason, string Detail, DateTime? FailedAtUtc);
 
     internal async Task EnsureCanStartAsync(string engine, string database, CancellationToken ct)
     {
@@ -32,7 +68,7 @@ internal sealed class MySqlRestoreJournal(JsonFileStore store)
         var attempt = new Attempt
         {
             Id = Guid.NewGuid().ToString("N"), Engine = engine, DatabaseName = database,
-            StartedAtUtc = DateTime.UtcNow
+            StartedAtUtc = DateTime.UtcNow, Reason = ReasonRunning
         };
         await store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts =>
         {
@@ -45,23 +81,66 @@ internal sealed class MySqlRestoreJournal(JsonFileStore store)
     internal Task CompleteAsync(string id, CancellationToken ct) =>
         store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts => attempts.Where(x => x.Id != id).ToArray(), ct);
 
+    /// <summary>Records why the lock stays. Never contains SQL text or data values.</summary>
+    internal Task MarkAsync(string id, string reason, string detail, CancellationToken ct) =>
+        store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts =>
+        {
+            foreach (var attempt in attempts.Where(x => x.Id == id))
+            {
+                attempt.Reason = reason;
+                attempt.Detail = detail.Length > 300 ? detail[..300] : detail;
+                attempt.FailedAtUtc = DateTime.UtcNow;
+            }
+            return attempts;
+        }, ct);
+
     /// <summary>Only after CREATE DATABASE actually succeeds: existing data is never deleted here.</summary>
     internal Task ClearForNewDatabaseAsync(string engine, string database, CancellationToken ct) =>
         store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts => attempts.Where(x =>
-            !DatabaseResourceIdentity.Same(x.Engine, x.DatabaseName, engine, database)).ToArray(), ct);
+            !DatabaseResourceIdentity.Same(x.Engine ?? string.Empty, x.DatabaseName ?? string.Empty, engine, database)).ToArray(), ct);
+
+    internal async Task<IReadOnlyList<LockView>> ListAsync(CancellationToken ct)
+    {
+        var attempts = await store.ReadAsync(StatePath, Array.Empty<Attempt>(), ct);
+        return [.. attempts.Select(x => new LockView(KeyOf(x), x.Engine ?? string.Empty, x.DatabaseName ?? string.Empty,
+            x.StartedAtUtc, x.Reason ?? string.Empty, x.Detail ?? string.Empty, x.FailedAtUtc))];
+    }
+
+    /// <summary>Removes exactly one reviewed lock. Returns what was removed, or null when it is already gone.</summary>
+    internal async Task<LockView?> ReleaseAsync(string key, CancellationToken ct)
+    {
+        LockView? removed = null;
+        await store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts =>
+        {
+            var match = attempts.FirstOrDefault(x => KeyOf(x) == key);
+            if (match is null) return attempts;
+            removed = new LockView(KeyOf(match), match.Engine ?? string.Empty, match.DatabaseName ?? string.Empty,
+                match.StartedAtUtc, match.Reason ?? string.Empty, match.Detail ?? string.Empty, match.FailedAtUtc);
+            return attempts.Where(x => !ReferenceEquals(x, match)).ToArray();
+        }, ct);
+        return removed;
+    }
+
+    /// <summary>Records from very old versions may have no Id; derive a stable key so they can still be reviewed.</summary>
+    internal static string KeyOf(Attempt attempt)
+    {
+        if (!string.IsNullOrEmpty(attempt.Id)) return attempt.Id;
+        var text = $"{attempt.Engine}|{attempt.DatabaseName}|{attempt.StartedAtUtc:O}";
+        return "legacy-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16].ToLowerInvariant();
+    }
 
     private static void ThrowIfUncertain(IEnumerable<Attempt> attempts, string engine, string database)
     {
         var previous = attempts.FirstOrDefault(x =>
             DatabaseResourceIdentity.NormalizeEngine(x.Engine) == DatabaseResourceIdentity.NormalizeEngine(engine) &&
-            (x.DatabaseName.Length == 0 || database.Length == 0 ||
-             DatabaseResourceIdentity.Same(x.Engine, x.DatabaseName, engine, database)));
+            (string.IsNullOrEmpty(x.DatabaseName) || database.Length == 0 ||
+             DatabaseResourceIdentity.Same(x.Engine ?? string.Empty, x.DatabaseName, engine, database)));
         if (previous is null) return;
         throw new AppException("database.restore_partial_retry_blocked", 409, 409,
             $"{previous.Engine}/{previous.DatabaseName}; {previous.StartedAtUtc:O}. " +
-            "An earlier import failed or its completion is unconfirmed. No SQL was replayed. " +
+            "An earlier import into this database failed or its completion is unconfirmed. No SQL was replayed. " +
             "Keep the imported tables/data and apply only the failed object manually. " +
-            "An arbitrary SQL dump locks full imports for this engine until its uncertain recovery state is reviewed. " +
+            "Review it on the database page and release the lock once inspected. " +
             "Changing DEFINER does not make replaying DROP TABLE or INSERT safe.");
     }
 }

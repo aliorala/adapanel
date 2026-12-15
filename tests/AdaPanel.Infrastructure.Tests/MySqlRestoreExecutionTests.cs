@@ -57,7 +57,7 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
                 converted = path;
                 return Task.FromResult(new CommandResult { ExitCode = 1, StandardError =
                     "ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the SET USER privilege(s) for this operation" });
-            }, default, engineWide: false));
+            }, default));
         Assert.Equal("database.restore_failed", failure.MessageKey);
         Assert.Contains("1227", failure.Details);
         Assert.Contains("SET USER", failure.Details);
@@ -69,7 +69,7 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
         var calls = 0;
         var replay = await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(
             new(store), "mariadb", "alarm", source, false, (_, _) =>
-            { calls++; return Task.FromResult(new CommandResult()); }, default, engineWide: false));
+            { calls++; return Task.FromResult(new CommandResult()); }, default));
         Assert.Equal("database.restore_partial_retry_blocked", replay.MessageKey);
         Assert.Equal(0, calls);
         // A different target is available; no automatic clearing or destructive cleanup is done.
@@ -98,7 +98,7 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
         var source = Path.Combine(root, "backup.sql");
         await File.WriteAllTextAsync(source, Sql);
         var error = await Record.ExceptionAsync(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm",
-            source, false, (_, _) => Task.FromResult(new CommandResult()), default, engineWide: false,
+            source, false, (_, _) => Task.FromResult(new CommandResult()), default,
             afterImport: _ => cancelled ? throw new OperationCanceledException() : throw new AppException("database.user_create_cleanup_incomplete")));
         Assert.NotNull(error);
         if (cancelled) Assert.IsType<OperationCanceledException>(error);
@@ -158,16 +158,170 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
     }
 
     [Fact]
-    public async Task ArbitraryDumpCannotBypassPartialGuardByChangingInitialTargetDatabase()
+    public async Task PartialImportLocksOnlyItsOwnDatabaseNotTheWholeEngine()
     {
-        var source = Path.Combine(root, "switches-database.sql");
-        await File.WriteAllTextAsync(source, "USE alarm; INSERT INTO t VALUES (1); SELECT broken;");
+        var source = Path.Combine(root, "partial.sql");
+        await File.WriteAllTextAsync(source, "INSERT INTO t VALUES (1); SELECT broken;");
         await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
-            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "ERROR 1064 at line 1" }), default));
+            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "ERROR 1064 (42000) at line 1: syntax" }), default));
         var calls = 0;
-        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "different", source,
-            true, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default));
-        Assert.Equal(0, calls);
+        // Another database of the same engine keeps working.
+        await MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "different", source,
+            false, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default);
+        Assert.Equal(1, calls);
+        // The partially written database stays locked, and an import with no named database (unknown scope) too.
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default));
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "", source,
+            false, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default));
+        Assert.Equal(1, calls);
+        // Another engine is never affected.
+        await new MySqlRestoreJournal(store).EnsureCanStartAsync("mariadb", "alarm", default);
+    }
+
+    [Theory]
+    [InlineData("ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)")]
+    [InlineData("mysql: [Warning] Using a password on the command line interface can be insecure.\r\nERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (10061)")]
+    [InlineData("ERROR 1049 (42000): Unknown database 'alarm'")]
+    public async Task LoginOrConnectionFailureLeavesNoLockAndSaysNoSqlRan(string stderr)
+    {
+        var source = Path.Combine(root, "backup.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        var error = await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = stderr }), default));
+        Assert.Equal("database.restore_not_started", error.MessageKey);
+        Assert.Contains("No SQL was executed", error.Details);
+        Assert.Empty(await new MySqlRestoreJournal(store).ListAsync(default));
+        var calls = 0;
+        await MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task ClientThatCouldNotBeStartedLeavesNoLock()
+    {
+        var source = Path.Combine(root, "backup.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        var error = await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => throw new System.ComponentModel.Win32Exception("not found"), default));
+        Assert.Equal("database.restore_not_started", error.MessageKey);
+        Assert.Empty(await new MySqlRestoreJournal(store).ListAsync(default));
+    }
+
+    [Fact]
+    public async Task CancelledBeforeStartLeavesNoLock()
+    {
+        var source = Path.Combine(root, "backup.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => Task.FromResult(new CommandResult()), cancelled.Token));
+        Assert.Empty(await new MySqlRestoreJournal(store).ListAsync(default));
+    }
+
+    [Theory]
+    [InlineData("ERROR 1049 (42000) at line 2: Unknown database 'other'")]
+    [InlineData("ERROR 1045 (28000) at line 9: Access denied for a statement")]
+    [InlineData("ERROR 2013 (HY000): Lost connection to MySQL server during query")]
+    [InlineData("")]
+    public async Task FailureAfterSqlMayHaveStartedKeepsLockWithReasonAndNoDataValues(string stderr)
+    {
+        var source = Path.Combine(root, "backup.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = stderr + " secret-value-42" }), default));
+        var held = Assert.Single(await new MySqlRestoreJournal(store).ListAsync(default));
+        Assert.Equal("alarm", held.DatabaseName);
+        Assert.Equal(MySqlRestoreJournal.ReasonSqlFailed, held.Reason);
+        Assert.NotNull(held.FailedAtUtc);
+        Assert.DoesNotContain("secret-value-42", held.Detail);
+    }
+
+    [Fact]
+    public async Task CancellationAndPostImportFailureRecordTheirReason()
+    {
+        var source = Path.Combine(root, "backup.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "a", source,
+            false, (_, _) => throw new OperationCanceledException(), default));
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "b", source,
+            false, (_, _) => Task.FromResult(new CommandResult()), default,
+            afterImport: _ => throw new AppException("database.user_create_cleanup_incomplete")));
+        var list = await new MySqlRestoreJournal(store).ListAsync(default);
+        Assert.Equal(MySqlRestoreJournal.ReasonCancelled, list.Single(x => x.DatabaseName == "a").Reason);
+        Assert.Equal(MySqlRestoreJournal.ReasonPostImportFailed, list.Single(x => x.DatabaseName == "b").Reason);
+    }
+
+    [Fact]
+    public async Task OldFormatFileIsReadableKeepsLockingAndPreservesUnknownProperties()
+    {
+        var path = store.ResolvePath(MySqlRestoreJournal.StatePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, """
+            [ { "id": "abc", "engine": "mariadb", "databaseName": "old_db", "startedAtUtc": "2026-10-01T10:00:00Z", "futureField": { "x": 1 } },
+              { "engine": "mariadb", "databaseName": null, "startedAtUtc": "2026-09-01T10:00:00Z" } ]
+            """);
+        var journal = new MySqlRestoreJournal(store);
+        var list = await journal.ListAsync(default);
+        Assert.Equal(2, list.Count);
+        Assert.Equal("", list[0].Reason);
+        Assert.StartsWith("legacy-", list[1].Key);
+        // The second record has no database: it still blocks the whole engine, as it always did.
+        await Assert.ThrowsAsync<AppException>(() => journal.EnsureCanStartAsync("mariadb", "anything", default));
+        await journal.EnsureCanStartAsync("mysql", "anything", default);
+        // Rewriting the file (another lock released) must not drop the unknown property.
+        await journal.ReleaseAsync(list[1].Key, default);
+        Assert.Contains("futureField", await File.ReadAllTextAsync(path));
+        var remaining = Assert.Single(await journal.ListAsync(default));
+        Assert.Equal("old_db", remaining.DatabaseName);
+    }
+
+    [Theory]
+    [InlineData("{\"attempts\": []}")]
+    [InlineData("[\"just a string\"]")]
+    [InlineData("not json at all")]
+    public async Task UnrecognizedContentIsNeverSilentlyDeletedAndBlocksStarting(string content)
+    {
+        var path = store.ResolvePath(MySqlRestoreJournal.StatePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, content);
+        var journal = new MySqlRestoreJournal(store);
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => journal.BeginAsync("mysql", "alarm", default));
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => journal.ReleaseAsync("x", default));
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => journal.CompleteAsync("x", default));
+        Assert.Equal(content, await File.ReadAllTextAsync(path));
+        var view = await new DatabaseRestoreLockService(store).GetAsync();
+        Assert.True(view.Unreadable);
+        Assert.Equal(content, await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task ReleaseNeedsConfirmationRemovesOnlyThatLockAndReportsWhatWasRemoved()
+    {
+        var journal = new MySqlRestoreJournal(store);
+        var a = await journal.BeginAsync("mysql", "a", default);
+        await journal.BeginAsync("mysql", "b", default);
+        var service = new DatabaseRestoreLockService(store);
+        var unconfirmed = await Assert.ThrowsAsync<AppException>(() => service.ReleaseAsync(new() { Id = a, Confirmed = false }));
+        Assert.Equal("database.restore_lock_not_confirmed", unconfirmed.MessageKey);
+        var missing = await Assert.ThrowsAsync<AppException>(() => service.ReleaseAsync(new() { Id = "nope", Confirmed = true }));
+        Assert.Equal(404, missing.HttpStatusCode);
+        var released = await service.ReleaseAsync(new() { Id = a, Confirmed = true });
+        Assert.Equal("a", released.DatabaseName);
+        await journal.EnsureCanStartAsync("mysql", "a", default);
+        await Assert.ThrowsAsync<AppException>(() => journal.EnsureCanStartAsync("mysql", "b", default));
+    }
+
+    [Fact]
+    public async Task ReleaseIsRefusedWhileAnImportHoldsTheEngine()
+    {
+        var journal = new MySqlRestoreJournal(store);
+        var id = await journal.BeginAsync("mysql", "a", default);
+        using var running = await DatabaseLifecycle.EnterSharedEngineAsync("mysql");
+        var busy = await Assert.ThrowsAsync<AppException>(() => new DatabaseRestoreLockService(store).ReleaseAsync(new() { Id = id, Confirmed = true }));
+        Assert.Equal("database.restore_lock_busy", busy.MessageKey);
+        Assert.Single(await journal.ListAsync(default));
     }
 
     [Fact]

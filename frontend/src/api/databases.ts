@@ -363,3 +363,25 @@ export async function hardenDatabase(engine: string) {
   return response.data.data;
 }
 
+
+// Yarım kalmış SQL aktarımı kilitleri: hangi veritabanı, ne zaman, neden. Yalnız yönetici.
+export type DatabaseRestoreLock = {
+  id: string;
+  engine: string;
+  databaseName: string;
+  startedAtUtc: string;
+  // running | sql_failed | unconfirmed | cancelled | post_import_failed | "" (eski kayıt)
+  reason: string;
+  detail: string;
+  failedAtUtc: string | null;
+};
+
+export async function getDatabaseRestoreLocks() {
+  const response = await apiClient.get<ApiEnvelope<{ locks: DatabaseRestoreLock[]; unreadable: boolean }>>("/db/restore-locks");
+  return response.data.data;
+}
+
+export async function releaseDatabaseRestoreLock(id: string) {
+  const response = await apiClient.post<ApiEnvelope<DatabaseRestoreLock>>("/db/restore-locks/release", { id, confirmed: true });
+  return response.data.data;
+}

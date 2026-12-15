@@ -979,7 +979,7 @@ internal sealed partial class DatabaseService(
                 request.AdaptDefiners,
                 (input, ct) => ProcessRunner.RunAsync(mysql, importArguments, cancellationToken: ct,
                     environmentVariables: new Dictionary<string, string> { ["MYSQL_PWD"] = targetProfile.AdminPassword },
-                    timeout: transferTimeout, standardInputFilePath: input), cancellationToken, engineWide: false,
+                    timeout: transferTimeout, standardInputFilePath: input), cancellationToken,
                 afterImport: async ct =>
                 {
                     // Keep the recovery intent until the account/GRANT stage succeeds too.
