@@ -239,13 +239,34 @@ public sealed partial class DnsService(
         EnsureZoneIsWritable(state);
         var serverAddress = await ResolvePreferredServerAddressAsync(cancellationToken);
         await fileStore.WriteAsync($"config/dns-reset-backups/{state.ZoneName}-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}.json", state, cancellationToken);
-        state.Records = await BuildDefaultRecordsAsync(site, state.ZoneName, serverAddress, cancellationToken);
+        var defaults = await BuildDefaultRecordsAsync(site, state.ZoneName, serverAddress, cancellationToken);
+
+        // POSTA KAYITLARI SIFIRLANMAZ (madde 37): DKIM anahtarı (giden postanın imzası) ve kullanıcının özel posta
+        // kayıtları (kendi MX'i, kendi SPF/DMARC'ı, MTA-STS/TLS-RPT) korunur; yedeği geri yükleyen bir kod yok, silinirse
+        // posta sessizce bozulurdu. Varsayılan posta kaydı yalnız AYNI tür+konakta korunan kayıt YOKSA eklenir.
+        var korunan = state.Records.Where(IsPreservedMailRecord).ToList();
+        var yeni = new List<DnsRecordState>(korunan);
+        MergeMissingDefaults(yeni, defaults);
+        state.Records = yeni;
         state.DefaultsVersion = CurrentDefaultsVersion;
         state.Records = SortRecords(state.Records).ToList();
 
         await UpsertStateAsync(state, cancellationToken);
         await TrySyncWindowsDnsAsync(state, cancellationToken);
         return await ToDtoAsync(state, cancellationToken);
+    }
+
+    /// <summary>"Varsayılana sıfırla"da korunacak posta kaydı mı: DKIM (<c>*._domainkey</c>), MX, MTA-STS/TLS-RPT, kullanıcının kendi SPF/DMARC'ı.</summary>
+    private static bool IsPreservedMailRecord(DnsRecordState record)
+    {
+        var host = (record.Host ?? string.Empty).Trim().ToLowerInvariant();
+        var type = (record.Type ?? string.Empty).Trim();
+        if (string.Equals(type, "MX", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!string.Equals(type, "TXT", StringComparison.OrdinalIgnoreCase)) return false;
+        if (host.EndsWith("._domainkey", StringComparison.Ordinal) || host.Contains("._domainkey.", StringComparison.Ordinal)
+            || host == "_mta-sts" || host == "_smtp._tls") return true;
+        // Panelin kendi (yönetilen) SPF/DMARC'ı yeniden kurulur; kullanıcının elle yazdığı korunur.
+        return !record.IsManaged && ResolveSingletonTxtPrefix(record.Type!, record.Value ?? string.Empty) is not null;
     }
 
     public async Task<SiteDnsZoneDto> SetZoneModeAsync(

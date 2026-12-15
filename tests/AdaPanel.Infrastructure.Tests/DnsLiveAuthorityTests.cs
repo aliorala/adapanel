@@ -403,6 +403,25 @@ public sealed class DnsLiveAuthorityTests
         Assert.Contains("verification=keep", await File.ReadAllTextAsync(backup));
     }
 
+    [Fact]
+    public async Task Defaults_reset_keeps_DKIM_and_the_users_own_mail_records_item_37()
+    {
+        using var f = new Fixture();
+        await f.SeedCache();
+        const string dkim = "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA";
+        await f.SetNative(new Record("A", "@", "198.51.100.8"),
+            new Record("TXT", "selector._domainkey", dkim),
+            new Record("MX", "@", "aspmx.l.google.com", 3600, 1),
+            new Record("TXT", "_mta-sts", "v=STSv1; id=1"),
+            new Record("TXT", "verification", "keep-me-not"));
+        var zone = await f.Service().ResetDefaultsAsync("example.test");
+        Assert.Equal(dkim, Assert.Single(zone.Records, r => r.Host == "selector._domainkey").Value);
+        Assert.Equal("aspmx.l.google.com", Assert.Single(zone.Records, r => r.Type == "MX" && r.Host == "@").Value);   // özel MX varsayılanla ezilmez
+        Assert.Single(zone.Records, r => r.Host == "_mta-sts");
+        Assert.DoesNotContain(zone.Records, r => r.Host == "verification");   // posta olmayan özel kayıt yine sıfırlanır
+        Assert.Single(zone.Records, r => r.Type == "TXT" && r.Host == "_dmarc");   // eksik varsayılan posta kaydı kuruldu
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
