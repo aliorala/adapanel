@@ -37,6 +37,12 @@ export type SiteHostingSettings = {
   hstsMaxAgeSeconds: number;
   hstsIncludeSubDomains: boolean;
   hstsPreload: boolean;
+  webConfigReadFailed?: boolean;
+  ipAllowListMode?: boolean;
+  allowedIpAddresses?: string[];
+  webConfigVersion?: string;
+  expectedWebConfigVersion?: string | null;
+  webConfigReadDetail?: string;
   // web.config DISKE indi mi ve IIS onu okuyabildi mi? UC DEGERLI olcum.
   webConfigWrite?: {
     reparsed: boolean;
@@ -102,6 +108,29 @@ export async function runWpCliCommand(siteName: string, command: string) {
   const response = await apiClient.post<ApiEnvelope<{ exitCode: number; output: string; error: string }>>(
     `/sites/${encodeURIComponent(siteName)}/hosting-settings/wpcli-command`,
     { command }
+  );
+  return response.data.data;
+}
+
+// H1-16: WordPress otomatik güncelleme. Genel WP-CLI ekranında "config" yasak; bu uç sunucuda sabit komutlar çalıştırır.
+export type WpAutoUpdateStep = { name: string; exitCode: number; succeeded: boolean; output: string; error: string };
+export type WpAutoUpdateResult = { enabled: boolean; steps: WpAutoUpdateStep[]; succeeded: boolean; partiallyApplied: boolean; messageKey: string };
+export type WpAutoUpdateStatus = {
+  coreValue: string; coreMeasured: boolean;
+  pluginsTotal: number; pluginsOn: number; pluginsMeasured: boolean;
+  themesTotal: number; themesOn: number; themesMeasured: boolean;
+  allEnabled: boolean; allDisabled: boolean;
+};
+
+export async function getWpAutoUpdates(siteName: string) {
+  const response = await apiClient.get<ApiEnvelope<WpAutoUpdateStatus>>(`/sites/${encodeURIComponent(siteName)}/hosting-settings/wp-auto-updates`);
+  return response.data.data;
+}
+
+export async function setWpAutoUpdates(siteName: string, enabled: boolean) {
+  const response = await apiClient.post<ApiEnvelope<WpAutoUpdateResult>>(
+    `/sites/${encodeURIComponent(siteName)}/hosting-settings/wp-auto-updates`,
+    { enabled }
   );
   return response.data.data;
 }

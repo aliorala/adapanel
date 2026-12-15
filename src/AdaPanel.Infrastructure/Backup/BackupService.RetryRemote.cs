@@ -74,6 +74,8 @@ public sealed partial class BackupService
                 var current = existing.FirstOrDefault(x => x.Id == backupId)
                     ?? throw new AppException("backup.not_found", 404, 404);
                 current.RemoteUri = remoteUri;
+                current.RemoteObjectKey = target.Uri is null ? string.Empty : BackupRemoteAddress.Fingerprint(target.Uri, remoteUri, target.Type);
+                current.RemoteUriHadQuery = target.Uri is { Query.Length: > 0 } && target.Type is "http" or "webdav";
                 current.Status = current.Warnings.Any(w => w.MessageKey is not ("backup.remote_upload_failed"
                     or "backup.remote_unencrypted" or "backup.compression_failed"))
                     ? "created_with_errors" : "created_remote_synced";

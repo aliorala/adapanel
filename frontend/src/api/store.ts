@@ -32,6 +32,12 @@ export type AppInstallResult = {
   adminUrl: string;
   adminUser: string;
   adminPassword: string;
+  previousEntryCount?: number;
+  phpNotEnabled?: boolean;
+  skippedRules?: string[];
+  backupId?: string;
+  backupPath?: string;
+  preservedFolder?: string;
 };
 
 export async function installAppTemplate(payload: { templateId: string; siteName: string; targetPath: string; cleanInstall?: boolean; }) {

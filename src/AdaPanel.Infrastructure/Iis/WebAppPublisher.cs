@@ -133,6 +133,8 @@ internal static class WebAppPublisher
 
     // Bir sitenin web.config'ine IIS maxAllowedContentLength'i AÇIKÇA yazar (üzerine yazar). Panelden upload
     // limiti değişince çağrılır → IIS de yükselir, "413 Request Entity Too Large" olmaz. PHP ve ASP.NET'te geçerli.
+    internal const long MaxAllowedContentLengthCeiling = 4_294_967_295;
+
     public static void SetMaxAllowedContentLength(string root, long bytes)
     {
         if (string.IsNullOrWhiteSpace(root) || bytes <= 0)
@@ -141,6 +143,10 @@ internal static class WebAppPublisher
         }
 
         EnsureSafePublishRoot(root);
+
+        // IIS maxAllowedContentLength uint'tir; üstü web.config'i 500.19 yapar. Üst katman (PhpService) sığmayan
+        // değeri reddeder; burası son savunmadır: geçersiz sayı ASLA yazılmaz.
+        bytes = Math.Min(bytes, MaxAllowedContentLengthCeiling);
 
         try
         {

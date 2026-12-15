@@ -86,6 +86,9 @@ public sealed class SubscriptionBackupScheduleDto
     /// <summary>Uzak hedef parolası KAYITLI mı (parolanın kendisi ASLA dönmez).</summary>
     public bool RemotePasswordSet { get; set; }
 
+    /// <summary>Kayıtlı uzak adres tek nesneyi gösteriyor: her yedek aynı adrese yazılır, uzakta yalnız SON yedek kalır.</summary>
+    public bool RemoteSingleObject { get; set; }
+
     public DateTime? LastRunUtc { get; set; }
 
     /// <summary>"completed" | "completed_with_errors" | "failed" | "" (hiç çalışmadı).</summary>

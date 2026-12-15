@@ -854,7 +854,7 @@ public sealed class W3DockerGitPhpTests : IDisposable
             return Task.FromResult<IReadOnlyCollection<string>>([]);
         });
         var bootstrapper = Fake<IComponentBootstrapper>((method, _) => throw new InvalidOperationException("generic removal must not be used for php: " + method.Name));
-        var controller = new SoftwareController(bootstrapper, null!, null!, php)
+        var controller = new SoftwareController(bootstrapper, null!, null!, php, null!, null!)
         { ControllerContext = new ControllerContext { HttpContext = Context("Administrator") } };
         await controller.RemoveAsync("php-83");
         Assert.Equal(["php-83"], phpCalls);

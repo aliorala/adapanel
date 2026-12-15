@@ -116,7 +116,7 @@ public sealed class AppStoreRoundcubeDocumentRootTests : IDisposable
     [Fact]
     public void RoundcubeKurulumu_SiteyiBelgeKokuneYonlendirirVeDogrular()
     {
-        var govde = MetotGovdesi(AppStoreKaynagi(), "private async Task InstallRoundcubeAsync(");
+        var govde = MetotGovdesi(AppStoreKaynagi(), "private async Task<DestinationPreparation> InstallRoundcubeAsync(");
 
         Assert.Contains("ResolveRoundcubeDocumentRoot(applicationRoot)", govde, StringComparison.Ordinal);
         Assert.Contains("UpdatePhysicalPathAsync", govde, StringComparison.Ordinal);
@@ -129,7 +129,7 @@ public sealed class AppStoreRoundcubeDocumentRootTests : IDisposable
     [Fact]
     public void LaravelKurulumu_HalaPublicKlasorunuYayinlar()
     {
-        var govde = MetotGovdesi(AppStoreKaynagi(), "private async Task InstallLaravelAsync(");
+        var govde = MetotGovdesi(AppStoreKaynagi(), "private async Task<DestinationPreparation> InstallLaravelAsync(");
 
 
         Assert.Contains("UpdatePhysicalPathAsync", govde, StringComparison.Ordinal);

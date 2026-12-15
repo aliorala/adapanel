@@ -53,11 +53,14 @@ export function useBackupRestore(context: () => unknown = () => null) {
     const hasDatabase = ["database", "site", "subscription"].includes(record.type);
     restoringId.value = record.id;
     let password = "";
+    // Yerel dosyası olmayan halka(lar) uzak kopyadan indirilir; kullanıcı bunu ONAYDAN ÖNCE görür.
+    let downloadsFromRemote = !!record.localMissing;
     try {
       if (record.chainId) {
         const chain = await getBackupChain(record.id, record.chainId);
         if (!isCurrent()) return;
         if (chain.broken) throw new Error(`${t("panel.backup.chain.broken")}: ${chain.missingLinks.join(", ")}`);
+        if ((chain.links ?? []).some((link) => link.localMissing === true)) downloadsFromRemote = true;
       }
       if (record.encrypted) {
         const entered = await prompt({ title: t("panel.backup.restorePasswordTitle"), message: t("panel.backup.encryptionLossWarning"), label: t("panel.backup.encryptionPassword"), hint: t("panel.backup.restorePasswordHint"), password: true, allowEmpty: true, confirmLabel: t("panel.backup.restore") });
@@ -70,7 +73,8 @@ export function useBackupRestore(context: () => unknown = () => null) {
         message: t("panel.backup.restoreConfirm"),
         checkbox: hasDatabase ? definerChoice : undefined,
         impact: [record.source, record.name, formatBytes(record.size, t), formatDateTime(record.createdAtUtc),
-          ...(record.portableDefiners ? [t("panel.database.definers.portableBackup")] : [])].filter(Boolean),
+          ...(record.portableDefiners ? [t("panel.database.definers.portableBackup")] : []),
+          ...(downloadsFromRemote ? [t("panel.backup.restore.remoteDownloadNotice")] : [])].filter(Boolean),
         requireText: record.source || record.name,
         confirmLabel: t("panel.backup.restore"), busyLabel: t("panel.backup.restoring"),
         action: async () => {

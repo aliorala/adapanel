@@ -16,6 +16,8 @@ public sealed class BackupTestRestoreCleanupWorker(IServiceScopeFactory scopes, 
             var store = scope.ServiceProvider.GetRequiredService<JsonFileStore>();
             var removed = BackupTestRestore.CleanupStale(store.EnsureDirectory("restore-test"));
             if (removed > 0) logger.LogInformation("Removed {Count} stale test-restore folder(s).", removed);
+            var leftovers = SecureTempFile.SweepStale(Path.GetTempPath(), TimeSpan.FromMinutes(10));
+            if (leftovers > 0) logger.LogInformation("Removed {Count} stale decrypted backup temp file(s).", leftovers);
         }
         catch (Exception exception)
         {

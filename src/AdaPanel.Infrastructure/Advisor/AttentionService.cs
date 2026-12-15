@@ -25,7 +25,8 @@ public sealed class AttentionService(
     IHealthService healthService,
     ILogger<AttentionService>? logger = null,
     Automation.IAlertDeliveryFailureStore? alertFailures = null,
-    ICustomerScopeService? customerScopes = null) : IAttentionService
+    ICustomerScopeService? customerScopes = null,
+    Microsoft.Extensions.Options.IOptions<Options.PanelRuntimeOptions>? runtimeOptions = null) : IAttentionService
 {
     public async Task<AttentionSummaryDto> GetSummaryAsync(CancellationToken cancellationToken = default)
     {
@@ -277,9 +278,51 @@ public sealed class AttentionService(
                         Section = "accounts"
                     });
                 }
+
+                // Trafik kotası olan ama günlüğü ÖLÇÜLEMEYEN abonelikler: "kota aşılmadı" denemez, kota işlemiyor olabilir.
+                var unmeasured = states.Where(item => item.TrafficUnmeasured is not null).ToArray();
+                if (unmeasured.Length > 0)
+                {
+                    items.Add(new AttentionItemDto
+                    {
+                        Id = "subscription-traffic-unmeasured",
+                        Severity = "warning",
+                        TitleKey = "attention.subscription.trafficUnmeasured",
+                        DescriptionKey = "attention.subscription.trafficUnmeasured.desc",
+                        Detail = string.Join(", ", unmeasured.SelectMany(item => item.TrafficUnmeasured!.Reasons.Split(',', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal).Select(DescribeTrafficReason)),
+                        AffectedCount = unmeasured.Length,
+                        Section = "accounts"
+                    });
+                }
             }
             catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested) { failed.Add("subscriptions"); }
             RecordDuration("subscriptions");
+        }
+
+        // 4e) Yarım kalmış "üstüne kur" işleri: müşterinin eski içeriği yana alınmış ama kurulum bitmemiş (süreç öldü ya da
+        // geri koyma çakıştı). Hiçbir şey silinmedi; klasör yolu burada ve e-postada.
+        if (runtimeOptions is not null)
+        {
+            try
+            {
+                var dataRoot = Path.GetFullPath(Environment.ExpandEnvironmentVariables(runtimeOptions.Value.DataRoot));
+                var interrupted = AppStore.AppInstallJournal.AttentionEntries(dataRoot);
+                if (interrupted.Count > 0)
+                {
+                    items.Add(new AttentionItemDto
+                    {
+                        Id = "app-install-interrupted",
+                        Severity = "critical",
+                        TitleKey = "attention.appInstall.interrupted",
+                        DescriptionKey = "attention.appInstall.interrupted.desc",
+                        Detail = string.Join(" | ", interrupted.Select(item => $"{item.Destination} <- {item.SidelineDirectory}")),
+                        AffectedCount = interrupted.Count,
+                        Section = "health"
+                    });
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested) { failed.Add("appInstall"); }
+            RecordDuration("appInstall");
         }
 
         // 5) Durmuş Windows servisleri → tek-tık yeniden başlat.
@@ -379,5 +422,16 @@ public sealed class AttentionService(
         "critical" => 0,
         "warning" => 1,
         _ => 2
+    };
+
+    /// <summary>Trafik ölçülemedi sebep kodunu okunur metne çevirir (ham kod kullanıcıya gösterilmez).</summary>
+    internal static string DescribeTrafficReason(string code) => code switch
+    {
+        "file_unreadable" => "günlük dosyası okunamadı",
+        "bytes_field_missing" => "günlükte sc-bytes alanı yok",
+        "header_missing" => "günlük başlığı (#Fields) yok",
+        "scan_limit" => "okuma sınırına ulaşıldı",
+        "logging_unavailable" => "site günlüğü kapalı, W3C değil ya da merkezî",
+        _ => "bilinmeyen sebep"
     };
 }

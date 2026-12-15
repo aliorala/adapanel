@@ -135,7 +135,11 @@ export type SiteDeletionPlan = {
   hasReverseProxy: boolean;
   hasDiskQuota: boolean;
   hasGitDeployment: boolean;
+  hasAppRuntime: boolean;
+  dockerContainers: string[];
   customerAssignments: number;
+  /** Okunamayan bölümler (mail, ftp, databases, reverseProxy, diskQuota, appRuntime, docker, scheduledTasks). */
+  unmeasuredSections?: string[];
   // Sitenin klasöründen çalışan zamanlanmış görev sayısı; site silinse de tetiklenmeye
   // devam edecekleri için kaldırılırlar.
   scheduledTasks: number;
@@ -307,5 +311,22 @@ export async function removeBinding(siteName: string, payload: SiteBindingPayloa
     params: payload
   });
 
+  return response.data.data;
+}
+
+export type SiteLogFieldRepairResult = {
+  siteName: string;
+  /** Ok | BytesFieldMissing | LoggingUnavailable | Unknown */
+  stateBefore: string;
+  /** false ise hiçbir şey yazılmadı (alan zaten vardı, günlük kapalı/W3C dışı ya da okunamadı). */
+  changed: boolean;
+};
+
+// Var olan sitenin IIS günlüğüne sc-bytes alanını ekler (yönetici onarım düğmesi; kendiliğinden çağrılmaz).
+export async function repairTrafficLogging(siteName: string) {
+  const response = await apiClient.post<ApiEnvelope<SiteLogFieldRepairResult>>(
+    `/sites/${encodeURIComponent(siteName)}/repair-traffic-logging`,
+    {},
+  );
   return response.data.data;
 }

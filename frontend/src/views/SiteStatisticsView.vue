@@ -15,6 +15,8 @@
 
     <p v-if="notice" class="notice page-notice error" role="alert">{{ notice }}</p>
     <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+    <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="auth.session?.user?.role === 'Administrator'"
+      @notify="showNotice" @repaired="load" />
     <p v-if="!siteName" class="empty-state">{{ t("panel.hosting.selectSiteHint") }}</p>
     <!-- İstatistikler gelmeden ekran bomboş kalıyordu; "henüz bilmiyorum" görünür olmalı. -->
     <p v-else-if="!stats && loading" class="empty-state" role="status" aria-live="polite">{{ t("panel.common.loading") }}</p>
@@ -32,7 +34,7 @@
         </div>
         <div class="summary-item">
           <span>{{ t("panel.hosting.statsBandwidth") }}</span>
-          <strong>{{ formatBytes(stats.totalBytes) }}</strong>
+          <strong>{{ stats.bytesFieldMissing ? t("panel.subscription.notMeasured") : formatBytes(stats.totalBytes) }}</strong>
         </div>
         <div class="summary-item">
           <span>2xx / 3xx / 4xx / 5xx</span>
@@ -76,6 +78,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSitesStore } from "../stores/sites";
 import { useAuthStore } from "../stores/auth";
+import TrafficLogFieldNotice from "../components/TrafficLogFieldNotice.vue";
 import { getSessionEpoch } from "../api/client";
 import { getSiteStatistics, type WebStatistics } from "../api/statistics";
 import { useNotice } from "../composables/useNotice";
@@ -91,7 +94,7 @@ const statsDays = ref(7);
 const loading = ref(false);
 // Hata ÇEVİRİSİ tek kaynaktan (composables/useNotice.ts): burada `t()` unutulmuştu ve
 // istatistik okunamadığında kullanıcı ham anahtar görüyordu.
-const { notice, showError, clearNotice } = useNotice();
+const { notice, showNotice, showError, clearNotice } = useNotice();
 
 let request = 0;
 let disposed = false;

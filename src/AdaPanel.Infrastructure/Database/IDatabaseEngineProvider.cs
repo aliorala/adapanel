@@ -107,6 +107,14 @@ internal interface IDatabaseEngineProvider
         string password,
         CancellationToken cancellationToken)
         => throw new AdaPanel.Core.Common.AppException("database.remote_not_supported", 400, 400);
+
+    /// <summary>
+    /// Silinmiş bir kullanıcıdan kalan uzak erişim kayıtlarını motor tarafında temizler (PostgreSQL:
+    /// pg_hba.conf satırları; aynı adla açılacak yeni rol eskisinin iznini devralmasın). Diğer
+    /// kullanıcıların satırlarına dokunmaz. MySQL'de hesapla birlikte gittiği için işlem yok.
+    /// </summary>
+    Task RemoveRemoteAccessAsync(DatabaseConnectionProfile profile, string userName, CancellationToken cancellationToken)
+        => Task.CompletedTask;
 }
 
 /// <summary>Motordan OKUNAN uzak erişim gerçeği (panelin kaydı değil).</summary>

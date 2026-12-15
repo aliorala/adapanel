@@ -1505,3 +1505,6 @@ label.checkbox input {
   align-items: center;
   flex-wrap: wrap;
 }
+
+/* Onay kutusu satırı (veritabanı uzak erişim ekranları ortak kullanır). */
+.remote-confirm { margin-top: 12px; }

@@ -32,6 +32,8 @@ public static class ServiceCollectionExtensions
                 AllowAutoRedirect = false, UseCookies = false
             });
         services.AddHostedService<Diagnostics.InstallationReportingWorker>();
+        // Yarım kalmış bileşen güncellemesini açılışta geri alır ya da açıkça raporlar.
+        services.AddHostedService<Bootstrap.ComponentSwapRecoveryWorker>();
         services.AddHttpClient("AdaPanel.LocalHealth")
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {
@@ -131,6 +133,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<Database.IDatabaseEngineProvider, Database.MsSqlDatabaseProvider>();
         services.AddScoped<IDatabaseService, Database.DatabaseService>();
         services.AddScoped<IDatabaseOwnershipService, Database.DatabaseOwnershipService>();
+        services.AddScoped<IDatabaseRestoreLockService, Database.DatabaseRestoreLockService>();
         services.AddScoped<ISiteDatabaseLinkService, Database.SiteDatabaseLinkService>();
         services.AddScoped<IWebDbClientService, WebDbClient.WebDbClientService>();
         services.AddScoped<IRemoteDbAccessService, Database.RemoteDbAccessService>();
@@ -171,6 +174,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISiteMigrationService, Migration.SiteMigrationService>();
         services.AddFullMigration(configuration);
         services.AddScoped<IAppStoreService, AppStore.AppStoreService>();
+        services.AddHostedService<AppStore.AppInstallRecoveryWorker>();
         services.AddScoped<IWordPressToolkitService, AppStore.WordPressToolkitService>();
         services.AddScoped<ISelfUpdateService, SelfUpdate.SelfUpdateService>();
         // Paket indirme HTTP isteğinin dışında, tek iş olarak çalışır (bkz. UpdateDownloadCoordinator).

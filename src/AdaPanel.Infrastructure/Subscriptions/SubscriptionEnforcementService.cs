@@ -6,6 +6,7 @@ using AdaPanel.Data.Persistence;
 using AdaPanel.Infrastructure.Support;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace AdaPanel.Infrastructure.Subscriptions;
@@ -33,7 +34,8 @@ public sealed class SubscriptionEnforcementService(
     AdaPanelDbContext dbContext,
     ILogger<SubscriptionEnforcementService> logger,
     IHttpContextAccessor? httpContextAccessor = null,
-    SubscriptionResourceSuspender? resourceSuspender = null) : ISubscriptionEnforcementService
+    SubscriptionResourceSuspender? resourceSuspender = null,
+    IServiceScopeFactory? scopeFactory = null) : ISubscriptionEnforcementService
 {
     // Doğrudan kurulan (test) örneklerde de aynı mantık çalışsın: FTP/cron servisi yoksa o türler
     // "desteklenmiyor" olarak KAYDEDİLİR (sessiz geçilmez).
@@ -41,13 +43,134 @@ public sealed class SubscriptionEnforcementService(
         ?? new SubscriptionResourceSuspender(
             customerScopes, iisSiteService, Microsoft.Extensions.Logging.Abstractions.NullLogger<SubscriptionResourceSuspender>.Instance);
 
+    /// <summary>Kullanım ekranı trafik ölçümü için süreç geneli kısa önbellek (tek uçuş).</summary>
+    internal static class UsageTrafficCache
+    {
+        internal static readonly TimeSpan DefaultTtl = TimeSpan.FromSeconds(60);
+        private static readonly object Gate = new();
+        private static readonly Dictionary<string, Entry> Entries = new();
+
+        private sealed class Entry
+        {
+            public required Task<(long Bytes, bool Measured)> Task { get; init; }
+            public required CancellationTokenSource Cts { get; init; }
+            public int Waiters;
+            public DateTime? CompletedUtc;
+        }
+
+        /// <summary>Anahtar: müşteri + site kümesi + gün. NESNE KİMLİĞİ YOK: servisler Scoped, her istek yeni nesne üretir.</summary>
+        internal static string KeyFor(Guid userId, IEnumerable<string> sites)
+            => userId.ToString("N") + "|" + string.Join('|', sites.OrderBy(site => site, StringComparer.OrdinalIgnoreCase))
+               + "@" + DateTime.UtcNow.ToString("yyyy-MM-dd");
+
+        /// <summary>
+        /// Süren okuma HER ZAMAN paylaşılır; biten okuma, BİTİŞİNDEN itibaren <paramref name="ttl"/> süre geçerlidir.
+        /// Ölçüm çağıranın iptal belirtecine değil ortak bir belirtece bağlıdır: tüm bekleyenler vazgeçerse okuma durdurulur
+        /// (kopan isteklerin arka planda sonuna kadar okuması gerilemesi olmasın), biri bekliyorsa sürer.
+        /// </summary>
+        internal static async Task<(long Bytes, bool Measured)> GetAsync(
+            string key, Func<CancellationToken, Task<(long Bytes, bool Measured)>> measure, CancellationToken cancellationToken, TimeSpan? ttl = null)
+        {
+            var geçerlilik = ttl ?? DefaultTtl;
+            Entry entry;
+            lock (Gate)
+            {
+                // Süresi dolanları süpür: anahtar gün+müşteri bazlı, süpürülmezse sözlük sınırsız büyür.
+                var simdi = DateTime.UtcNow;
+                foreach (var eski in Entries.Where(item => item.Value.CompletedUtc is { } bitis && simdi - bitis >= geçerlilik).Select(item => item.Key).ToArray())
+                {
+                    Entries.Remove(eski);
+                }
+
+                if (!Entries.TryGetValue(key, out var existing)
+                    || (existing.CompletedUtc is { } done && DateTime.UtcNow - done >= geçerlilik))
+                {
+                    var cts = new CancellationTokenSource();
+                    var created = new Entry { Cts = cts, Task = null! };
+                    existing = new Entry
+                    {
+                        Cts = cts,
+                        Task = RunAsync(key, measure, cts, () => created)
+                    };
+                    created = existing;
+                    Entries[key] = existing;
+                }
+
+                existing.Waiters++;
+                entry = existing;
+            }
+
+            try
+            {
+                return await entry.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                lock (Gate)
+                {
+                    entry.Waiters--;
+                    if (entry.Waiters <= 0 && !entry.Task.IsCompleted)
+                    {
+                        entry.Cts.Cancel();
+                        if (Entries.TryGetValue(key, out var current) && ReferenceEquals(current, entry)) Entries.Remove(key);
+                    }
+                }
+
+                throw;
+            }
+        }
+
+        private static async Task<(long Bytes, bool Measured)> RunAsync(
+            string key, Func<CancellationToken, Task<(long Bytes, bool Measured)>> measure, CancellationTokenSource cts, Func<Entry> self)
+        {
+            await Task.Yield(); // Entries yazılıp self atanana kadar bekle
+            try
+            {
+                var result = await measure(cts.Token);
+                lock (Gate) { self().CompletedUtc = DateTime.UtcNow; }
+                return result;
+            }
+            catch
+            {
+                // Başarısız/iptal edilmiş okuma ÖNBELLEKLENMEZ.
+                lock (Gate)
+                {
+                    if (Entries.TryGetValue(key, out var current) && ReferenceEquals(current, self())) Entries.Remove(key);
+                }
+
+                throw;
+            }
+        }
+
+        internal static int Count { get { lock (Gate) { return Entries.Count; } } }
+
+        internal static void Clear()
+        {
+            lock (Gate) { Entries.Clear(); }
+        }
+    }
+
     /// <inheritdoc />
     public async Task<SubscriptionUsageDto> GetUsageAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var scope = await customerScopes.GetScopeAsync(userId, cancellationToken);
         var kullanici = await dbContext.Users.FirstOrDefaultAsync(item => item.Id == userId, cancellationToken);
 
-        var (bayt, olculebildi) = await TrafikOlcAsync(scope.Sites, cancellationToken);
+        // Kullanım EKRANI için ölçüm: kısa önbellek + tek uçuş (aynı abonelik için eşzamanlı/ardışık açılışlar
+        // bütün ayın günlüğünü yeniden okutmasın). Zorlama (EnforceAllAsync) önbellek KULLANMAZ.
+        var siteler = scope.Sites.ToArray();
+        var (bayt, olculebildi) = await UsageTrafficCache.GetAsync(
+            UsageTrafficCache.KeyFor(userId, siteler),
+            async token =>
+            {
+                // Paylaşılan okuma, ilk çağıranın isteği bitince kapanan Scoped bağımlılıklara (DbContext, IIS) DOKUNMAZ:
+                // kendi kapsamını açar. Kapsam fabrikası yoksa (doğrudan kurulan test örneği) verilen servis kullanılır.
+                if (scopeFactory is null) return await TrafikOlcAsync(siteler, token);
+                await using var kapsam = scopeFactory.CreateAsyncScope();
+                var istatistik = kapsam.ServiceProvider.GetRequiredService<IWebStatisticsService>();
+                return await TrafikOlcAsync(siteler, token, istatistik);
+            },
+            cancellationToken);
 
         // DİSK DE TRAFİK GİBİ: sayının yanında "ölçülebildi mi" de taşınır. Bu ekran müşterinin
         // kotasına ne kadar kaldığını okuduğu yerdir; kesilmiş bir ölçümü tam değer gibi yazmak,
@@ -93,12 +216,23 @@ public sealed class SubscriptionEnforcementService(
     /// </remarks>
     private async Task<(long Bytes, bool Measured)> TrafikOlcAsync(
         IReadOnlyCollection<string> siteler,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IWebStatisticsService? kaynak = null)
     {
+        var (bayt, olculdu, _) = await TrafikOlcDetayAsync(siteler, cancellationToken, kaynak);
+        return (bayt, olculdu);
+    }
+
+    private async Task<(long Bytes, bool Measured, IReadOnlyList<string> Reasons)> TrafikOlcDetayAsync(
+        IReadOnlyCollection<string> siteler,
+        CancellationToken cancellationToken,
+        IWebStatisticsService? kaynak = null)
+    {
+        var istatistik = kaynak ?? webStatistics;
         if (siteler.Count == 0)
         {
             // Sitesi olmayan aboneliğin trafiği gerçekten sıfırdır — bu ölçülmüş bir sıfırdır.
-            return (0, true);
+            return (0, true, []);
         }
 
         // Ayın başından bugüne kaç gün geçti (dahil).
@@ -107,23 +241,32 @@ public sealed class SubscriptionEnforcementService(
 
         long toplam = 0;
         var hepsiOlculdu = true;
+        var sebepler = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var site in siteler)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var istatistik = await webStatistics.GetSiteStatisticsAsync(site, gun, cancellationToken);
-                toplam += istatistik.TotalBytes;
+                // Satır sınırsız, akışla toplam; ölçülemeyen kısım bayrakla gelir (alt sınır).
+                var trafik = await istatistik.GetSiteTrafficAsync(site, gun, cancellationToken);
+                toplam += trafik.Bytes;
+                if (!trafik.Measured)
+                {
+                    hepsiOlculdu = false;
+                    foreach (var sebep in trafik.Reasons) sebepler.Add(sebep);
+                    logger.LogWarning("Abonelik trafiği eksik ölçüldü: {Site} ({Reasons})", site, string.Join(',', trafik.Reasons));
+                }
             }
-            catch (Exception exception)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 hepsiOlculdu = false;
+                sebepler.Add(AdaPanel.Core.Dtos.Statistics.SiteTrafficDto.ReasonCodes.FileUnreadable);
                 logger.LogWarning(exception, "Abonelik trafiği okunamadı: {Site}", site);
             }
         }
 
-        return (toplam, hepsiOlculdu);
+        return (toplam, hepsiOlculdu, sebepler.OrderBy(sebep => sebep, StringComparer.Ordinal).ToArray());
     }
 
     /// <inheritdoc />
@@ -133,6 +276,7 @@ public sealed class SubscriptionEnforcementService(
 
         // Disk aşımı bayrağı ZATEN olan abonelikler: her turda aynı JSON'u yeniden yazmamak için.
         var diskBayrakli = new HashSet<Guid>();
+        var trafikBayrakli = new HashSet<Guid>();
         try
         {
             foreach (var durum in await customerScopes.GetAttentionStatesAsync(cancellationToken))
@@ -140,6 +284,11 @@ public sealed class SubscriptionEnforcementService(
                 if (durum.DiskOverage is not null)
                 {
                     diskBayrakli.Add(durum.UserId);
+                }
+
+                if (durum.TrafficUnmeasured is not null)
+                {
+                    trafikBayrakli.Add(durum.UserId);
                 }
             }
         }
@@ -153,7 +302,7 @@ public sealed class SubscriptionEnforcementService(
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var degisim = await AboneligiDenetleAsync(userId, cancellationToken);
+                var degisim = await AboneligiDenetleAsync(userId, trafikBayrakli.Contains(userId), cancellationToken);
                 if (degisim is not null)
                 {
                     degisenler.Add(degisim);
@@ -243,7 +392,7 @@ public sealed class SubscriptionEnforcementService(
         }
     }
 
-    private async Task<SubscriptionEnforcementChangeDto?> AboneligiDenetleAsync(Guid userId, CancellationToken cancellationToken)
+    private async Task<SubscriptionEnforcementChangeDto?> AboneligiDenetleAsync(Guid userId, bool trafikBayrakliydi, CancellationToken cancellationToken)
     {
         var scope = await customerScopes.GetScopeAsync(userId, cancellationToken);
 
@@ -257,12 +406,31 @@ public sealed class SubscriptionEnforcementService(
         // 2) TRAFİK. Yalnız kota tanımlıysa VE ölçebildiysek.
         if (scope.MaxTrafficGbPerMonth > 0)
         {
-            var (bayt, olculdu) = await TrafikOlcAsync(scope.Sites, cancellationToken);
+            var (bayt, olculdu, sebepler) = await TrafikOlcDetayAsync(scope.Sites, cancellationToken);
             // `MaxTrafficGbPerMonth` adı "Gb" der, değeri GiB'dir — bilinçli bir tel uyumu; gerekçesi
             // PanelUnits'te yazılı. Taban oradan gelir, burada yeniden türetilmez.
             var sinir = PanelUnits.GibibytesToBytes(scope.MaxTrafficGbPerMonth);
 
-            if (olculdu && bayt >= sinir && !scope.IsSuspended)
+            // ÖLÇÜLEMEYEN trafik "aşılmadı" DEMEK değildir: toplam bu durumda okunabilen kısmın ALT SINIRIDIR.
+            // Alt sınır kotayı zaten aşıyorsa gerçek kullanım da aşar → kota uygulanır. Aşmıyorsa ne askıya
+            // alınır ne de "aşılmadı" denir; yönetici dikkat akışında uyarı görür (aşağıdaki bayrak).
+            if (!olculdu && bayt < sinir)
+            {
+                if (!trafikBayrakliydi)
+                {
+                    await customerScopes.SetTrafficUnmeasuredAsync(
+                        userId,
+                        new TrafficUnmeasuredState { DetectedAtUtc = DateTime.UtcNow, LowerBoundBytes = bayt, Reasons = string.Join(',', sebepler) },
+                        cancellationToken);
+                    logger.LogWarning("Abonelik trafiği ÖLÇÜLEMEDİ, kota işlemiyor olabilir: {UserId} ({Reasons})", userId, string.Join(',', sebepler));
+                }
+            }
+            else if (trafikBayrakliydi)
+            {
+                await customerScopes.SetTrafficUnmeasuredAsync(userId, null, cancellationToken);
+            }
+
+            if (bayt >= sinir && !scope.IsSuspended)
             {
                 await SuspendAsync(userId, "traffic", cancellationToken);
                 return await DegisimAsync(userId, "suspended", "traffic", cancellationToken);
@@ -276,6 +444,11 @@ public sealed class SubscriptionEnforcementService(
                 await ResumeAsync(userId, cancellationToken);
                 return await DegisimAsync(userId, "resumed", "traffic", cancellationToken);
             }
+        }
+        else if (trafikBayrakliydi)
+        {
+            // Kota kaldırıldı: eski "ölçülemedi" uyarısı yetim kalmasın.
+            await customerScopes.SetTrafficUnmeasuredAsync(userId, null, cancellationToken);
         }
 
         // 3) SÜRESİ UZATILMIŞSA geri aç. "expired" ile askıya alınmış ama artık süresi dolu

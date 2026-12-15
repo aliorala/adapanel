@@ -173,7 +173,8 @@ internal static class BackupChainPlanner
         BackupMode = string.IsNullOrWhiteSpace(record.BackupMode) ? ModeFull : record.BackupMode,
         CreatedAtUtc = record.CreatedAtUtc,
         Size = record.Size,
-        Available = available
+        Available = available,
+        LocalMissing = string.IsNullOrWhiteSpace(record.Path) || !File.Exists(record.Path)
     };
 
     /// <summary>

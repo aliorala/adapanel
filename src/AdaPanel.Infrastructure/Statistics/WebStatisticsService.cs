@@ -25,6 +25,181 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         return await ReadLogsAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), MaxLinesScanned, cancellationToken);
     }
 
+    /// <inheritdoc cref="IWebStatisticsService.GetSiteTrafficAsync"/>
+    public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+    {
+        var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+        return await ReadTrafficAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), cancellationToken,
+            token => iisSiteService.GetTrafficLogStateAsync(siteName, token));
+    }
+
+    /// <summary>
+    /// Kota için trafik toplamı. İstatistikten FARKLARI (hepsi bilinçli):
+    /// <list type="bullet">
+    /// <item>Satırlar belleğe ALINMAZ ve satır sınırı YOKTUR: dosyalar satır satır akar, yalnız tek bir sayaç tutulur.
+    /// (Eski yol 2 milyon satırda kesiyor ve yine de "ölçüldü" sayıyordu; yoğun bir sitede ay ortasında kota sessizce işlemez oldu.)</item>
+    /// <item>Okunamayan dosya, başlığı (<c>#Fields</c>) olmayan dosya ve <c>sc-bytes</c> alanı OLMAYAN günlük
+    /// "ölçülemedi"dir, sıfır DEĞİLDİR; toplam bu durumda okunabilen kısmın ALT SINIRIDIR.</item>
+    /// </list>
+    /// Dizin/dosya hiç yoksa sitenin IIS GÜNLÜK AYARINA bakılır: açık + W3C + site başına ise ölçülmüş sıfır
+    /// (site istek almamış), kapalı/merkezî/okunamıyorsa "ölçülemedi". Dosya BULUNSA da ayar kapalı ya da merkezî ise
+    /// (ay ortasında kapatılmış olabilir) sonuç eksiktir: eski dosyalar ölçümü "tam" göstermez.
+    /// </summary>
+    internal static async Task<SiteTrafficDto> ReadTrafficAsync(
+        string siteName, int days, string logsDirectory, CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task<string>>? logState = null)
+    {
+        // Kesim tarihi TUR BAŞINDA bir kez hesaplanır; dosya ve satır süzgeçleri aynı değeri kullanır.
+        var periodDays = Math.Clamp(days, 1, 365);
+        var cutoff = DateTime.UtcNow.Date.AddDays(-(periodDays - 1));
+        var cutoffText = cutoff.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var result = new SiteTrafficDto { SiteName = siteName };
+
+        FileInfo[] files;
+        try
+        {
+            files = SelectLogFiles(new DirectoryInfo(logsDirectory).GetFiles("*.log*", SearchOption.TopDirectoryOnly), cutoff);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            files = [];
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            result.Measured = false;
+            result.Reasons = [SiteTrafficDto.ReasonCodes.FileUnreadable];
+            return result;
+        }
+
+        var state = "Unknown";
+        if (logState is not null)
+        {
+            try { state = await logState(cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { state = "Unknown"; }
+        }
+
+        if (files.Length == 0)
+        {
+            if (state is not ("Ok" or "BytesFieldMissing"))
+            {
+                result.Measured = false;
+                result.Reasons = [SiteTrafficDto.ReasonCodes.LoggingUnavailable];
+            }
+
+            return result;
+        }
+
+        var reasons = new HashSet<string>(StringComparer.Ordinal);
+        if (state == "LoggingUnavailable")
+        {
+            // Dosyalar var ama günlük şu an kapalı/W3C dışı/merkezî: toplam yalnız eski dosyaların ALT SINIRIDIR.
+            reasons.Add(SiteTrafficDto.ReasonCodes.LoggingUnavailable);
+        }
+
+        long total = 0;
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                total += await SumFileBytesAsync(file.FullName, cutoffText, reasons, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.FileUnreadable);
+            }
+        }
+
+        result.Bytes = total;
+        result.Measured = reasons.Count == 0;
+        result.Reasons = reasons.OrderBy(reason => reason, StringComparer.Ordinal).ToArray();
+        return result;
+    }
+
+    /// <summary>
+    /// Kesimden yeni günlük dosyaları, GÜN BAŞINA TEK dosya. Yalnız <c>.log</c>, <c>.log.zst</c>, <c>.log.gz</c> sayılır;
+    /// <c>.tmp</c>/<c>.bak</c> kopyaları ve aynı günün hem açık hem sıkıştırılmış hâli iki kez toplanmaz
+    /// (aynı gövdeli adlarda açık <c>.log</c> tercih edilir).
+    /// </summary>
+    internal static FileInfo[] SelectLogFiles(IEnumerable<FileInfo> candidates, DateTime cutoff)
+    {
+        static string? Stem(string name)
+        {
+            foreach (var suffix in new[] { ".log.zst", ".log.gz", ".log" })
+            {
+                if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return name[..^suffix.Length];
+            }
+
+            return null;
+        }
+
+        return candidates
+            .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
+            .Select(file => (File: file, Stem: Stem(file.Name)))
+            .Where(item => item.Stem is not null)
+            .GroupBy(item => item.Stem!, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.OrderBy(item => item.File.Name.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ? 0 : 1).First().File)
+            .ToArray();
+    }
+
+    private static async Task<long> SumFileBytesAsync(
+        string path, string cutoffText, HashSet<string> reasons, CancellationToken cancellationToken)
+    {
+        using var reader = Seo.SeoLogFileSet.OpenText(path);
+        W3cFieldIndex? fields = null;
+        long sum = 0;
+        string? line;
+        while ((line = await reader.ReadLineAsync(cancellationToken)) is not null)
+        {
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line[0] == '#')
+            {
+                if (line.StartsWith(W3cLogReader.FieldsDirective, StringComparison.OrdinalIgnoreCase))
+                {
+                    fields = W3cLogReader.ParseFields(line);
+                }
+
+                continue;
+            }
+
+            if (fields is null)
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.HeaderMissing);
+                continue;
+            }
+
+            // Önce TARİH süzgeci, sonra alan denetimi: kesimden ESKİ satırlar sonucu etkilemez, alanı olmasa da ölçüm bozulmaz.
+            var columns = line.Split(' ');
+            var date = fields.Get(columns, "date");
+            if (date.Length > 0 && string.CompareOrdinal(date, cutoffText) < 0)
+            {
+                continue;
+            }
+
+            if (!fields.Has("sc-bytes"))
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.BytesFieldMissing);
+                continue;
+            }
+
+            // IIS bilinmeyen değeri "-" yazar: bu satır bayt taşımıyor, hata değil.
+            if (long.TryParse(fields.Get(columns, "sc-bytes"), out var bytes) && bytes > 0)
+            {
+                sum += bytes;
+            }
+        }
+
+        return sum;
+    }
+
     internal static async Task<WebStatisticsDto> ReadLogsAsync(string siteName, int days, string logsDirectory,
         int maxRecords, CancellationToken cancellationToken = default)
     {
@@ -61,8 +236,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         // Dosya biciminin nasil acilacagina UZANTIYA gore degil ICERIGE gore karar veriliyor
         // (SeoLogFileSet.OpenText -> BackupDumpCompression.DetectFormat), boylece elle ".gz"
         // yapilmis bir gunluk de okunur.
-        var files = candidates
-            .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
+        var files = SelectLogFiles(candidates, cutoff)
             .OrderByDescending(file => file.LastWriteTimeUtc)
             .ToArray();
 
@@ -182,8 +356,16 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         private long status4xx;
         private long status5xx;
 
+        /// <summary>Veri satırları var ama <c>sc-bytes</c> alanı olmayan başlıkla yazılmış.</summary>
+        public bool BytesFieldMissing { get; private set; }
+
         public void Add(W3cLogRecord record, DateTime cutoff)
         {
+            if (!record.Fields.Has("sc-bytes"))
+            {
+                BytesFieldMissing = true;
+            }
+
             var date = record.Get("date");
             // IIS W3C 'date' alanı ISO yyyy-MM-dd; InvariantCulture ile parse (Türkçe locale'de de doğru, kültür-bağımsız).
             if (!string.IsNullOrEmpty(date) &&
@@ -253,6 +435,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             result.UniqueVisitors = uniqueVisitors.Count;
             result.UniqueVisitorsApproximate = VisitorsApproximate;
             result.TotalBytes = totalBytes;
+            result.BytesFieldMissing = BytesFieldMissing;
             result.Status2xx = status2xx;
             result.Status3xx = status3xx;
             result.Status4xx = status4xx;

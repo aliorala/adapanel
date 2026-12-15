@@ -134,11 +134,16 @@
         <button class="secondary compact" type="button" :disabled="testingRemote || busy || trustBusy" @click="testRemote">
           {{ testingRemote ? t("panel.automation.remoteTesting") : t("panel.automation.remoteTest") }}
         </button>
-        <span v-if="remoteTestResult" :class="['status-pill', remoteTestResult.success ? 'ok' : 'warn']">
-          {{ remoteTestResult.success ? t("panel.automation.remoteTestOk") : t(remoteTestResult.message) }}
+        <!-- Yalnız TAM başarı (yazıldı ve test dosyası silindi) "başarılı" der; "yazma denenmedi" ve
+             "test dosyası silinemedi" başarı gibi görünmez, kendi metniyle söylenir. -->
+        <span v-if="remoteTestResult" :class="['status-pill', remoteTestResult.success && remoteTestResult.message === 'backup.remote_test.ok' ? 'ok' : 'warn']">
+          {{ remoteTestResult.success && remoteTestResult.message === 'backup.remote_test.ok' ? t("panel.automation.remoteTestOk") : t(remoteTestResult.message) }}
         </span>
       </div>
-      <details v-if="remoteTestResult && !remoteTestResult.success && remoteTestResult.details" class="notice-details">
+      <p v-if="form.backupTargetType !== 'local' && form.backupRemoteSingleObject" class="notice warn" role="alert">
+        {{ t("panel.backup.remoteSingleObjectWarning") }}
+      </p>
+      <details v-if="remoteTestResult && (!remoteTestResult.success || remoteTestResult.message !== 'backup.remote_test.ok') && remoteTestResult.details" class="notice-details">
         <summary>{{ t("panel.common.technicalDetails") }}</summary>
         <pre>{{ remoteTestResult.details }}</pre>
       </details>
@@ -398,6 +403,7 @@ const form = reactive<AutomationSettings>({
   backupRemoteUserName: "",
   backupRemoteRegion: "",
   backupRemotePasswordSet: false,
+  backupRemoteSingleObject: false,
   logCleanupEnabled: false,
   logRetentionDays: 30,
   updateCheckEnabled: true,

@@ -587,6 +587,11 @@ static async Task ApplyAccessRecoveryFlagAsync(
             logger.LogWarning(firewallException, "Erişim kurtarma: engelleme kuralları temizlenemedi.");
         }
 
+        // IP izin listesi de temizlenir: yanlış kaydedilmiş bir liste yöneticiyi dışarıda bırakıp
+        // paneli her adrese kapatabilir ve başka çıkış yolu yoktur. Denetim kaydı aynı SaveChanges'te yazılır.
+        // Hata yutulmaz: temizlenemezse bayrak SİLİNMEZ (dış catch günlüğe yazar), sonraki açılışta yeniden denenir.
+        var allowListCleared = await AdaPanel.Infrastructure.Security.AccessRecoveryAllowList.ClearAsync(dbContext);
+
         await dbContext.SaveChangesAsync();
         File.Delete(flagPath);
 
@@ -594,9 +599,10 @@ static async Task ApplyAccessRecoveryFlagAsync(
         // ADIYLA yazilir, guvenlik duvari okunamadiysa "olculemedi" denir. Eskiden burada
         // kaldirmadan ONCE bulunan sayi yaziliyordu ve kural yerinde kalsa da ayni cumle cikardi.
         logger.LogWarning(
-            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, {BlockRules}. Bayrak dosyası silindi.",
+            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, panel IP izin listesinden temizlenen adres={AllowList}, {BlockRules}. Bayrak dosyası silindi.",
             locked.Count,
             bansCleared,
+            allowListCleared,
             blockRulesCleared.Describe());
     }
     catch (Exception exception)

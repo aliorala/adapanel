@@ -36,7 +36,7 @@ public sealed class PhpUpdateRequestTests
             return Task.FromResult<IAsyncDisposable>(scope);
         };
         var php = new PhpService(null!, bootstrapper, null!, null!, NullLogger<PhpService>.Instance);
-        var controller = new SoftwareController(bootstrapper, null!, jobs, php)
+        var controller = new SoftwareController(bootstrapper, null!, jobs, php, null!, null!)
         {
             ControllerContext = new ControllerContext
             {

@@ -85,6 +85,13 @@
         <span :class="['status-pill', verification.unreachable ? 'warn' : '']">
           {{ t("panel.backup.verify.unreachable", { count: verification.unreachable }) }}
         </span>
+        <!-- "Doğrulanamadı" SAĞLAM DEĞİLDİR; sıfır olsa da görünür ki sessiz geçmesin. -->
+        <span :class="['status-pill', verification.unverifiable ? 'warn' : '']">
+          {{ t("panel.backup.verify.unverifiable", { count: verification.unverifiable ?? 0 }) }}
+        </span>
+        <span :class="['status-pill', verification.chainAffected ? 'danger' : '']">
+          {{ t("panel.backup.verify.chainAffected", { count: verification.chainAffected ?? 0 }) }}
+        </span>
       </span>
 
       <p v-if="verification.unreachable" class="notice" role="status">
@@ -302,6 +309,18 @@
                   class="status-pill danger"
                   :title="t('panel.backup.missingLocalHint')">
                   {{ t("panel.backup.missingLocalBadge") }}
+                </span>
+                <span
+                  v-if="backup.chainBroken"
+                  class="status-pill danger"
+                  :title="t('panel.backup.chainBrokenHint')">
+                  {{ t("panel.backup.chainBrokenBadge") }}
+                </span>
+                <span
+                  v-if="backup.orphaned"
+                  class="status-pill warn"
+                  :title="t('panel.backup.orphanedHint')">
+                  {{ t("panel.backup.orphanedBadge") }}
                 </span>
                 <!-- Uzak kopya YALNIZCA doğrulama çalıştıysa ölçülmüştür; ölçülmemiş bir kaydı
                      "uzakta yok" göstermek yalan olurdu, bu yüzden `remoteVerifiedUtc` şart. -->
@@ -567,6 +586,7 @@
         <label class="stacked-field">
           <span class="field-label">{{ t("panel.backup.autoRetention") }}</span>
           <input v-model.number="autoForm.backupRetentionDays" type="number" min="0" />
+          <span class="field-hint">{{ t("panel.backup.autoRetentionSubscriptionNote") }}</span>
         </label>
       </div>
       <!-- Saatin hangi saat dilimine ait olduğu SÖYLENİR; sunucu bunu bildirmediyse satır çizilmez. -->
@@ -1212,6 +1232,9 @@
               <span class="field-label">{{ t("panel.backup.remoteRegion") }}</span>
               <input v-model="scheduleForm.remoteRegion" placeholder="eu-central-1" />
             </label>
+            <p v-if="scheduleForm.remoteSingleObject" class="notice warn" role="alert">
+              {{ t("panel.backup.remoteSingleObjectWarning") }}
+            </p>
           </template>
         </div>
         </fieldset>
@@ -1934,6 +1957,7 @@ type ScheduleFormState = {
   planName: string;
   maxBackupsPerDay: number;
   remotePasswordSet: boolean;
+  remoteSingleObject: boolean;
   enabled: boolean;
   /** Ortak program biçimi; alanlar BackupScheduleFields ile düzenlenir. */
   plan: BackupSchedulePlan;
@@ -3018,6 +3042,7 @@ function applyScheduleToForm(dto: SubscriptionBackupSchedule) {
     planName: dto.planName,
     maxBackupsPerDay: dto.maxBackupsPerDay,
     remotePasswordSet: dto.remotePasswordSet,
+    remoteSingleObject: dto.remoteSingleObject === true,
     enabled: dto.enabled,
     // KOTAYA ÇEKİLMİŞ değer: formu istenen değerle doldurmak, kabul edilmemiş bir sıklığı
     // kayıtlı göstermek olurdu.

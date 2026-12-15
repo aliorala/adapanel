@@ -593,13 +593,42 @@ public sealed class ComponentBootstrapper(
         }
     }
 
+    public async Task<ComponentRemovalImpactDto> GetRemovalImpactAsync(
+        string componentId,
+        CancellationToken cancellationToken = default)
+    {
+        var manifest = await LoadManifestAsync(cancellationToken);
+        var manifestComponent = manifest.FirstOrDefault(item =>
+            string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase));
+        var installedComponent = await dbContext.InstalledComponents
+            .AsNoTracking()
+            .FirstOrDefaultAsync(item => item.ComponentId == componentId, cancellationToken);
+        if (installedComponent is null && manifestComponent is null)
+            throw new AppException("software.component_not_installed", 404, 404);
+
+        var installDirectory = installedComponent?.InstallDir
+            ?? ResolveInstallDirectory(manifestComponent?.InstallDir ?? string.Empty);
+        return new ComponentRemovalImpactDto
+        {
+            ComponentId = componentId,
+            DisplayName = installedComponent?.DisplayName ?? manifestComponent?.DisplayName ?? componentId,
+            HoldsData = ComponentDataPolicy.HoldsData(componentId),
+            DataKind = ComponentDataPolicy.Kind(componentId),
+            DataPaths = ComponentDataPolicy.ExistingDataPaths(componentId, installDirectory),
+            ExternalDataPaths = ComponentDataPolicy.ExternalDataPaths(componentId),
+            ConfirmationName = installedComponent?.DisplayName ?? manifestComponent?.DisplayName ?? componentId
+        };
+    }
+
     public async Task<IReadOnlyCollection<string>> RemoveAsync(
         string componentId,
         Guid? actorUserId,
         string? ipAddress,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ComponentRemovalOptions? options = null)
     {
         using var nginxLease = await NginxLifecycle.EnterForComponentAsync(componentId, cancellationToken);
+        using var componentLease = await EnterComponentAsync(componentId, cancellationToken);
         var manifest = await LoadManifestAsync(cancellationToken);
         var manifestComponent = manifest.FirstOrDefault(item =>
             string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase));
@@ -615,6 +644,21 @@ public sealed class ComponentBootstrapper(
         var installDirectory = installedComponent?.InstallDir
             ?? ResolveInstallDirectory(manifestComponent?.InstallDir ?? string.Empty);
         var serviceName = installedComponent?.ServiceName ?? manifestComponent?.ServiceName ?? string.Empty;
+
+        // Bekleyen yarım güncelleme/kaldırma varken ikinci bir yıkıcı işlem başlamaz (önce açılışta toparlanır).
+        if (HasPendingRecovery(componentId))
+            throw new AppException("software.update_pending_recovery", 409, 409, $"Component={componentId}");
+
+        // VERİ KURALI: kaldırma varsayılan olarak veriyi KORUR. Silme AYRI bir istektir ve bileşen adı
+        // sunucuda doğrulanır; hiçbir yıkıcı adımdan ÖNCE reddedilir.
+        var holdsData = ComponentDataPolicy.UserDataPaths(componentId).Count > 0;
+        var deleteData = holdsData && options?.DeleteData == true;
+        if (deleteData) ComponentDataPolicy.EnsureDeletionConfirmed(componentId, displayName, options);
+        var dataPaths = holdsData
+            ? ComponentDataPolicy.ExistingDataPaths(componentId, installDirectory)
+            : (IReadOnlyList<string>)[];
+        var preserveData = holdsData && !deleteData && dataPaths.Count > 0;
+
         var cleanupErrors = new List<string>();
         var detectedConfiguration = ReadProtectedConfiguration(installedComponent?.ProtectedConfigurationJson);
         var isSystemDetected = ReadBoolean(detectedConfiguration, SystemDetectedKey);
@@ -632,69 +676,169 @@ public sealed class ComponentBootstrapper(
                 $"Component={componentId}\r\nSource={ReadConfigurationValue(detectedConfiguration, DetectionSourceKey)}");
         }
 
-        if (isSystemDetected &&
-            !string.IsNullOrWhiteSpace(discoveredUninstallCommand))
+        var runtimeStopped = false;
+        async Task StopRuntimeOnceAsync()
         {
-            await RunDiscoveredUninstallerAsync(discoveredUninstallCommand, cancellationToken);
-        }
-
-        try
-        {
-            await TryRemoveServiceAsync(serviceName, cancellationToken);
-        }
-        catch (Exception exception)
-        {
-            cleanupErrors.Add(exception.Message);
-            logger.LogWarning(exception, "Service cleanup failed for component {ComponentId}", componentId);
-        }
-
-        try
-        {
-            await StopManagedRuntimeAsync(serviceName, installDirectory, cancellationToken);
-        }
-        catch (Exception exception)
-        {
-            cleanupErrors.Add(exception.Message);
-            logger.LogWarning(exception, "Runtime cleanup failed for component {ComponentId}", componentId);
-        }
-
-        try
-        {
-            if (!isSystemDetected)
+            if (runtimeStopped) return;
+            runtimeStopped = true;
+            try
             {
-                await TryRunManagedUninstallerAsync(manifestComponent, componentId, installDirectory, cancellationToken);
+                await TryRemoveServiceAsync(serviceName, cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add(exception.Message);
+                logger.LogWarning(exception, "Service cleanup failed for component {ComponentId}", componentId);
+            }
+
+            try
+            {
+                await StopManagedRuntimeAsync(serviceName, installDirectory, cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add(exception.Message);
+                logger.LogWarning(exception, "Runtime cleanup failed for component {ComponentId}", componentId);
             }
         }
-        catch (Exception exception)
-        {
-            cleanupErrors.Add(exception.Message);
-            logger.LogWarning(exception, "Application uninstaller failed for component {ComponentId}", componentId);
-        }
 
-        try
+        // Veri klasörleri yok edilmeden ÖNCE kenara alınır; servis dosyaları kilitlemesin diye önce durdurulur.
+        // Kenara alınamıyorsa HİÇBİR ŞEY silinmeden vazgeçilir.
+        // Panelin silme yetkisi olmayan bir yoldaki (ör. Program Files'taki MailEnable) veri zaten silinmez;
+        // taşımaya gerek yok. Sistemde bulunmuş (satıcı kaldırıcısı çalışan) bileşenlerde ise kaldırıcı verinin
+        // üstünden geçebilir; orada da kenara alınır.
+        var needsCapture = preserveData && !string.IsNullOrWhiteSpace(installDirectory) &&
+            (isSystemDetected || IsManagedPath(Path.GetFullPath(Environment.ExpandEnvironmentVariables(installDirectory))));
+        ComponentStatePreservation? preserved = null;
+        if (needsCapture)
         {
-            if (isSystemDetected && canDeleteDetectedDirectory)
+            await StopRuntimeOnceAsync();
+            try
             {
-                detectedConfiguration.TryGetValue(DetectionExecutableKey, out var detectionExecutable);
-                DeleteDetectedInstallPath(installDirectory, detectionExecutable ?? string.Empty);
+                preserved = ComponentStatePreservation.Capture(installDirectory, ComponentDataPolicy.UserDataPaths(componentId), NewPreservationJournalPath(componentId));
             }
-            else
+            catch (Exception exception)
             {
-                DeleteManagedPath(installDirectory, componentId);
-            }
-        }
-        catch (Exception exception)
-        {
-            cleanupErrors.Add(exception.Message);
-            logger.LogWarning(exception, "Path cleanup failed for component {ComponentId}", componentId);
-            if (isSystemDetected && canDeleteDetectedDirectory)
-            {
-                throw new AppException(
+                logger.LogError(exception, "Data of component {ComponentId} could not be moved to safety before removal", componentId);
+                await auditService.WriteAsync(
                     "software.remove.failed",
-                    500,
-                    500,
-                    BuildDiagnosticDetails(exception));
+                    "software",
+                    $"Component '{displayName}' was NOT removed: its data could not be set aside safely ({exception.Message}). Nothing was deleted.",
+                    actorUserId,
+                    ipAddress,
+                    cancellationToken);
+                throw new AppException("software.remove.data_preserve_failed", 500, 500, BuildDiagnosticDetails(exception));
             }
+        }
+
+        try
+        {
+            if (isSystemDetected &&
+                !string.IsNullOrWhiteSpace(discoveredUninstallCommand))
+            {
+                await RunDiscoveredUninstallerAsync(discoveredUninstallCommand, cancellationToken);
+            }
+
+            await StopRuntimeOnceAsync();
+
+            try
+            {
+                if (!isSystemDetected)
+                {
+                    await TryRunManagedUninstallerAsync(manifestComponent, componentId, installDirectory, cancellationToken);
+                }
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add(exception.Message);
+                logger.LogWarning(exception, "Application uninstaller failed for component {ComponentId}", componentId);
+            }
+
+            try
+            {
+                if (isSystemDetected && canDeleteDetectedDirectory)
+                {
+                    detectedConfiguration.TryGetValue(DetectionExecutableKey, out var detectionExecutable);
+                    DeleteDetectedInstallPath(installDirectory, detectionExecutable ?? string.Empty);
+                }
+                else
+                {
+                    DeleteManagedPath(installDirectory, componentId);
+                }
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add(exception.Message);
+                logger.LogWarning(exception, "Path cleanup failed for component {ComponentId}", componentId);
+                if (isSystemDetected && canDeleteDetectedDirectory)
+                {
+                    throw new AppException(
+                        "software.remove.failed",
+                        500,
+                        500,
+                        BuildDiagnosticDetails(exception));
+                }
+            }
+        }
+        finally
+        {
+            // Veri HER durumda (hata ve iptal dahil) yerine konur; geri koyma düşerse kurtarma yolu hatada yazılır.
+            if (preserved is not null)
+            {
+                try
+                {
+                    preserved.Restore();
+                }
+                catch (Exception exception)
+                {
+                    logger.LogError(exception, "Preserved data of component {ComponentId} could not be restored", componentId);
+                    await auditService.WriteAsync(
+                        "software.remove.failed",
+                        "software",
+                        $"Component '{displayName}': kept data could not be put back in place. It was NOT deleted: {exception.Message}",
+                        actorUserId,
+                        ipAddress,
+                        CancellationToken.None);
+                    // finally içinden fırlatmak başka hatayı ezebilir; yine de veri durumu en önemli bilgidir.
+                    throw new AppException("software.remove.data_restore_failed", 500, 500, BuildDiagnosticDetails(exception));
+                }
+            }
+        }
+
+        if (preserveData)
+        {
+            try
+            {
+                // Daha önce korunmuş dolu değerler BOŞLA EZİLMEZ: parolasız/sürümsüz bir kayıt (başarısız yeniden kurulum)
+                // ikinci kez kaldırılırsa eldeki tek parola kaydı kaybolurdu.
+                var earlier = ReadPreservedState(componentId);
+                var recordedPassword = ReadGeneratedPassword(installedComponent?.ProtectedConfigurationJson ?? string.Empty);
+                var recordedVersion = installedComponent?.Version ?? string.Empty;
+                WritePreservedState(new PreservedComponentState
+                {
+                    ComponentId = componentId,
+                    Version = string.IsNullOrWhiteSpace(recordedVersion) ? earlier?.Version ?? string.Empty : recordedVersion,
+                    GeneratedPassword = string.IsNullOrWhiteSpace(recordedPassword) ? earlier?.GeneratedPassword ?? string.Empty : recordedPassword,
+                    DataPaths = dataPaths.Concat(earlier?.DataPaths ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                    PreservedAtUtc = DateTime.UtcNow
+                });
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add($"The kept data's access details could not be stored; reinstalling may need manual steps: {exception.Message}");
+                logger.LogWarning(exception, "Preserved state write failed for component {ComponentId}", componentId);
+            }
+        }
+        else if (deleteData)
+        {
+            DeletePreservedState(componentId);
+            foreach (var remaining in ComponentDataPolicy.ExistingDataPaths(componentId, installDirectory))
+                cleanupErrors.Add($"Data was NOT deleted and remains at: {remaining}");
+            // Önceki kesintilerden kalan yedek kopyalar da veridir: kaldıysa "silindi" denmez.
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)));
+            if (parent is not null && Directory.Exists(parent))
+                foreach (var copy in Directory.GetFileSystemEntries(parent, $".{Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory)))}-preserved-*"))
+                    cleanupErrors.Add($"Data was NOT deleted; a backup copy remains at: {copy}");
         }
 
         try
@@ -715,12 +859,19 @@ public sealed class ComponentBootstrapper(
                 await dbContext.SaveChangesAsync(cancellationToken);
             }
 
+            var dataSentence = !holdsData
+                ? string.Empty
+                : deleteData
+                    ? $" Data was DELETED at the administrator's request (confirmed by typing '{displayName}')."
+                    : dataPaths.Count > 0
+                        ? $" Data was PRESERVED: {string.Join("; ", dataPaths)}."
+                        : " No data folder was present.";
             await auditService.WriteAsync(
                 "software.remove.completed",
                 "software",
-                cleanupErrors.Count == 0
+                (cleanupErrors.Count == 0
                     ? $"Component '{displayName}' was removed."
-                    : $"Component '{displayName}' record was removed. Cleanup warnings: {string.Join("; ", cleanupErrors)}",
+                    : $"Component '{displayName}' record was removed. Cleanup warnings: {string.Join("; ", cleanupErrors)}") + dataSentence,
                 actorUserId,
                 ipAddress,
                 cancellationToken);
@@ -743,6 +894,21 @@ public sealed class ComponentBootstrapper(
         }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> ComponentLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Aynı bileşen için kurulum/güncelleme/kaldırma/toparlama AYNI ANDA çalışmaz (klasör değişimleri birbirine girmesin).</summary>
+    internal static async Task<IDisposable> EnterComponentAsync(string componentId, CancellationToken cancellationToken)
+    {
+        var gate = ComponentLocks.GetOrAdd(componentId.Trim(), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
     internal async Task<ComponentInstallResultDto> InstallComponentInternalAsync(
         ComponentManifestItemDto component,
         Guid? actorUserId,
@@ -752,6 +918,7 @@ public sealed class ComponentBootstrapper(
         // Own the Nginx files through preservation, extraction, activation and rollback.
         // Other components and IIS operations do not share this lifecycle gate.
         using var nginxLease = await NginxLifecycle.EnterForComponentAsync(component.Id, cancellationToken);
+        using var componentLease = await EnterComponentAsync(component.Id, cancellationToken);
         var downloadsRoot = Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "downloads");
         Directory.CreateDirectory(downloadsRoot);
 
@@ -778,9 +945,20 @@ public sealed class ComponentBootstrapper(
         var silentArgs = component.SilentArgs ?? string.Empty;
         var previous = await dbContext.InstalledComponents.AsNoTracking()
             .FirstOrDefaultAsync(item => item.ComponentId == component.Id, cancellationToken);
+        // KORUNAN VERİYLE YENİDEN KURULUM: kaldırma veriyi bırakır ama kayıt (ve içindeki yönetici
+        // parolası) silinir. Parola, kaldırma sırasında korunmuş durum dosyasına yazılır; burada geri
+        // okunur ki yeni kurulum veriyi AÇABİLSİN. Sürüm geri düşürme gibi veriyi bozacak durumlar
+        // HİÇBİR ŞEYE dokunmadan, anlaşılır bir hatayla durdurulur.
+        // Kayıt var ama parolası boşsa (ör. korunan veriyle başarısız bir kurulum parolasız "Failed" kayıt bıraktı)
+        // korunan durum dosyası YİNE okunur; aksi halde parola sonsuza dek kaybolurdu.
+        var (existingPassword, preservedState) = ResolveReinstallCredential(component.Id, previous);
+        EnsurePreservedDataUsable(component, preservedState);
+        if (HasPendingRecovery(component.Id))
+            throw new AppException("software.update_pending_recovery", 409, 409, $"Component={component.Id}");
+        EnsureNoUnrestoredPreservedData(component.Id, installDirectory, preservedState, previous is null, HasRemovalJournalFor(component.Id));
         var generatedPassword = ResolveInstallPassword(
             silentArgs.Contains("__GENERATED__", StringComparison.Ordinal),
-            previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson),
+            existingPassword,
             DataDirectoriesToPreserve(component.Id).Any(relative =>
                 Directory.Exists(Path.Combine(installDirectory, relative)) &&
                 Directory.EnumerateFileSystemEntries(Path.Combine(installDirectory, relative)).Any()),
@@ -789,6 +967,7 @@ public sealed class ComponentBootstrapper(
         string cleanupPath = string.Empty;
         var stateRestored = true;
         var installationFilesChanged = false;
+        var stagedOutcome = new StagedReplacementOutcome();
 
         // Canlı ilerleme: "şu an X kuruluyor". Begin/Complete'i çağıran yönetir (ilk kurulum
         // sihirbazı veya Yazılım Mağazası); burada sadece bu bileşenin adımı raporlanır.
@@ -806,6 +985,14 @@ public sealed class ComponentBootstrapper(
             // yabancı sunucuya bağlanıp "Access denied" der). Kendi Ada* servislerimiz muaftır.
             await EnsureNoComponentConflictsAsync(component, cancellationToken);
 
+            // PostgreSQL yerinde (kurucuyla) güncellenir ve klasör değişimiyle geri alınamaz: önce TÜM veritabanlarının
+            // yedeği alınır; alınamazsa güncelleme HİÇ başlamaz.
+            if (component.Id.Equals("postgresql-16", StringComparison.OrdinalIgnoreCase) &&
+                previous is { Status: ComponentInstallStatus.Installed or ComponentInstallStatus.Failed } && Directory.Exists(installDirectory))
+            {
+                await BackupPostgreSqlBeforeUpdateAsync(installDirectory, generatedPassword, cancellationToken);
+            }
+
             // memcached'in Windows (mingw) ikili dosyalari Windows Defender tarafindan
             // YANLIS POZITIF "PUA" olarak isaretlenip indirilir indirilmez siliniyor; resmi
             // bir Windows derlemesi olmadigindan kaynak degistirmek bunu cozmuyor. AdaPanel'in
@@ -813,7 +1000,7 @@ public sealed class ComponentBootstrapper(
             // guvenli ikilinin silinmesini onle (best-effort; Defender yoksa sessizce gecer).
             if (component.Id.Equals("memcached", StringComparison.OrdinalIgnoreCase))
             {
-                await TryAddDefenderExclusionsAsync(new[] { downloadsRoot, installDirectory }, cancellationToken);
+                await TryAddDefenderExclusionsAsync(new[] { downloadsRoot, installDirectory, ComponentSwap.StagingPathFor(installDirectory) }, cancellationToken);
             }
 
             await DownloadAsync(client, component.DownloadUrl, downloadPath, cancellationToken);
@@ -823,45 +1010,88 @@ public sealed class ComponentBootstrapper(
                 .Replace("__GENERATED__", generatedPassword, StringComparison.Ordinal)
                 .Replace("__INSTALL_DIR__", installDirectory, StringComparison.Ordinal);
 
-            // Onceki bir kurulumdan kalma calisan surec (orn. Stalwart) dosyalari kilitliyorsa
-            // serbest birak ki yeniden kurulumda dosyalar uzerine yazilabilsin.
-            await StopManagedRuntimeAsync(component.ServiceName, installDirectory, cancellationToken);
-
-            // VERI KORUMASI — bu satirlarin sirasi kritiktir. Asagidaki DeleteManagedPath kurulum
-            // dizinini KOMPLE siler; veritabani motorlarinin veri klasoru (data/) KURULUM DIZININ
-            // ICINDE oldugu icin, surum yukseltmesinde ya da onarim kurulumunda TUM VERITABANLARI
-            // yok olurdu. postInstall icindeki "veri varsa dokunma" korumalari BURADAN SONRA
-            // calistigi icin ise yaramaz — veri o noktada zaten silinmis olur.
-            // Cozum: veri klasorlerini silmeden ONCE kenara al, kurulumdan SONRA geri koy.
-            var preserved = PreserveDataDirectories(component, installDirectory);
-            cleanupPath = installDirectory;
-            stateRestored = false;
-
-            // Onceki BASARISIZ kurulumdan kalan kismi durum yeni kurulumu bozar:
-            // PostgreSQL'de data dizini doluysa initdb "cluster init failed" verir; MSI/zip'te
-            // kilitli/yarim dosyalar cakisir. Temiz kurulum icin dizini sifirla (servis durduruldu).
-            try
+            string? measuredVersion;
+            if (UsesStagedReplacement(component))
             {
+                // GÜVENLİ DEĞİŞİM (zip/tar.gz/phar/php): yeni sürüm ÖNCE ayrı klasöre açılıp doğrulanır; ancak
+                // sonra servis durdurulur, eski klasör yeniden adlandırılır, yenisi yerine geçer ve servis
+                // başlar. Bir adım düşerse eski klasör + veri + servis geri gelir; eski klasör yalnız sağlık
+                // ölçümü geçince silinir. Geri alma da düşerse eski klasöre dokunulmaz ve açıkça söylenir.
+                // Eski akışta DeleteManagedPath çalışan sürümü SİLİYOR, sonra çıkarma/servis düşerse geri
+                // dönülecek bir sürüm kalmıyordu.
+                string? stagedMeasured = null;
+                var isUpdate = Directory.Exists(installDirectory);
                 installationFilesChanged = true;
-                DeleteManagedPath(installDirectory, component.Id);
-                await ExecuteInstallAsync(component, downloadPath, installDirectory, executionArgs, cancellationToken);
+                await ApplyStagedReplacementAsync(
+                    component,
+                    installDirectory,
+                    stagedOutcome,
+                    stageAsync: async stagingDirectory =>
+                    {
+                        await ExecuteInstallAsync(component, downloadPath, stagingDirectory, executionArgs, cancellationToken);
+                        ValidateStagedPackage(component, stagingDirectory);
+                    },
+                    stopRuntimeAsync: ct =>
+                    {
+                        // Roundcube bağlantıları yeni sürüm HAZIRLANDIKTAN sonra sökülür (hazırlık düşerse canlı site bozulmasın).
+                        if (component.Id.Equals("roundcube", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installDirectory))
+                            ComponentWebPublication.DetachRoundcubeAssets(installDirectory);
+                        // Bilerek kapalı bileşenin zamanlanmış görevi silinmez (yedek geri yükleme "schtasks /Run" yolunu kullanır).
+                        return stagedOutcome.ServiceWasRunning
+                            ? Runtime.StopAsync(component.ServiceName, installDirectory, ct)
+                            : Runtime.StopKeepingRegistrationAsync(component.ServiceName, installDirectory, ct);
+                    },
+                    activateAsync: async () =>
+                    {
+                        await ApplyPostInstallStepsAsync(component, installDirectory, generatedPassword, cancellationToken, preserveNginxConfiguration);
+                        await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
+                        stagedMeasured = await ValidateInstallationAsync(component, installDirectory, cancellationToken, generatedPassword, strictManagement: isUpdate);
+                    },
+                    restoreOldAsync: () => RestorePreviousRuntimeAsync(component, installDirectory, generatedPassword, stagedOutcome.ServiceWasRunning, CancellationToken.None),
+                    cancellationToken);
+                measuredVersion = stagedMeasured;
             }
-            finally
+            else
             {
-                // Çıkarma/iptal hatasında da veriyi geri koy. Geri koyma başarısızsa
-                // postInstall ve yıkıcı rollback çalışamaz; kurtarma yolu hata içinde kalır.
-                preserved.Restore();
-                stateRestored = true;
-            }
+                // Onceki bir kurulumdan kalma calisan surec (orn. Stalwart) dosyalari kilitliyorsa
+                // serbest birak ki yeniden kurulumda dosyalar uzerine yazilabilsin.
+                await StopManagedRuntimeAsync(component.ServiceName, installDirectory, cancellationToken);
 
-            await ApplyPostInstallStepsAsync(component, installDirectory, generatedPassword, cancellationToken, preserveNginxConfiguration);
-            await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
+                // VERI KORUMASI — bu satirlarin sirasi kritiktir. Asagidaki DeleteManagedPath kurulum
+                // dizinini KOMPLE siler; veritabani motorlarinin veri klasoru (data/) KURULUM DIZININ
+                // ICINDE oldugu icin, surum yukseltmesinde ya da onarim kurulumunda TUM VERITABANLARI
+                // yok olurdu. postInstall icindeki "veri varsa dokunma" korumalari BURADAN SONRA
+                // calistigi icin ise yaramaz — veri o noktada zaten silinmis olur.
+                // Cozum: veri klasorlerini silmeden ONCE kenara al, kurulumdan SONRA geri koy.
+                var preserved = PreserveDataDirectories(component, installDirectory);
+                cleanupPath = installDirectory;
+                stateRestored = false;
+
+                // Onceki BASARISIZ kurulumdan kalan kismi durum yeni kurulumu bozar:
+                // PostgreSQL'de data dizini doluysa initdb "cluster init failed" verir; MSI/zip'te
+                // kilitli/yarim dosyalar cakisir. Temiz kurulum icin dizini sifirla (servis durduruldu).
+                try
+                {
+                    installationFilesChanged = true;
+                    DeleteManagedPath(installDirectory, component.Id);
+                    await ExecuteInstallAsync(component, downloadPath, installDirectory, executionArgs, cancellationToken);
+                }
+                finally
+                {
+                    // Çıkarma/iptal hatasında da veriyi geri koy. Geri koyma başarısızsa
+                    // postInstall ve yıkıcı rollback çalışamaz; kurtarma yolu hata içinde kalır.
+                    preserved.Restore();
+                    stateRestored = true;
+                }
+
+                await ApplyPostInstallStepsAsync(component, installDirectory, generatedPassword, cancellationToken, preserveNginxConfiguration);
+                await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
+                measuredVersion = await ValidateInstallationAsync(component, installDirectory, cancellationToken, generatedPassword);
+            }
 
             // KURULAN SURUM GERI OKUNUR. Asagida kaydedilecek surum artik manifest'in ISTEDIGI
             // degil, dogrulama sirasinda diskten OLCULEN surumdur (bkz. ComponentVersionProbe).
-            var versionRecord = ComponentVersionProbe.Decide(
-                component.Version,
-                await ValidateInstallationAsync(component, installDirectory, cancellationToken, generatedPassword));
+            var versionRecord = ComponentVersionProbe.Decide(component.Version, measuredVersion);
 
             var protectedConfiguration = string.IsNullOrWhiteSpace(generatedPassword)
                 ? string.Empty
@@ -894,6 +1124,8 @@ public sealed class ComponentBootstrapper(
             }
 
             await dbContext.SaveChangesAsync(cancellationToken);
+            // Veri artık kayıtla (ve kayıttaki parolayla) birlikte yeniden sahipleniliyor; korunan durum dosyası işini bitirdi.
+            DeletePreservedState(component.Id);
 
             // KAYIT OLCUMDEN BESLENIR. Her sey yolundayken cumle SADE kalir ("version 1.2.3");
             // olculemediyse ya da sapma varsa ADIYLA yazilir (ComponentVersionRecord.Describe).
@@ -923,7 +1155,7 @@ public sealed class ComponentBootstrapper(
         {
             operationProgress.CompleteStep(component.DisplayName, success: false, FormatInstallError(exception));
             logger.LogWarning(exception, "Component installation blocked for {ComponentId}", component.Id);
-            await UpsertFailedInstallAsync(component, installDirectory, previous, installationFilesChanged, FormatInstallError(exception), cancellationToken);
+            await RecordInstallFailureAsync(component, installDirectory, previous, installationFilesChanged, stagedOutcome, FormatInstallError(exception), cancellationToken);
             await auditService.WriteAsync(
                 "software.install.failed",
                 "software",
@@ -939,7 +1171,7 @@ public sealed class ComponentBootstrapper(
         {
             operationProgress.CompleteStep(component.DisplayName, success: false, exception.Message);
             logger.LogError(exception, "Component installation failed for {ComponentId}", component.Id);
-            await UpsertFailedInstallAsync(component, installDirectory, previous, installationFilesChanged, exception.Message, cancellationToken);
+            await RecordInstallFailureAsync(component, installDirectory, previous, installationFilesChanged, stagedOutcome, exception.Message, cancellationToken);
             await auditService.WriteAsync(
                 "software.install.failed",
                 "software",
@@ -1263,6 +1495,475 @@ public sealed class ComponentBootstrapper(
         var preserved = PreserveDataDirectories(component, cleanupPath);
         try { DeleteManagedPath(cleanupPath, component.Id); }
         finally { preserved.Restore(); }
+    }
+
+    /// <summary>Güvenli klasör değişimiyle güncellenebilen paket türleri (installer/msi sistemin kendi kurucusuna bağlıdır).</summary>
+    internal static bool UsesStagedReplacement(ComponentManifestItemDto component)
+        => component.Type.Trim().ToLowerInvariant() is "zip" or "targz" or "phar" or "phpfile";
+
+    /// <summary>Hazırlık klasöründeki paket gerçekten beklenen dosyayı içeriyor mu. Düşerse çalışan sürüme dokunulmamıştır.</summary>
+    private static void ValidateStagedPackage(ComponentManifestItemDto component, string stagingDirectory)
+    {
+        var id = component.Id.Trim().ToLowerInvariant();
+        var expected = ResolveExpectedFile(id, stagingDirectory);
+        if (string.IsNullOrWhiteSpace(expected))
+        {
+            if (id is "roundcube" or "clamav" or "vandelay")
+                throw new AppException("software.install_validation_failed", 500, 500,
+                    $"The downloaded '{id}' package does not contain the expected file; the current version was not touched.");
+            return;
+        }
+
+        if (!File.Exists(expected))
+            throw new AppException("software.install_validation_failed", 500, 500,
+                $"The downloaded package is missing a required file; the current version was not touched: {Path.GetFileName(expected)}");
+    }
+
+    internal static void PruneOldUpdateBackups(string directory, int keep)
+    {
+        foreach (var old in Directory.GetFiles(directory, "postgresql-16-before-update-*.sql")
+                     .OrderByDescending(path => path, StringComparer.Ordinal).Skip(keep))
+        {
+            try { File.Delete(old); } catch (IOException) { /* sonraki yedekte yeniden denenir */ }
+        }
+    }
+
+    private async Task BackupPostgreSqlBeforeUpdateAsync(string installDirectory, string password, CancellationToken cancellationToken)
+    {
+        var directory = Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "backups", "component-updates");
+        var file = Path.Combine(directory, $"postgresql-16-before-update-{DateTime.UtcNow:yyyyMMddHHmmss}.sql");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(password))
+                throw new InvalidOperationException("The administrator password is not available.");
+            Directory.CreateDirectory(directory);
+            var dump = FindExecutable(installDirectory, "pg_dumpall.exe");
+            var result = await ProcessRunner.RunAsync(
+                dump,
+                $"--host=127.0.0.1 --port=5432 --username=postgres --no-password --file=\"{file}\"",
+                cancellationToken: cancellationToken,
+                environmentVariables: new Dictionary<string, string> { ["PGPASSWORD"] = password },
+                timeout: TimeSpan.FromMinutes(30));
+            if (!result.Success || !File.Exists(file) || new FileInfo(file).Length == 0)
+                throw new InvalidOperationException(BuildCommandDetails(result));
+            // Son 2 yedek tutulur; eskileri silinir (disk dolmasın).
+            PruneOldUpdateBackups(directory, keep: 2);
+        }
+        catch (Exception exception)
+        {
+            // İptal de yarım dosyayı bırakmaz.
+            try { if (File.Exists(file)) File.Delete(file); } catch { /* yarım yedek bırakılmaz */ }
+            if (exception is OperationCanceledException) throw;
+            throw new AppException("software.update_backup_failed", 409, 409,
+                "A database backup is required before updating PostgreSQL and could not be made; nothing was changed. " + exception.Message);
+        }
+    }
+
+    /// <summary>
+    /// Açılışta, yarım kalmış güncellemenin ESKİ klasör geri konduktan sonra: servis/görev yeniden kaydedilir, başlatılır
+    /// ve sağlığı ölçülür. Düşerse istisna atar (çağıran kaydı "Failed" yapar); başarılıysa kayıt "Kurulu" olur.
+    /// </summary>
+    internal async Task RepairAfterInterruptedUpdateAsync(string componentId, bool startIfStopped, CancellationToken cancellationToken)
+    {
+        using var nginxLease = await NginxLifecycle.EnterForComponentAsync(componentId, cancellationToken);
+        using var lease = await EnterComponentAsync(componentId, cancellationToken);
+        var manifest = await LoadManifestAsync(cancellationToken);
+        var component = manifest.FirstOrDefault(item => string.Equals(item.Id, componentId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new AppException("software.component_not_installed", 404, 404);
+        var row = await dbContext.InstalledComponents.FirstOrDefaultAsync(item => item.ComponentId == componentId, cancellationToken)
+            ?? throw new AppException("software.component_not_installed", 404, 404);
+        var password = ReadGeneratedPassword(row.ProtectedConfigurationJson);
+        if (string.IsNullOrWhiteSpace(password)) password = ReadPreservedState(componentId)?.GeneratedPassword ?? string.Empty;
+
+        await RestorePreviousRuntimeAsync(component, row.InstallDir, password, startIfStopped, cancellationToken);
+
+        row.Status = ComponentInstallStatus.Installed;
+        row.LastError = string.Empty;
+        row.UpdatedAtUtc = DateTime.UtcNow;
+        await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Yeniden kurulumda kullanılacak mevcut yönetici parolası: kayıttaki dolu parola, yoksa korunan durum dosyasındaki.</summary>
+    internal (string Password, PreservedComponentState? State) ResolveReinstallCredential(string componentId, InstalledComponent? previous)
+    {
+        var recordPassword = previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson);
+        if (!string.IsNullOrWhiteSpace(recordPassword)) return (recordPassword, null);
+        var state = ReadPreservedState(componentId);
+        return (state?.GeneratedPassword ?? string.Empty, state);
+    }
+
+    /// <summary>Klasörde çalıştırılabilir program var mı (korunan veri klasörleri sayılmaz). Yalnız veri kaldıysa false.</summary>
+    internal static bool HasProgramFiles(string componentId, string installDirectory)
+    {
+        if (!Directory.Exists(installDirectory)) return false;
+        var skip = ComponentDataPolicy.UserDataPaths(componentId).Concat(DataDirectoriesToPreserve(componentId))
+            .Select(path => path.Replace('/', '\\').Trim('\\')).ToArray();
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory));
+        var pending = new Stack<string>([root]);
+        string[] extensions = [".exe", ".dll", ".phar", ".php", ".bat", ".cmd", ".jar"];
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                var relative = Path.GetRelativePath(root, entry);
+                if (skip.Any(path => relative.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+                                     relative.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase))) continue;
+                if (Directory.Exists(entry)) pending.Push(entry);
+                else if (extensions.Contains(Path.GetExtension(entry), StringComparer.OrdinalIgnoreCase)) return true;
+            }
+        }
+
+        return false;
+    }
+
+    private IComponentRuntimeOps? runtimeOps;
+
+    /// <summary>Servis/görev işlemleri. Üretimde Windows, testlerde sahte uygulama.</summary>
+    internal IComponentRuntimeOps Runtime
+    {
+        get => runtimeOps ??= new WindowsComponentRuntimeOps(this, logger);
+        set => runtimeOps = value;
+    }
+
+    internal async Task RegisterPostInstallAsync(ComponentManifestItemDto component, string installDirectory, string password, CancellationToken cancellationToken)
+    {
+        var preserveNginx = component.Id.Equals("nginx", StringComparison.OrdinalIgnoreCase) &&
+            NginxInstallationSupport.HasConfigurationToPreserve(installDirectory);
+        await ApplyPostInstallStepsAsync(component, installDirectory, password, cancellationToken, preserveNginx);
+        await ComponentWebPublication.RestoreAsync(component.Id, installDirectory, cancellationToken);
+    }
+
+    internal Task MeasureRuntimeAsync(ComponentManifestItemDto component, string installDirectory, string password, bool strict, CancellationToken cancellationToken)
+        => ValidateInstallationAsync(component, installDirectory, cancellationToken, password, strictManagement: strict);
+
+    /// <summary>
+    /// Eski sürüm klasörü yerindeyken servisini geri getirir. Önce Stopped'u UZUN bekler (30 sn'de durmayan servisin kaydı
+    /// silinmez); VAR OLAN kayıt başlatılır; kayıt yalnız gerçekten yoksa ya da var olan kayıt Stopped iken başlamıyorsa yeniden
+    /// oluşturulur. Ölçüm HER ZAMAN katıdır (Stalwart 8080 dahil). Bilerek kapalıysa (<paramref name="startIfStopped"/> false) başlatılmaz.
+    /// </summary>
+    internal async Task RestorePreviousRuntimeAsync(
+        ComponentManifestItemDto component, string installDirectory, string password, bool startIfStopped, CancellationToken cancellationToken)
+    {
+        // Klasörde program yoksa (yalnız korunan veri) geri getirilecek servis de yoktur: FindExecutable hatası onarımı düşürmesin.
+        if (!HasProgramFiles(component.Id, installDirectory))
+        {
+            logger.LogInformation("{ComponentId}: no program files in '{Directory}' (data only); there is no service to restore.", component.Id, installDirectory);
+            return;
+        }
+
+        var service = component.ServiceName;
+        var state = await Runtime.GetStateAsync(service, cancellationToken);
+        if (state == RuntimeState.Transitioning)
+        {
+            await Runtime.WaitStoppedAsync(service, TimeSpan.FromMinutes(3), cancellationToken);
+            state = await Runtime.GetStateAsync(service, cancellationToken);
+        }
+
+        if (state == RuntimeState.Unknown)
+            throw new AppException("software.process_failed", 500, 500,
+                $"The state of '{service}' could not be read, so it was neither started nor re-registered (an existing registration is never overwritten blindly).");
+
+        if (state != RuntimeState.Missing)
+        {
+            try
+            {
+                if (state == RuntimeState.Stopped && startIfStopped) await Runtime.StartExistingAsync(service, cancellationToken);
+                if (startIfStopped || state == RuntimeState.Running)
+                    await Runtime.MeasureAsync(component, installDirectory, password, strict: true, cancellationToken);
+                return;
+            }
+            catch (Exception exception) when (state == RuntimeState.Stopped && exception is not OperationCanceledException)
+            {
+                // Var olan kayıt başlamadı (bozuk yol vb.): yalnız DURMUŞ bir kayıt yeniden oluşturulur; çalışana dokunulmaz.
+                logger.LogWarning(exception, "Existing registration of {ComponentId} did not start; re-registering the stopped service.", component.Id);
+            }
+        }
+
+        await Runtime.RegisterAsync(component, installDirectory, password, cancellationToken);
+        if (startIfStopped)
+            await Runtime.MeasureAsync(component, installDirectory, password, strict: true, cancellationToken);
+        else if (!string.IsNullOrWhiteSpace(service))
+            await Runtime.StopKeepingRegistrationAsync(service, installDirectory, cancellationToken); // bilerek kapalıydı; görev SİLİNMEZ: yeniden kayıt başlattıysa tekrar durdur
+    }
+
+    internal sealed class StagedReplacementOutcome
+    {
+        /// <summary>Hata sonrası ESKİ sürüm yerinde ve çalışır durumda (geri alma başarılı ya da hiç dokunulmadı).</summary>
+        public bool PreviousRunning { get; set; }
+
+        /// <summary>Hazırlık/açma/özet aşamasında düştü: eski klasöre HİÇ dokunulmadı (eski sürüm de, program yoksa bile, olduğu gibi).</summary>
+        public bool PreviousUntouched { get; set; }
+
+        /// <summary>Güncelleme öncesi servis çalışıyordu mu (bilerek kapalıysa geri alma onu başlatmaz).</summary>
+        public bool ServiceWasRunning { get; set; } = true;
+    }
+
+    private string SwapJournalRoot()
+        => Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "config", "component-swaps");
+
+    /// <summary>
+    /// Yeni sürümü ayrı klasörde hazırlar; ancak sonra servisi durdurup klasörleri değiştirir, başlatır, sağlığı ölçer.
+    /// Her hatada eski klasör + veri + servis geri gelir ("başarısız, eski sürüm çalışıyor"). Geri alma da düşerse
+    /// bunu AÇIKÇA söyler ve eski klasörü silmez. Eski klasör yalnız <paramref name="activateAsync"/> (sağlık ölçümü) geçince silinir.
+    /// </summary>
+    internal async Task ApplyStagedReplacementAsync(
+        ComponentManifestItemDto component,
+        string installDirectory,
+        StagedReplacementOutcome outcome,
+        Func<string, Task> stageAsync,
+        Func<CancellationToken, Task> stopRuntimeAsync,
+        Func<Task> activateAsync,
+        Func<Task> restoreOldAsync,
+        CancellationToken cancellationToken)
+    {
+        var hadPrevious = Directory.Exists(installDirectory) && HasProgramFiles(component.Id, installDirectory);
+        var priorState = hadPrevious ? await Runtime.GetStateAsync(component.ServiceName, cancellationToken) : RuntimeState.Running;
+        outcome.ServiceWasRunning = priorState != RuntimeState.Stopped;
+        var swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory, component.ServiceName, outcome.ServiceWasRunning);
+
+        try
+        {
+            await stageAsync(swap.StagingDirectory);
+        }
+        catch
+        {
+            // Eski sürüm bu ana dek HİÇ değişmedi ve çalışıyor.
+            try { swap.Abandon(); }
+            catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
+            outcome.PreviousRunning = hadPrevious;
+            outcome.PreviousUntouched = true;
+            throw;
+        }
+
+        // Bundan sonra ölüm, açılışta servisin yeniden kurulmasını gerektirir.
+        swap.MarkRuntimeStopping();
+        try
+        {
+            await stopRuntimeAsync(cancellationToken);
+        }
+        catch (Exception stopError)
+        {
+            // Durdurma yarım kalmış olabilir: eski servis geri başlatılıp ÖLÇÜLMEDEN "çalışıyor" denmez.
+            Exception? restoreFailure = null;
+            if (hadPrevious)
+            {
+                try { await restoreOldAsync(); }
+                catch (Exception restoreError) { restoreFailure = restoreError; }
+            }
+
+            if (restoreFailure is null)
+            {
+                try { swap.Abandon(); }
+                catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
+                outcome.PreviousRunning = hadPrevious;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopError).Throw();
+            }
+
+            outcome.PreviousRunning = false;
+            throw new AppException("software.update_rollback_failed", 500, 500,
+                $"The previous version could not be confirmed running after the service stop failed. Its files were not changed and remain at '{installDirectory}'. " +
+                $"Stop error: {stopError.Message}. Restart error: {restoreFailure!.Message}");
+        }
+
+        Exception? failure = null;
+        try
+        {
+            swap.Activate(DataDirectoriesToPreserve(component.Id).Concat(ConfigurationFilesToPreserve(component.Id)));
+            await activateAsync();
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+
+        if (failure is null)
+        {
+            var warning = swap.Commit();
+            if (warning is not null)
+                logger.LogWarning("Component {ComponentId}: {Warning}", component.Id, warning);
+            outcome.PreviousRunning = false;
+            return;
+        }
+
+        logger.LogWarning(failure, "Component {ComponentId} update failed; restoring the previous version.", component.Id);
+        var filesRestored = false;
+        try
+        {
+            try { await stopRuntimeAsync(CancellationToken.None); }
+            catch (Exception stopError) { logger.LogWarning(stopError, "Stopping the new {ComponentId} runtime failed before rollback.", component.Id); }
+
+            try { swap.Rollback(); }
+            catch (Exception undoError) when (undoError is ComponentSwap.FilesInUseException || undoError.InnerException is ComponentSwap.FilesInUseException)
+            {
+                // Dosyalar kilitli: geri taşıma yapılamadı, yeni sürüm yerinde duruyor. Servis durdurulmuştu: yerindeki sürüm
+                // başlatılıp ölçülür (en azından bileşen kapalı kalmasın); günlük kalır, açılışta geri alma yeniden denenir.
+                try { await restoreOldAsync(); }
+                catch (Exception inPlaceError) { logger.LogWarning(inPlaceError, "Starting the version in place failed for {ComponentId}.", component.Id); }
+                throw;
+            }
+            filesRestored = true;
+            if (hadPrevious) await restoreOldAsync();
+            // Servis geri geldi ve ölçüldü: ANCAK ŞİMDİ günlük silinir (öncesinde panel ölürse açılışta sürdürülür).
+            swap.Complete();
+        }
+        catch (Exception rollbackError)
+        {
+            outcome.PreviousRunning = false;
+            logger.LogError(rollbackError, "Component {ComponentId} rollback failed.", component.Id);
+            throw new AppException("software.update_rollback_failed", 500, 500,
+                (filesRestored
+                    ? $"The previous version's files and data were put back at '{installDirectory}', but its service could not be verified; the change journal was kept and restoring the service is resumed at the next panel start. "
+                    : $"The previous version and its data were NOT deleted and remain at '{swap.PreviousDirectory}'. The change journal was kept and recovery is retried at the next panel start. ")
+                + $"Update error: {failure.Message}. Rollback error: {rollbackError.Message}");
+        }
+
+        outcome.PreviousRunning = hadPrevious;
+        if (!hadPrevious)
+        {
+            // Başarısız İLK kurulum servis/görev kaydı bırakmasın (var olmayan klasöre işaret eden hayalet servis).
+            try { await TryRemoveServiceAsync(component.ServiceName, CancellationToken.None); }
+            catch (Exception cleanupError) { logger.LogWarning(cleanupError, "Service registration cleanup failed for {ComponentId}", component.Id); }
+        }
+        if (!hadPrevious)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+
+        throw new AppException("software.update_failed_previous_running", 500, 500, BuildDiagnosticDetails(failure));
+    }
+
+    /// <summary>
+    /// Kurulum/güncelleme hatasını kaydeder. Eski sürüm yerinde çalışıyorsa kayıt "Kurulu" kalır (yalnız son hata yazılır):
+    /// çalışan bir bileşeni "başarısız" göstermek yanlış alarm ve gereksiz yeniden kurulumdur.
+    /// </summary>
+    private async Task RecordInstallFailureAsync(
+        ComponentManifestItemDto component,
+        string installDirectory,
+        InstalledComponent? previous,
+        bool installationFilesChanged,
+        StagedReplacementOutcome outcome,
+        string error,
+        CancellationToken cancellationToken)
+    {
+        // Eski sürüm sağlam kaldıysa (çalışıyor, ya da hiç değişmedi) kayıt Installed KALIR: Database/Mail/Stalwart/Cache/Nginx
+        // servisleri yalnız Installed kaydı yönetir; "Failed" yapmak çalışan bileşeni panelden yönetilemez kılar. Hata LastError'da görünür.
+        if ((outcome.PreviousRunning || outcome.PreviousUntouched || !installationFilesChanged) && previous is { Status: ComponentInstallStatus.Installed })
+        {
+            var current = await dbContext.InstalledComponents
+                .FirstOrDefaultAsync(item => item.ComponentId == component.Id, cancellationToken);
+            if (current is not null)
+            {
+                current.LastError = error;
+                current.UpdatedAtUtc = DateTime.UtcNow;
+                await dbContext.SaveChangesAsync(cancellationToken);
+                return;
+            }
+        }
+
+        await UpsertFailedInstallAsync(component, installDirectory, previous, installationFilesChanged, error, cancellationToken);
+    }
+
+    /// <summary>Kaldırmada korunan verinin yeniden kurulumda kullanılabilmesi için saklanan durum (parola korumalı).</summary>
+    internal sealed class PreservedComponentState
+    {
+        public string ComponentId { get; set; } = string.Empty;
+        public string Version { get; set; } = string.Empty;
+        public string GeneratedPassword { get; set; } = string.Empty;
+        public string[] DataPaths { get; set; } = [];
+        public DateTime PreservedAtUtc { get; set; }
+    }
+
+    /// <summary>
+    /// Yarım kalmış bir kaldırma/kurulumdan kalan `-preserved-*` klasörü ya da korunan durumda yazılı olup diskte
+    /// bulunmayan veri yolu varsa kurulum DURUR: aksi halde motor boş veriyle init yapar ve gerçek veri sahipsiz kalırdı.
+    /// </summary>
+    internal static void EnsureNoUnrestoredPreservedData(
+        string componentId, string installDirectory, PreservedComponentState? state, bool noRecord, bool hasJournal = false)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory));
+        var parent = Path.GetDirectoryName(full);
+        if (parent is not null && Directory.Exists(parent))
+        {
+            var leftovers = Directory.GetFileSystemEntries(parent, $".{Path.GetFileName(full)}-preserved-*")
+                .Where(path => !path.EndsWith(".package", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (leftovers.Length > 0)
+                throw new AppException("software.preserved_data_unusable", 409, 409,
+                    $"Component={componentId}\r\nUnrestoredData={string.Join("; ", leftovers)}\r\n" +
+                    (hasJournal
+                        ? "A previous removal/update was interrupted and your data is still set aside there. Nothing was changed; the panel restores it at start."
+                        : "These folders have NO change journal (left by an older panel version), so the panel will NOT restore them automatically. " +
+                          "Your data is intact there: move the folder content back to the install folder by hand (or contact support). Nothing was changed."));
+        }
+
+        if (state is null || !noRecord) return;
+        var missing = state.DataPaths.Where(path => !Directory.Exists(path) && !File.Exists(path)).ToArray();
+        if (missing.Length > 0)
+            throw new AppException("software.preserved_data_unusable", 409, 409,
+                $"Component={componentId}\r\nMissingData={string.Join("; ", missing)}\r\nThe kept data listed at removal is not on disk. Nothing was changed.");
+    }
+
+    private bool HasRemovalJournalFor(string componentId)
+    {
+        var root = PreservationJournalRoot();
+        return Directory.Exists(root) && Directory.EnumerateFiles(root, componentId + "-*.json").Any();
+    }
+
+    private string PreservedStatePath(string componentId)
+        => Path.Combine(
+            Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot),
+            "config", "preserved-components", componentId.Trim().ToLowerInvariant() + ".dat");
+
+    private void WritePreservedState(PreservedComponentState state)
+    {
+        var path = PreservedStatePath(state.ComponentId);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, secretProtector.Protect(JsonSerializer.Serialize(state, SerializerOptions)));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    internal PreservedComponentState? ReadPreservedState(string componentId)
+    {
+        var path = PreservedStatePath(componentId);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<PreservedComponentState>(
+                secretProtector.Unprotect(File.ReadAllText(path)), SerializerOptions);
+        }
+        catch (Exception exception)
+        {
+            // Okunamayan durum "yok" sayılır; veri yine de DOKUNULMADAN korunur ve kurulum anlaşılır hatayla durur.
+            logger.LogWarning(exception, "Preserved state for {ComponentId} could not be read.", componentId);
+            return null;
+        }
+    }
+
+    private void DeletePreservedState(string componentId)
+    {
+        try
+        {
+            var path = PreservedStatePath(componentId);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Preserved state for {ComponentId} could not be deleted.", componentId);
+        }
+    }
+
+    /// <summary>
+    /// Korunan veritabanı verisinden DAHA ESKİ bir sürüm kurulmaya çalışılıyorsa, hiçbir şeye dokunmadan durdurur.
+    /// Aksi halde motor, yeni sürümün yazdığı veri klasörünü açamaz ve kullanıcı sebebini bulamazdı.
+    /// </summary>
+    internal static void EnsurePreservedDataUsable(ComponentManifestItemDto component, PreservedComponentState? state)
+    {
+        if (state is null || ComponentDataPolicy.Kind(component.Id) != "database") return;
+        var preserved = ParseVersionParts(state.Version);
+        var target = ParseVersionParts(component.Version);
+        if (preserved is null || target is null || preserved[0] <= target[0]) return;
+        throw new AppException("software.preserved_data_unusable", 409, 409,
+            $"Component={component.Id}\r\nPreservedDataVersion={state.Version}\r\nRequestedVersion={component.Version}\r\n" +
+            "The kept data was written by a newer major version than the one being installed. Nothing was changed.");
     }
 
     private async Task UpsertFailedInstallAsync(
@@ -3063,17 +3764,10 @@ public sealed class ComponentBootstrapper(
             : details[..maxLength] + "\r\n... (diagnostic output truncated)";
     }
 
-    /// <summary>
-    /// Kurulumu dogrular ve <b>OLCULEN surumu</b> dondurur (olculemediyse <c>null</c>).
-    /// </summary>
-    private async Task<string?> ValidateInstallationAsync(
-        ComponentManifestItemDto component,
-        string installDirectory,
-        CancellationToken cancellationToken,
-        string? generatedPassword = null)
+    /// <summary>Kurulumun tamamlandığını gösteren dosya (boş = bu bileşen için tanımlı değil).</summary>
+    private static string ResolveExpectedFile(string componentId, string installDirectory)
     {
-        var componentId = component.Id.Trim().ToLowerInvariant();
-        var expectedFile = componentId switch
+        return componentId switch
         {
             "composer" => Path.Combine(installDirectory, "composer.phar"),
             "phpmyadmin" => Path.Combine(installDirectory, "index.php"),
@@ -3127,6 +3821,20 @@ public sealed class ComponentBootstrapper(
                 FindInstalledFile(installDirectory, "php-cgi.exe"),
             _ => string.Empty
         };
+    }
+
+    /// <summary>
+    /// Kurulumu dogrular ve <b>OLCULEN surumu</b> dondurur (olculemediyse <c>null</c>).
+    /// </summary>
+    private async Task<string?> ValidateInstallationAsync(
+        ComponentManifestItemDto component,
+        string installDirectory,
+        CancellationToken cancellationToken,
+        string? generatedPassword = null,
+        bool strictManagement = false)
+    {
+        var componentId = component.Id.Trim().ToLowerInvariant();
+        var expectedFile = ResolveExpectedFile(componentId, installDirectory);
 
         // FindInstalledFile ARAMA yapar ve bulamazsa BOŞ döner; boş dize aşağıdaki kapıyı
         // ATLATIR. Yani "dosya bulunamadı" ile "bu bileşen için doğrulama tanımlı değil" aynı
@@ -3216,8 +3924,9 @@ public sealed class ComponentBootstrapper(
             {
                 await ValidateScheduledTaskRuntimeAsync(component.ServiceName, 8080, cancellationToken);
             }
-            catch (AppException exception)
+            catch (AppException exception) when (!strictManagement)
             {
+                // İlk kurulumda uyarı yeter; GÜNCELLEMEDE sert hata olur ve eski sürüm geri gelir (canlı posta bu yolda).
                 logger.LogWarning(
                     "Stalwart kuruldu ancak yönetim portu (8080) doğrulanamadı: {Detail}. " +
                     "Ayrıntı için logs\\stalwart.log incelenmeli.",
@@ -3721,6 +4430,10 @@ public sealed class ComponentBootstrapper(
         var serviceName = string.IsNullOrWhiteSpace(component.ServiceName) ? "AdaMySQL" : component.ServiceName;
         var port = ResolveDatabasePort(component.Id);
 
+        // Korunan veri: MariaDB'deki ayrımın aynısı. Veri varsa init ve parolasız root ALTER USER YAPILMAZ;
+        // root zaten kaydedilmiş parolayla korunuyor.
+        var hasExistingData = Directory.Exists(dataDirectory) &&
+            Directory.EnumerateFiles(dataDirectory, "*", SearchOption.AllDirectories).Any();
         await TryRemoveServiceAsync(serviceName, cancellationToken);
         Directory.CreateDirectory(installDirectory);
 
@@ -3736,7 +4449,7 @@ public sealed class ComponentBootstrapper(
             """,
             cancellationToken);
 
-        if (!Directory.Exists(dataDirectory) || !Directory.EnumerateFiles(dataDirectory, "*", SearchOption.AllDirectories).Any())
+        if (!hasExistingData)
         {
             Directory.CreateDirectory(dataDirectory);
             await RunProcessAsync(mysqld, $"--defaults-file=\"{configPath}\" --initialize-insecure", cancellationToken);
@@ -3750,10 +4463,10 @@ public sealed class ComponentBootstrapper(
             FindExecutable(installDirectory, "mysqladmin.exe"),
             serviceName,
             port,
-            password: string.Empty,
+            password: hasExistingData ? generatedPassword : string.Empty,
             cancellationToken);
 
-        if (!string.IsNullOrWhiteSpace(generatedPassword))
+        if (!hasExistingData && !string.IsNullOrWhiteSpace(generatedPassword))
         {
             var sql = $"ALTER USER 'root'@'localhost' IDENTIFIED BY '{generatedPassword}'; FLUSH PRIVILEGES;";
             await RunProcessAsync(
@@ -5021,6 +5734,8 @@ public sealed class ComponentBootstrapper(
             "mariadb-11" or "mysql-8" or "postgresql-16" => ["data"],
             // Stalwart posta kutularını data/, üretilmiş yapılandırmayı (admin parolası dahil) etc/ altında tutar.
             "stalwart-mail" => ["data", "etc"],
+            // Redis veri klasörü (dump.rdb/appendonly) kurulum dizininin İÇİNDE; güncelleme dizini silerken veriyi de silerdi.
+            "redis" => ["data"],
             "roundcube" => ["adapanel-data", "temp", "logs", "public_html/tmp"],
             "adminer" => ["webroot/tmp", "webroot/adapanel-tokens"],
             "phpmyadmin" => ["tmp", "adapanel-tokens"],
@@ -5048,10 +5763,28 @@ public sealed class ComponentBootstrapper(
             _ => []
         };
 
-    private static ComponentStatePreservation PreserveDataDirectories(
+    private ComponentStatePreservation PreserveDataDirectories(
         ComponentManifestItemDto component, string installDirectory)
         => ComponentStatePreservation.Capture(installDirectory,
-            DataDirectoriesToPreserve(component.Id).Concat(ConfigurationFilesToPreserve(component.Id)));
+            DataDirectoriesToPreserve(component.Id).Concat(ConfigurationFilesToPreserve(component.Id)),
+            NewPreservationJournalPath(component.Id));
+
+    internal string PreservationJournalRoot()
+        => Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "config", "component-removals");
+
+    private string NewPreservationJournalPath(string componentId)
+        => Path.Combine(PreservationJournalRoot(), $"{componentId.Trim().ToLowerInvariant()}-{Guid.NewGuid():N}.json");
+
+    /// <summary>Bu bileşen için bekleyen (yarım kalmış) bir güncelleme ya da kaldırma günlüğü var mı.</summary>
+    private bool HasPendingRecovery(string componentId)
+    {
+        var id = componentId.Trim().ToLowerInvariant();
+        // Dosyalar zaten yerinde ("files-restored"): yeni kurulum/kaldırma günlüğü DEVRALIR. 409 yalnız taşıma yarımken kalır.
+        ComponentSwap.TryTakeOverRestored(SwapJournalRoot(), id);
+        return File.Exists(ComponentSwap.JournalPathFor(SwapJournalRoot(), id)) ||
+            (Directory.Exists(PreservationJournalRoot()) &&
+             Directory.EnumerateFiles(PreservationJournalRoot(), id + "-*.json").Any());
+    }
 
     internal static string ResolveInstallPassword(bool required, string existingPassword, bool hasExistingData, Func<string> generate)
     {
@@ -5059,8 +5792,8 @@ public sealed class ComponentBootstrapper(
         if (!string.IsNullOrWhiteSpace(existingPassword)) return existingPassword;
         // Yeni parola var olan veritabanında geçerli değildir. Servisi durdurmadan önce dur.
         if (hasExistingData)
-            throw new AppException("software.data_preserve_failed", 500, 500,
-                "Existing component data was found but its stored administrator credential is unavailable.");
+            throw new AppException("software.preserved_data_unusable", 409, 409,
+                "Existing component data was found but its stored administrator credential is unavailable. The data was not touched.");
         return generate();
     }
     private static void FlattenSingleTopDirectory(string destination)
@@ -5131,68 +5864,18 @@ public sealed class ComponentBootstrapper(
         if (!result.Success) throw new AppException("mail.provider_migration_required", 409, 409);
     }
 
-    internal async Task StopManagedRuntimeAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
+    internal Task StopManagedRuntimeAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
+        => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken);
+
+    internal async Task TryRemoveServiceAsync(string serviceName, CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrWhiteSpace(serviceName))
-        {
-            // Let database services flush their data before files are moved. A stop
-            // failure must abort the update, not fall through to killing the process.
-            var stopped = await ProcessRunner.RunPowerShellAsync($$"""
-                $ErrorActionPreference = 'Stop'
-                $service = Get-Service -Name '{{PowerShellQuoting.Escape(serviceName)}}' -ErrorAction SilentlyContinue
-                if ($null -ne $service -and $service.Status -ne 'Stopped') {
-                    $service.Stop()
-                    $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
-                }
-                # A task-based component has no Windows service. Get-Service's suppressed
-                # not-found result must not become powershell.exe's final exit status.
-                exit 0
-                """, cancellationToken);
-            if (stopped.ExitCode != 0)
-                throw new AppException("software.process_failed", 500, 500, "Could not stop component service before replacing its files: " + serviceName);
-
-            // Zamanlanmis gorev (Stalwart gibi) varsa durdur ve sil; yoksa sessizce gecer.
-            await ProcessRunner.RunAsync("schtasks.exe", $"/End /TN \"{serviceName}\"", cancellationToken: cancellationToken);
-            await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{serviceName}\" /F", cancellationToken: cancellationToken);
-        }
-
-        TryKillProcessesUnder(installDirectory);
-    }
-
-    private void TryKillProcessesUnder(string directory)
-    {
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        if (string.IsNullOrWhiteSpace(serviceName))
         {
             return;
         }
 
-        var prefix = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        foreach (var process in Process.GetProcesses())
-        {
-            try
-            {
-                var path = process.MainModule?.FileName;
-                if (!string.IsNullOrEmpty(path) && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(5000);
-                    logger.LogInformation("Stopped process {ProcessName} ({Path}) locking the component directory.", process.ProcessName, path);
-                }
-            }
-            catch
-            {
-                // Sistem surecleri / erisim reddi / zaten cikmis surecler atlanir.
-            }
-            finally
-            {
-                process.Dispose();
-            }
-        }
-    }
-
-    private async Task TryRemoveServiceAsync(string serviceName, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(serviceName))
+        // Windows servisi YOKSA (görev tabanlı Stalwart/memcached) beklenecek ve silinecek bir şey de yok: 2 dk beklenmez.
+        if (await Runtime.GetServiceStateAsync(serviceName, cancellationToken) == RuntimeState.Missing)
         {
             return;
         }
@@ -5205,6 +5888,11 @@ public sealed class ComponentBootstrapper(
         {
             logger.LogInformation(exception, "Skipping service stop for {ServiceName}", serviceName);
         }
+
+        // Durması gereken servis (veritabanı kapanırken veriyi diske yazar) 30 sn'de durmayabilir: kayıt silinmeden ÖNCE
+        // uzun beklenir. Hâlâ durmadıysa sc delete yalnız "silinmek üzere işaretler" ve yeniden kurulum bunu ezer: uyarı yazılır.
+        if (!await Runtime.WaitStoppedAsync(serviceName, TimeSpan.FromMinutes(2), cancellationToken))
+            logger.LogWarning("Service {ServiceName} did not stop within 2 minutes; its registration is replaced anyway.", serviceName);
 
         try
         {

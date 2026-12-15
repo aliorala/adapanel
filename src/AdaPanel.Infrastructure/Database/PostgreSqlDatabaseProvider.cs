@@ -463,8 +463,27 @@ internal sealed class PostgreSqlDatabaseProvider : IDatabaseEngineProvider
             }
         }
 
-        var updated = PostgreSqlHbaEditor.Apply(content, entries, PostgreSqlHbaEditor.DetectAuthMethod(content));
+        var updated = PostgreSqlHbaEditor.ReplaceUser(content, userName, entries, PostgreSqlHbaEditor.DetectAuthMethod(content));
+        await PublishHbaAsync(connection, hbaPath, updated, cancellationToken);
+    }
 
+    /// <summary>
+    /// Silinen rolün <c>pg_hba.conf</c> satırlarını kaldırır; diğer rollerin panel satırları ve elle
+    /// yazılan satırlar korunur.
+    /// </summary>
+    public async Task RemoveRemoteAccessAsync(
+        DatabaseConnectionProfile profile, string userName, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(profile, cancellationToken);
+        var hbaPath = await ShowAsync(connection, "hba_file", cancellationToken);
+        var content = ReadHbaFile(hbaPath);
+        var updated = PostgreSqlHbaEditor.ReplaceUser(content, userName, [], PostgreSqlHbaEditor.DetectAuthMethod(content));
+        await PublishHbaAsync(connection, hbaPath, updated, cancellationToken);
+    }
+
+    private static async Task PublishHbaAsync(
+        NpgsqlConnection connection, string hbaPath, string updated, CancellationToken cancellationToken)
+    {
         try
         {
             // İlk değişiklikten önce bir kereye mahsus yedek: yönetici elle yazdığı kuralları

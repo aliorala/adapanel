@@ -222,7 +222,10 @@ public static class BackupArchiveCipher
 
                 // 2) VERİ BLOKLARI. Buradan sonraki her etiket hatası "bozuk/kurcalanmış" demektir:
                 //    anahtarın doğru olduğunu 1. adımda ÖLÇTÜK.
-                await using var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                // ÇÖZÜLMÜŞ düz metin müşteri verisi: DACL dosya AÇILIRKEN kurulur (C:\Windows\TEMP'in
+                // IIS_IUSRS:ReadData ACE'i miras alınmaz). Bkz. SecureTempFile.
+                if (File.Exists(targetPath)) File.Delete(targetPath);
+                await using var target = AdaPanel.Infrastructure.Support.SecureTempFile.Create(targetPath);
                 var cipherBuffer = new byte[chunkSize];
                 var plainBuffer = new byte[chunkSize];
                 var tag = new byte[TagSize];

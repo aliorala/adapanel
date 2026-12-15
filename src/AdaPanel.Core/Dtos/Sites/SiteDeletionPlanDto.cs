@@ -57,6 +57,12 @@ public sealed class SiteDeletionPlanDto
     /// </para>
     /// </summary>
     public int ScheduledTasks { get; set; }
+
+    /// <summary>
+    /// Plan hazırlanırken OKUNAMAYAN bölümler (mail, ftp, databases, reverseProxy, diskQuota, appRuntime, docker,
+    /// scheduledTasks). Bu bölümlerin listesi/bayrağı "yok" DEMEK DEĞİLDİR; ekran bunu yazar ve silme ayrı onay ister.
+    /// </summary>
+    public string[] UnmeasuredSections { get; set; } = [];
 }
 
 /// <summary>Cascade silme sonucu: silinenler + bloke olmayan uyarılar + SUNUCUDA KALANLAR.</summary>

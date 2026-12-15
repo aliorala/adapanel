@@ -145,6 +145,37 @@ public sealed class SiteHostingSettingsController(
         return Ok(ApiResponse<ComposerRunResultDto>.Ok(result, "wpcli.completed"));
     }
 
+    // H1-16: WordPress otomatik güncelleme aç/kapat. Genel wpcli-command ekranında "config" yasak KALIR; bu uç yalnız
+    // bu işi yapan sabit komutları çalıştırır (kullanıcı metni komuta girmez). Yetki ve site/askı denetimi
+    // wpcli-command ile AYNI.
+    [HttpGet("wp-auto-updates")]
+    [Authorize(Roles = "Administrator,Reseller")]
+    public async Task<ActionResult<ApiResponse<WordPressAutoUpdateStatusDto>>> WpAutoUpdatesStatusAsync(
+        string siteName,
+        CancellationToken cancellationToken)
+    {
+        await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        return Ok(ApiResponse<WordPressAutoUpdateStatusDto>.Ok(await service.GetWordPressAutoUpdatesAsync(siteName, cancellationToken)));
+    }
+
+    [HttpPost("wp-auto-updates")]
+    [Authorize(Roles = "Administrator,Reseller")]
+    public async Task<ActionResult<ApiResponse<WordPressAutoUpdateResultDto>>> SetWpAutoUpdatesAsync(
+        string siteName,
+        [FromBody] WordPressAutoUpdateRequest request,
+        CancellationToken cancellationToken)
+    {
+        await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        var result = await service.SetWordPressAutoUpdatesAsync(siteName, request.Enabled, cancellationToken);
+        await WriteAuditAsync(
+            "sites.wp.autoupdates",
+            siteName,
+            $"WordPress automatic updates were set to {(request.Enabled ? "on" : "off")} for '{siteName}' "
+            + $"(steps: {string.Join(", ", result.Steps.Select(step => $"{step.Name}={(step.Succeeded ? "ok" : "failed")}"))}).",
+            cancellationToken);
+        return Ok(ApiResponse<WordPressAutoUpdateResultDto>.Ok(result, result.MessageKey));
+    }
+
     // profesyonel goc araci gibi: kaynak sitenin dosya arşivini (http/https/ftp .zip) indirip hedef siteye açar.
     [HttpPost("import-archive")]
     [Authorize(Roles = "Administrator,Reseller")]

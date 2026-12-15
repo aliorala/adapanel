@@ -18,6 +18,13 @@ internal static class BackupExpiredFtpDayCleanup
             || configuredRoot.UserInfo.Length != 0 || configuredRoot.Query.Length != 0 || configuredRoot.Fragment.Length != 0)
             throw new ArgumentException("A credential-free FTP directory root is required.", nameof(configuredRoot));
         var root = new Uri(configuredRoot.AbsoluteUri.TrimEnd('/') + "/");
+        // Korunan kaydın dosya adları: şema/ana makine/port FARKINDAN (ftp<->ftps, IP<->alan adı)
+        // bağımsız olarak, saklanan bir kaydın dosyasını içeren gün asla silinmez.
+        var protectedNames = new HashSet<string>(
+            protectedArchiveUris.Where(uri => uri.IsAbsoluteUri)
+                .Select(uri => Uri.UnescapeDataString(uri.AbsolutePath).TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty)
+                .Where(name => name.Length > 0),
+            StringComparer.OrdinalIgnoreCase);
         var failures = new List<string>();
         var removed = 0;
         var entries = 0;
@@ -31,11 +38,12 @@ internal static class BackupExpiredFtpDayCleanup
                     DateTimeStyles.None, out var day) || day.Date > expiredThroughLocalDate.Date) continue;
             var dayRoot = Child(root, name, true);
             if (protectedArchiveUris.Any(uri => ProtectsDay(dayRoot, uri))) continue;
+            var dayProtected = false;
             var files = new List<Uri>();
             var folders = new List<PlannedDirectory>();
             // Preflight the entire day before deleting anything. Unknown trees may be links
             // to unrelated data; NLST has no portable type or symlink information.
-            if (!await PlanAsync(dayRoot, [])) continue;
+            if (!await PlanAsync(dayRoot, []) || dayProtected) continue;
             var success = true;
             foreach (var file in files)
             {
@@ -83,7 +91,19 @@ internal static class BackupExpiredFtpDayCleanup
                     // TestRemoteTargetAsync owns this exact, case-sensitive day-relative
                     // probe path. Never broaden deletion to arbitrary text files or trees.
                     var isConnectionProbe = levels.Length == 1 && levels[0] == "connection-test"
-                        && childName == "adapanel-connection-test.txt";
+                        && IsConnectionProbeName(childName);
+                    // Abonelik yedekleri kendi programının hedefinde/şemasında olabilir: kayıtla ana makine
+                    // eşleşmese de "subscriptions" klasörü olan gün ve korunan bir dosya adı içeren gün SİLİNMEZ.
+                    if (levels.Length == 0 && childName == "subscriptions")
+                    {
+                        dayProtected = true;
+                        return false;
+                    }
+                    if (IsArchiveName(childName) && protectedNames.Contains(childName))
+                    {
+                        dayProtected = true;
+                        return false;
+                    }
                     if (IsArchiveName(childName) || isConnectionProbe)
                     {
                         files.Add(Child(directory, childName, false));
@@ -144,6 +164,16 @@ internal static class BackupExpiredFtpDayCleanup
             }
             return new DirectoryListing(names.ToList());
         }
+    }
+
+    /// <summary>Panelin bağlantı testi dosyası: eski sabit ad ya da "adapanel-connection-test-" + 32 hex + ".txt".</summary>
+    internal static bool IsConnectionProbeName(string name)
+    {
+        if (name == "adapanel-connection-test.txt") return true;
+        const string prefix = "adapanel-connection-test-";
+        if (!name.StartsWith(prefix, StringComparison.Ordinal) || !name.EndsWith(".txt", StringComparison.Ordinal)) return false;
+        var middle = name[prefix.Length..^4];
+        return middle.Length == 32 && middle.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     }
 
     private static Uri Child(Uri parent, string name, bool directory) =>

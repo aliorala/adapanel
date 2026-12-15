@@ -10,6 +10,7 @@ using AdaPanel.Infrastructure.Security;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 
 namespace AdaPanel.Api.Controllers;
@@ -69,6 +70,7 @@ public sealed class BackupController(
     {
         var authority = await CaptureReadAuthorityAsync(cancellationToken);
         var backups = await backupService.GetBackupsAsync(cancellationToken);
+        await MarkOrphansAsync(backups, cancellationToken);
 
         // Customer/Reseller yalnızca kendi sitelerinin ve KENDİ ABONELİĞİNİN yedeklerini görür.
         var scope = await CustomerAccess.GetSiteScopeAsync(customerScopes, User, cancellationToken);
@@ -150,8 +152,33 @@ public sealed class BackupController(
             BackupMode = record.BackupMode,
             BaseBackupId = record.BaseBackupId,
             SubscriptionUserId = record.SubscriptionUserId,
-            ItemCount = record.ItemCount
+            ItemCount = record.ItemCount,
+            Orphaned = record.Orphaned,
+            ChainBroken = record.ChainBroken
         };
+    }
+
+    /// <summary>
+    /// Abonelik yedeğinin aboneliği (kullanıcısı) silinmişse kaydı SAHİPSİZ işaretler.
+    /// Sahipsiz kayıt hiçbir saklama kuralıyla kendiliğinden silinmez; işaret yöneticiye bunu söyler.
+    /// </summary>
+    private async Task MarkOrphansAsync(IReadOnlyCollection<BackupRecordDto> backups, CancellationToken cancellationToken)
+    {
+        var abonelikKayitlari = backups
+            .Where(record => string.Equals(record.Type, "subscription", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (abonelikKayitlari.Length == 0) return;
+
+        var kullanicilar = (await dbContext.Users.AsNoTracking().Select(user => user.Id).ToListAsync(cancellationToken))
+            .Select(id => id.ToString("N"))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var record in abonelikKayitlari)
+        {
+            // Yalnız aboneliğin kullanıcısı artık YOKSA sahipsiz. Elle alınmış ya da programı hiç
+            // olmamış yedek, sahibi duruyorsa sahipsiz DEĞİLDİR; sahibi bilinmeyen (boş) kayıt da değil.
+            record.Orphaned = !string.IsNullOrWhiteSpace(record.SubscriptionUserId)
+                && !kullanicilar.Contains(record.SubscriptionUserId);
+        }
     }
 
     private BackupRecordDto ProjectBackupRecord(BackupRecordDto record) =>

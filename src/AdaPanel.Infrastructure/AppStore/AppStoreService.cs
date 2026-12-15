@@ -5,7 +5,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using AdaPanel.Core.Common;
+using AdaPanel.Core.Dtos.Backup;
 using AdaPanel.Core.Dtos.Components;
 using AdaPanel.Core.Dtos.Databases;
 using AdaPanel.Core.Dtos.Php;
@@ -30,7 +32,10 @@ public sealed class AppStoreService(
     IDatabaseService databaseService,
     ISchedulerService schedulerService,
     IOptions<PanelRuntimeOptions> runtimeOptions,
-    ILogger<AppStoreService> logger) : IAppStoreService
+    ILogger<AppStoreService> logger,
+    // H1-12: "üstüne kur" öncesi site dosyası yedeği için. İsteğe bağlı: verilmezse (dar testler) yedek
+    // gerektiren kurulum KAPALI BAŞARISIZ olur; sessizce yedeksiz devam etmez.
+    IBackupService? backupService = null) : IAppStoreService
 {
     internal Func<string, CancellationToken, Task>? PrepareWordPressFiles { get; init; }
     private static readonly SemaphoreSlim LaravelInstallLock = new(1, 1);
@@ -237,77 +242,705 @@ public sealed class AppStoreService(
             await LaravelInstallLock.WaitAsync(cancellationToken);
             try
             {
-                await InstallLaravelAsync(request, cancellationToken);
+                // Aynı 409 + servis yedeği kapısı (genel yolla AYNI kural); taşıma EnsureLaravelDestinationReady'de.
+                var guarded = await GuardExistingSiteContentAsync(request, cancellationToken);
+                var moved = await InstallLaravelAsync(request, cancellationToken);
+                return ResultWithBackup(template.Id, guarded, moved);
             }
             finally
             {
                 LaravelInstallLock.Release();
             }
-
-            return new AppInstallResultDto { TemplateId = template.Id };
         }
 
         if (template.Id == "roundcube")
         {
-            await InstallRoundcubeAsync(request, cancellationToken);
-            return new AppInstallResultDto { TemplateId = template.Id };
+            var guarded = await GuardExistingSiteContentAsync(request, cancellationToken);
+            var moved = await InstallRoundcubeAsync(request, cancellationToken);
+            return ResultWithBackup(template.Id, guarded, moved);
         }
 
         var destination = await ResolveDestinationAsync(request, cancellationToken);
         Directory.CreateDirectory(destination);
 
-        (string Url, string User, string Password)? wordpressAdmin = null;
-        switch (template.Id)
+        // H1-12: hedef klasörde panelin koyduğu karşılama dosyaları dışında bir şey varsa 409 ile durulur;
+        // yalnız açık onayla ("üstüne kur") ve ÖNCE yedek alındıktan sonra devam edilir.
+        var existing = ListUserContent(destination);
+        AppInstallBackupInfo? backupInfo = null;
+        PreservedConfigFiles? preserved = null;
+        if (existing.Count > 0)
         {
-            case "wordpress":
-                wordpressAdmin = await InstallWordPressAsync(request, destination, cancellationToken);
-                break;
-            case "adminer":
-                await InstallVerifiedAdminerAsync(destination, cancellationToken);
-                break;
-            case "grav":
-            case "drupal":
-            case "joomla":
-            case "prestashop":
-                await InstallDownloadableAppAsync(template, destination, cancellationToken);
-                break;
-            case "plain-php":
-                await File.WriteAllTextAsync(Path.Combine(destination, "index.php"), "<?php phpinfo();", cancellationToken);
-                break;
-            case "aspnet-static":
-                await File.WriteAllTextAsync(Path.Combine(destination, "web.config"), """
-                    <?xml version="1.0" encoding="utf-8"?>
-                    <configuration>
-                      <system.webServer>
-                        <defaultDocument>
-                          <files>
-                            <add value="index.html" />
-                          </files>
-                        </defaultDocument>
-                      </system.webServer>
-                    </configuration>
-                    """, cancellationToken);
-                await File.WriteAllTextAsync(
-                    Path.Combine(destination, "index.html"),
-                    "<h1>AdaPanel ASP.NET starter</h1>",
-                    cancellationToken);
-                break;
+            if (!request.CleanInstall)
+            {
+                throw new AppException(
+                    "store.site_has_content",
+                    409,
+                    409,
+                    $"Existing file count: {existing.Count}\r\nExisting entries: {string.Join(", ", existing.Take(10))}");
+            }
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        // TÜM PHP app'leriyle ortak güvence: placeholder index.html kaldır + index.php varsayılan
-        // belge (yoksa). index.php olmayan kökte (aspnet-static) no-op. Laravel/Roundcube kendi
-        // web.config'ini (index.php'li) yazdığından korunur.
-        Iis.WebAppPublisher.EnsurePhpEntry(destination);
-
-        return new AppInstallResultDto
+        // SIRA (müşteri içeriğine EN SON dokunulur): 1) indir + özet doğrula + aç, hepsi geçici klasörde;
+        // 2) ancak ondan sonra yedek + içeriği yana al; 3) yayımla; 4) kurulum sonrası adımlar.
+        // İndirme düşer/iptal edilir/özet tutmazsa site HİÇ değişmemiş kalır.
+        var stage = Path.Combine(dataRoot, "temp", "app-installs", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        try
         {
-            TemplateId = template.Id,
-            RequiresManualSetup = template.Id == "wordpress" && wordpressAdmin is null,
-            AdminUrl = wordpressAdmin?.Url ?? string.Empty,
-            AdminUser = wordpressAdmin?.User ?? string.Empty,
-            AdminPassword = wordpressAdmin?.Password ?? string.Empty
-        };
+            switch (template.Id)
+            {
+                case "wordpress":
+                    if (PrepareWordPressFiles is not null) await PrepareWordPressFiles(stage, cancellationToken);
+                    else await PrepareWordPressFilesAsync(stage, cancellationToken);
+                    break;
+                case "adminer":
+                    await InstallVerifiedAdminerAsync(stage, cancellationToken);
+                    break;
+                case "grav":
+                case "drupal":
+                case "joomla":
+                case "prestashop":
+                    await InstallDownloadableAppAsync(template, stage, cancellationToken);
+                    break;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // web.config (PHP handler, WAF kuralları) ve .user.ini (PHP limitleri) YERİNDE KALIR; bayt kopyası HER ZAMAN alınır:
+            // paketin kökünde web.config varsa kopyalama onu ezer (site "boş" sayılsa bile panelin PHP handler'ı gider).
+            preserved = PreservedConfigFiles.Capture(destination);
+            if (existing.Count > 0)
+            {
+                backupInfo = await BackUpExistingContentAsync(request, destination, existing, cancellationToken);
+            }
+
+            var keepNames = backupInfo is null
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(new DirectoryInfo(destination).EnumerateFileSystemInfos().Select(item => item.Name), StringComparer.OrdinalIgnoreCase);
+            (string Url, string User, string Password)? wordpressAdmin = null;
+            // Kopyalamadan ÖNCE ölç: sitede PHP handler'ı vardı mı? (paket kök web.config'i yazıp ezebilir)
+            var hadPhpHandler = HasPhpHandler(destination);
+            var phpNotEnabled = false;
+            try
+            {
+                CopyDirectory(stage, destination);
+                AppInstallJournal.MarkPublished(dataRoot, backupInfo?.JournalId);
+                switch (template.Id)
+                {
+                    case "wordpress":
+                        wordpressAdmin = await InstallWordPressAsync(request, destination, cancellationToken);
+                        break;
+                    case "plain-php":
+                        // phpinfo() HİÇ bırakılmaz: sürüm, yol ve ortam bilgisini herkese açar. Sıradan başlangıç sayfası.
+                        await File.WriteAllTextAsync(Path.Combine(destination, "index.php"), PlainPhpStarterPage, cancellationToken);
+                        break;
+                    case "aspnet-static":
+                        await File.WriteAllTextAsync(Path.Combine(destination, "web.config"), """
+                            <?xml version="1.0" encoding="utf-8"?>
+                            <configuration>
+                              <system.webServer>
+                                <defaultDocument>
+                                  <files>
+                                    <add value="index.html" />
+                                  </files>
+                                </defaultDocument>
+                              </system.webServer>
+                            </configuration>
+                            """, cancellationToken);
+                        await File.WriteAllTextAsync(
+                            Path.Combine(destination, "index.html"),
+                            "<h1>AdaPanel ASP.NET starter</h1>",
+                            cancellationToken);
+                        break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                // TÜM PHP app'leriyle ortak güvence: placeholder index.html kaldır + index.php varsayılan
+                // belge (yoksa). index.php olmayan kökte (aspnet-static) no-op. Laravel/Roundcube kendi
+                // web.config'ini (index.php'li) yazdığından korunur.
+                Iis.WebAppPublisher.EnsurePhpEntry(destination);
+
+                preserved?.MergeBack(destination);
+                var enforcePhp = template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase) && (backupInfo is not null || hadPhpHandler);
+                if (enforcePhp)
+                {
+                    // Handler'lı (ya da üstüne kurulan) her PHP sitesinin kurulum sonunda ".php çalışır mı" ÖLÇÜLÜR (yoksa PHP yeniden atanır).
+                    await EnsurePhpHandlerAsync(request, destination, cancellationToken);
+                }
+                else if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Engelleyici DEĞİL (handler'ı hiç olmayan site eskiden de böyle kurulurdu) ama sessiz de değil:
+                    // efektif (applicationHost mirası dahil) yapılandırmada .php işleyicisi YOKSA sonuç ve ekran uyarır.
+                    phpNotEnabled = await IsPhpMissingAsync(request, destination, cancellationToken);
+                }
+            }
+            catch (Exception installFailure) when (backupInfo is not null)
+            {
+                // İçerik taşındıktan sonra kurulum düştü ya da iptal edildi: müşterinin dosyaları YERİNE konur.
+                logger.LogWarning(installFailure, "Uygulama kurulumu başarısız; mevcut içerik geri konuluyor: {Destination}", destination);
+                RollbackGenericInstall(destination, keepNames, backupInfo, preserved);
+                AppInstallJournal.Delete(dataRoot, backupInfo.JournalId);
+                throw;
+            }
+
+            AppInstallJournal.Delete(dataRoot, backupInfo?.JournalId);
+            return new AppInstallResultDto
+            {
+                TemplateId = template.Id,
+                RequiresManualSetup = template.Id == "wordpress" && wordpressAdmin is null,
+                AdminUrl = wordpressAdmin?.Url ?? string.Empty,
+                AdminUser = wordpressAdmin?.User ?? string.Empty,
+                AdminPassword = wordpressAdmin?.Password ?? string.Empty,
+                PhpNotEnabled = phpNotEnabled,
+                PreviousEntryCount = backupInfo?.EntryCount ?? 0,
+                BackupId = backupInfo?.BackupId ?? string.Empty,
+                BackupPath = backupInfo?.BackupPath ?? string.Empty,
+                PreservedFolder = backupInfo?.PreservedFolder ?? string.Empty
+            };
+        }
+        finally
+        {
+            TryDeleteDirectory(stage);
+        }
+    }
+
+    internal const string PlainPhpStarterPage = """
+        <?php
+        // AdaPanel starter file: replace this file with your own application.
+        ?><!doctype html>
+        <html lang="en">
+        <head><meta charset="utf-8"><title>PHP site is ready</title></head>
+        <body><h1>PHP site is ready</h1><p>Replace <code>index.php</code> with your own application.</p></body>
+        </html>
+        """;
+
+    internal sealed record AppInstallBackupInfo(int EntryCount, string BackupId, string BackupPath, string PreservedFolder,
+        IReadOnlyList<SidelinedEntry> Sidelined)
+    {
+        public string? JournalId { get; init; }
+    }
+
+    /// <summary>
+    /// Yana alınan içeriğin yeri: panelin veri kökü altı (web'den ERİŞİLEMEZ). Veri kökü başka bir sürücüdeyse klasör
+    /// taşıması çalışmaz; yalnız o durumda eski kardeş klasöre düşülür.
+    /// </summary>
+    private string BuildSidelinePath(string destination)
+    {
+        var trimmed = Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var label = Path.GetFileName(trimmed);
+        var root = Path.Combine(dataRoot, "app-install-previous");
+        if (string.Equals(Path.GetPathRoot(root), Path.GetPathRoot(trimmed), StringComparison.OrdinalIgnoreCase)
+            && !trimmed.StartsWith(Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
+        {
+            var path = Path.Combine(root, $"{label}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}");
+            // İçine yazmadan ÖNCE kapalı ACL (SYSTEM/Administrators): kopyada wp-config.php/.env gibi sırlar olabilir.
+            DataRootHardeningService.EnsureSecureDirectory(root);
+            DataRootHardeningService.EnsureSecureDirectory(path);
+            return path;
+        }
+
+        var sibling = ContentSideline.BuildSiblingPath(destination, "yedek");
+        DataRootHardeningService.EnsureSecureDirectory(sibling);
+        return sibling;
+    }
+
+    internal static AppInstallResultDto ResultWithBackup(string templateId, AppInstallBackupInfo? info, DestinationPreparation? moved = null) => new()
+    {
+        TemplateId = templateId,
+        PreviousEntryCount = info?.EntryCount ?? moved?.Sidelined.Count ?? 0,
+        SkippedRules = moved?.SkippedRules.ToArray() ?? [],
+        BackupId = info?.BackupId ?? string.Empty,
+        BackupPath = info?.BackupPath ?? string.Empty,
+        // Müşterinin taşınan içeriğinin yeri başarı ekranında gösterilir.
+        PreservedFolder = info?.PreservedFolder ?? moved?.SidelineDirectory ?? string.Empty
+    };
+
+    /// <summary>Taşınmayıp yerinde bırakılan yapılandırma dosyalarının özgün baytları (web.config, .user.ini).</summary>
+    internal sealed class PreservedConfigFiles
+    {
+        private static readonly string[] Names = ["web.config", ".user.ini"];
+        private readonly Dictionary<string, byte[]> originals = new(StringComparer.OrdinalIgnoreCase);
+
+        public static PreservedConfigFiles Capture(string root)
+        {
+            var result = new PreservedConfigFiles();
+            foreach (var name in Names)
+            {
+                var path = Path.Combine(root, name);
+                if (File.Exists(path)) result.originals[name] = File.ReadAllBytes(path);
+            }
+
+            return result;
+        }
+
+        /// <summary>Kurulum sonrası: kurulum web.config'i değiştirdiyse özgün handler/kural/başlık düğümleri geri eklenir; .user.ini silindiyse geri yazılır.</summary>
+        public void MergeBack(string root)
+        {
+            if (originals.TryGetValue(".user.ini", out var ini) && !File.Exists(Path.Combine(root, ".user.ini")))
+            {
+                File.WriteAllBytes(Path.Combine(root, ".user.ini"), ini);
+            }
+
+            if (!originals.TryGetValue("web.config", out var original))
+            {
+                return;
+            }
+
+            var path = Path.Combine(root, "web.config");
+            if (!File.Exists(path))
+            {
+                File.WriteAllBytes(path, original);
+                return;
+            }
+
+            if (File.ReadAllBytes(path).AsSpan().SequenceEqual(original))
+            {
+                return;
+            }
+
+            MergeXml(original, path, includeHandlers: true);
+        }
+
+        /// <summary>Özgün web.config baytlarındaki handler/kural/başlık düğümlerini hedef dosyaya, hedefte olmayanları ekleyerek birleştirir.</summary>
+        /// <summary>Kuralın eylemi isteği ENGELLİYOR mu (WAF: AbortRequest/CustomResponse)? Yönlendirme/yeniden yazma kuralları engelleyici değildir.</summary>
+        internal static bool IsBlockingRule(XElement rule)
+        {
+            var type = (string?)rule.Element("action")?.Attribute("type");
+            return string.Equals(type, "AbortRequest", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(type, "CustomResponse", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void MergeXml(byte[] original, string path, bool includeHandlers, bool blockingRulesOnly = false, ICollection<string>? skippedRules = null)
+        {
+            {
+            var before = XDocument.Parse(Encoding.UTF8.GetString(original).TrimStart('\uFEFF'));
+            var after = XDocument.Load(path, LoadOptions.PreserveWhitespace);
+            var oldServer = before.Root?.Element("system.webServer");
+            if (blockingRulesOnly && oldServer?.Element("rewrite")?.Element("rules") is { } oldRules)
+            {
+                // Eski yönlendirme/yeniden yazma kuralları YENİ uygulamanın önüne eklenmez (uygulamayı bozar); atlananlar bildirilir.
+                foreach (var rule in oldRules.Elements("rule").Where(rule => !IsBlockingRule(rule)).ToArray())
+                {
+                    skippedRules?.Add((string?)rule.Attribute("name") ?? "(unnamed)");
+                    rule.Remove();
+                }
+            }
+
+            var newRoot = after.Root ?? throw new IOException("web.config has no root element.");
+            if (oldServer is null) return;
+            var newServer = newRoot.Element("system.webServer");
+            if (newServer is null) { newServer = new XElement("system.webServer"); newRoot.Add(newServer); }
+            foreach (var child in oldServer.Elements().Where(item => includeHandlers || item.Name != "handlers"))
+            {
+                var counterpart = newServer.Element(child.Name);
+                if (counterpart is null)
+                {
+                    if (child.Name == "rewrite" && blockingRulesOnly && child.Element("rules")?.HasElements != true)
+                    {
+                        continue; // atlanan kurallardan sonra boş kaldı
+                    }
+
+                    newServer.Add(new XElement(child));
+                }
+                else if (child.Name == "rewrite" || child.Name == "handlers" || child.Name == "httpProtocol")
+                {
+                    // Koleksiyonlar: yeni dosyada olmayan (ad/anahtar bazında) özgün girdiler eklenir.
+                    var oldItems = child.Name == "rewrite" ? child.Element("rules")?.Elements() : child.Name == "httpProtocol" ? child.Element("customHeaders")?.Elements() : child.Elements();
+                    var target = child.Name == "rewrite" ? counterpart.Element("rules") : child.Name == "httpProtocol" ? counterpart.Element("customHeaders") : counterpart;
+                    if (oldItems is null) continue;
+                    if (target is null)
+                    {
+                        target = new XElement(child.Name == "rewrite" ? "rules" : "customHeaders");
+                        counterpart.Add(target);
+                    }
+
+                    var present = target.Elements().Select(item => (string?)item.Attribute("name") ?? (string?)item.Attribute("path")).ToHashSet();
+                    foreach (var item in oldItems.Where(item => !present.Contains((string?)item.Attribute("name") ?? (string?)item.Attribute("path"))))
+                    {
+                        target.AddFirst(new XElement(item));
+                    }
+                }
+            }
+
+            after.Save(path);
+            }
+        }
+
+        public void Restore(string root)
+        {
+            foreach (var (name, bytes) in originals)
+            {
+                File.WriteAllBytes(Path.Combine(root, name), bytes);
+            }
+        }
+    }
+
+    private void RollbackGenericInstall(string destination, HashSet<string> keepNames, AppInstallBackupInfo info, PreservedConfigFiles? preserved)
+    {
+        var failed = new List<string>();
+        try
+        {
+            foreach (var item in new DirectoryInfo(destination).EnumerateFileSystemInfos().ToArray())
+            {
+                if (keepNames.Contains(item.Name)) continue;
+                try
+                {
+                    if (item is DirectoryInfo directory) ContentSideline.DeleteTreeWithoutFollowingLinks(directory.FullName); else item.Delete();
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    failed.Add(item.Name);
+                }
+            }
+
+            ContentSideline.MoveBack(destination, info.Sidelined, (entry, exception) =>
+            {
+                failed.Add(entry.Name);
+                logger.LogError(exception, "'{Entry}' geri konamadı; veri kaybolmadı, şurada duruyor: {Path}", entry.Name, entry.SidelinePath);
+            });
+            preserved?.Restore(destination);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            failed.Add(exception.Message);
+        }
+
+        if (failed.Count > 0)
+        {
+            // Geri koyma da düştü: veri silinmedi, yeri söylenir.
+            throw new AppException("store.restore_failed", 500, 500, $"Folder={info.PreservedFolder}\r\nEntries: {string.Join(", ", failed.Take(10))}");
+        }
+
+        ContentSideline.RemoveIfEmpty(info.PreservedFolder);
+    }
+
+    /// <summary>PHP şablonu kurulumundan sonra .php'nin açılabildiği yapılandırmayı ÖLÇER; eksikse PHP yeniden atanır, yine yoksa hata verir.</summary>
+    private async Task EnsurePhpHandlerAsync(InstallAppTemplateRequest request, string destination, CancellationToken cancellationToken)
+    {
+        // Hedef klasör verildiyse o klasör sitenin kökü DEĞİLDİR: sitenin handler'ı orada ölçülmez.
+        if (HasPhpHandler(destination) || string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath))
+        {
+            return;
+        }
+
+        var php = await EnsurePhpRuntimeAsync(cancellationToken);
+        await phpService.SetSitePhpVersionAsync(request.SiteName.Trim(), new SetSitePhpVersionRequest { ComponentId = php.ComponentId }, cancellationToken);
+        if (!HasPhpHandler(destination))
+        {
+            throw new AppException("store.php_handler_missing", 500, 500);
+        }
+    }
+
+    /// <summary>true = ölçüldü ve ".php" işleyicisi YOK. Dosyada olmayan işleyici sunucu geneli (applicationHost) mirasından gelebilir; ölçüm efektif yapılandırmadandır.</summary>
+    private async Task<bool> IsPhpMissingAsync(InstallAppTemplateRequest request, string destination, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath) || HasPhpHandler(destination))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await phpService.SiteHasEffectivePhpHandlerAsync(request.SiteName.Trim(), cancellationToken) == false;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Etkin PHP işleyicisi ölçülemedi, uyarı verilmedi: {Site}", request.SiteName);
+            return false;
+        }
+    }
+
+    internal static bool HasPhpHandler(string root)
+    {
+        try
+        {
+            var path = Path.Combine(root, "web.config");
+            return File.Exists(path)
+                && XDocument.Load(path).Root?.Element("system.webServer")?.Element("handlers")?.Elements("add")
+                    .Any(item => ((string?)item.Attribute("path") ?? string.Empty).Equals("*.php", StringComparison.OrdinalIgnoreCase)) == true;
+        }
+        catch (Exception exception) when (exception is System.Xml.XmlException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Laravel/Roundcube için: dolu siteyi 409 ile durdurur; onay varsa servis yedeğini alır (taşıma ayrıca yapılır).</summary>
+    private async Task<AppInstallBackupInfo?> GuardExistingSiteContentAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.SiteName))
+        {
+            return null; // kendi hata yolu (store.site_required) devam eder
+        }
+
+        var site = await iisSiteService.GetSiteAsync(request.SiteName.Trim(), cancellationToken);
+        var existing = ListUserContent(ResolveApplicationRoot(site)).Where(name => !name.Equals("App_Data", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (existing.Length == 0)
+        {
+            return null;
+        }
+
+        if (!request.CleanInstall)
+        {
+            throw new AppException("store.site_has_content", 409, 409,
+                $"Existing file count: {existing.Length}\r\nExisting entries: {string.Join(", ", existing.Take(10))}");
+        }
+
+        var (backupId, backupPath) = await TakeSiteBackupAsync(request, cancellationToken);
+        return new AppInstallBackupInfo(existing.Length, backupId, backupPath, string.Empty, []);
+    }
+
+    /// <summary>
+    /// Hedefteki müşteri içeriği: panelin siteye koyduğu karşılama sayfası (işaretli index.html) SAYILMAZ.
+    /// Boş klasör de sayılmaz. Okunamayan klasör "dolu" kabul edilir (kapalı başarısız).
+    /// </summary>
+    internal static IReadOnlyList<string> ListUserContent(string destination)
+    {
+        if (!Directory.Exists(destination))
+        {
+            return [];
+        }
+
+        var result = new List<string>();
+        foreach (var item in new DirectoryInfo(destination).EnumerateFileSystemInfos())
+        {
+            if (item is FileInfo file && IsPanelOwnedFile(file))
+            {
+                continue;
+            }
+
+            result.Add(item.Name);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Panelin yeni siteye koyduğu dosyalar (YALNIZ işaretle): index.html/index.php işaret taşır; web.config işaret taşır
+    /// ya da yalnız panelin yazdığı öğeleri (PHP handler, varsayılan belge, istek sınırı) içerir. .user.ini yapılandırmadır,
+    /// veri sayılmaz (yerinde korunur).
+    /// </summary>
+    private static bool IsPanelOwnedFile(FileInfo file)
+    {
+        if (string.Equals(file.Name, ".user.ini", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var isStarter = file.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase)
+                        || file.Name.Equals("index.php", StringComparison.OrdinalIgnoreCase)
+                        || file.Name.Equals("web.config", StringComparison.OrdinalIgnoreCase);
+        if (!isStarter)
+        {
+            return false;
+        }
+
+        if (IsPanelStarterPage(file))
+        {
+            return true;
+        }
+
+        return file.Name.Equals("web.config", StringComparison.OrdinalIgnoreCase) && IsPanelOnlyWebConfig(file);
+    }
+
+    private static bool IsPanelOnlyWebConfig(FileInfo file)
+    {
+        try
+        {
+            var root = XDocument.Load(file.FullName).Root;
+            if (root is null || root.Name != "configuration" || root.Elements().Any(item => item.Name != "system.webServer"))
+            {
+                return false;
+            }
+
+            var server = root.Element("system.webServer");
+            if (server is null) return true;
+            foreach (var child in server.Elements())
+            {
+                var ok = child.Name.LocalName switch
+                {
+                    "defaultDocument" => true,
+                    "handlers" => child.Elements().All(item => ((string?)item.Attribute("name") ?? string.Empty).StartsWith("AdaPanel.Php.", StringComparison.OrdinalIgnoreCase)),
+                    "security" => child.Elements().All(item => item.Name == "requestFiltering"),
+                    _ => false
+                };
+                if (!ok) return false;
+            }
+
+            return true;
+        }
+        catch (Exception exception) when (exception is System.Xml.XmlException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsPanelStarterPage(FileInfo file)
+    {
+        try
+        {
+            return file.Length <= 64 * 1024 && File.ReadAllText(file.FullName).Contains(Iis.StarterPage.Marker, StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// "Üstüne kur" onayı sonrası: (1) varsa siteye bağlı mevcut yedek hizmetiyle dosya yedeği, (2) içeriği kardeş
+    /// "_yedek_" klasörüne taşıma. Biri başarısızsa kurulum HİÇ BAŞLAMAZ (hiçbir dosya değişmez).
+    /// </summary>
+    private async Task<(string BackupId, string BackupPath)> TakeSiteBackupAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
+    {
+        var backupId = string.Empty;
+        var backupPath = string.Empty;
+        if (!string.IsNullOrWhiteSpace(request.SiteName))
+        {
+            if (backupService is null)
+            {
+                throw new AppException("store.backup_unavailable", 500, 500);
+            }
+
+            try
+            {
+                var record = await backupService.BackupSiteAsync(new BackupSiteRequest
+                {
+                    SiteName = request.SiteName.Trim(),
+                    IncludeFiles = true,
+                    IncludeConfig = false,
+                    IncludeMail = false
+                }, cancellationToken);
+                if (record is null
+                    || string.IsNullOrWhiteSpace(record.Id)
+                    || record.Status.Contains("error", StringComparison.OrdinalIgnoreCase)
+                    || record.Status.Contains("fail", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new AppException("store.backup_failed", 500, 500, $"Status={record?.Status}");
+                }
+
+                backupId = record.Id;
+                backupPath = string.IsNullOrWhiteSpace(record.RemoteUri) ? record.Path : record.RemoteUri;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (AppException) { throw; }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "Kurulum öncesi site yedeği alınamadı, kurulum başlatılmadı: {Site}", request.SiteName);
+                throw new AppException("store.backup_failed", 500, 500, exception.Message);
+            }
+        }
+
+        return (backupId, backupPath);
+    }
+
+    /// <summary>Klasörü zip'ler; bağlantılara (junction/symlink) GİRMEZ (sitenin dışındaki dosyalar yedeğe girmesin, okunmasın).</summary>
+    internal static void ZipWithoutLinks(string source, string zipPath)
+    {
+        using var stream = File.Create(zipPath);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        // Listelenemeyen klasör IOException ile durdurur: eksik zip "tam yedek" sayılmasın (çağıran yarım zip'i siler).
+        foreach (var item in ContentSideline.WalkWithoutLinks(source, (failedPath, failure) => throw new IOException($"{failedPath}: {failure.Message}", failure)))
+        {
+            var relative = Path.GetRelativePath(source, item.FullName).Replace('\\', '/');
+            if (item is DirectoryInfo)
+            {
+                archive.CreateEntry(relative + "/");
+            }
+            else
+            {
+                archive.CreateEntryFromFile(item.FullName, relative, CompressionLevel.Fastest);
+            }
+        }
+    }
+
+    /// <summary>Test dikişi: verilen yolun bulunduğu sürücünün boş baytı (varsayılan DriveInfo).</summary>
+    internal Func<string, long>? FreeSpaceProvider { get; init; }
+
+    /// <summary>Yedek yazılmadan ÖNCE: kaynak klasörün boyutu kadar (+%10, en az 64 MB) boş alan yoksa kurulum BAŞLAMAZ.</summary>
+    private void EnsureFreeSpace(string sourceFolder, string targetFolder)
+    {
+        // Ölçülemeyen klasör hatayı yutmaz: IOException çağıranda store.backup_failed olur, kurulum başlamaz.
+        long needed = ContentSideline.WalkWithoutLinks(sourceFolder, (failedPath, failure) => throw new IOException($"{failedPath}: {failure.Message}", failure))
+            .OfType<FileInfo>().Sum(file => file.Length);
+
+        needed += Math.Max(64L * 1024 * 1024, needed / 10);
+        long free;
+        try
+        {
+            var probe = Path.GetFullPath(targetFolder);
+            free = FreeSpaceProvider is not null ? FreeSpaceProvider(probe) : new DriveInfo(Path.GetPathRoot(probe)!).AvailableFreeSpace;
+        }
+        catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            throw new AppException("store.insufficient_space", 507, 507, $"Cannot measure free space: {exception.Message}");
+        }
+
+        if (free < needed)
+        {
+            throw new AppException("store.insufficient_space", 507, 507, $"Needed={needed}\r\nFree={free}\r\nFolder={targetFolder}");
+        }
+    }
+
+    private async Task<(string BackupId, string BackupPath)> ZipFolderBackupAsync(string destination, CancellationToken cancellationToken)
+    {
+        var directory = Path.Combine(dataRoot, "app-install-backups");
+        var name = $"{Path.GetFileName(destination.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}.zip";
+        var path = Path.Combine(directory, name);
+        try
+        {
+            EnsureFreeSpace(destination, directory);
+            DataRootHardeningService.EnsureSecureDirectory(directory);
+            await Task.Run(() => ZipWithoutLinks(destination, path), cancellationToken);
+            return (name, path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(path); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+            logger.LogWarning(exception, "Hedef klasör yedeği alınamadı, kurulum başlatılmadı: {Destination}", destination);
+            throw new AppException("store.backup_failed", 500, 500, exception.Message);
+        }
+    }
+
+    private async Task<AppInstallBackupInfo> BackUpExistingContentAsync(
+        InstallAppTemplateRequest request,
+        string destination,
+        IReadOnlyList<string> existing,
+        CancellationToken cancellationToken)
+    {
+        var (backupId, backupPath) = string.IsNullOrWhiteSpace(request.TargetPath)
+            ? await TakeSiteBackupAsync(request, cancellationToken)
+            : (string.Empty, string.Empty);
+        if (string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath))
+        {
+            // Hedef klasörlü kurulumda (site adı verilmiş olsa bile) site yedeği YANLIŞ klasörü yedekler; servis yedeği atlanır: klasörün zip'i panel veri kökünde
+            // (web'den erişilemez) alınır; alınamazsa kurulum BAŞLAMAZ.
+            (backupId, backupPath) = await ZipFolderBackupAsync(destination, cancellationToken);
+        }
+
+        var sideline = BuildSidelinePath(destination);
+        // web.config ve .user.ini taşınmaz (PHP handler, WAF kuralları, PHP limitleri yerinde kalır).
+        var wanted = new HashSet<string>(existing.Where(name => !name.Equals("web.config", StringComparison.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<SidelinedEntry> moved;
+        // Taşıma kaydı taşımadan ÖNCE diske yazılır: panel burada ölürse açılışta içerik geri konur.
+        var journalId = AppInstallJournal.Begin(dataRoot, destination, sideline, wanted);
+        try
+        {
+            moved = ContentSideline.MoveAside(destination, sideline, item => wanted.Contains(item.Name));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Kayıt yalnız HER ŞEY geri döndüyse silinir (yarım taşımada kayıt kalır, açılışta kurtarma/uyarı çalışır).
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            throw new AppException("store.preserve_failed", 500, 500, $"Destination={destination}\r\n{exception.Message}");
+        }
+        catch
+        {
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            throw;
+        }
+
+        return new AppInstallBackupInfo(existing.Count, backupId, backupPath, sideline, moved) { JournalId = journalId };
     }
 
     // WordPress için gereken/önerilen PHP eklentileri. mysqli OLMADAN WordPress DB'ye HİÇ bağlanamaz (en kritik).
@@ -358,9 +991,7 @@ public sealed class AppStoreService(
 
     private async Task<(string Url, string User, string Password)?> InstallWordPressAsync(InstallAppTemplateRequest request, string destination, CancellationToken cancellationToken)
     {
-        if (PrepareWordPressFiles is not null) await PrepareWordPressFiles(destination, cancellationToken);
-        else await PrepareWordPressFilesAsync(destination, cancellationToken);
-
+        // Dosyalar bu noktada ZATEN yayımlandı (indirme/özet/açma InstallAsync'te geçici klasörde bitti).
         // Files remain available for WordPress's manual setup if automatic bootstrapping fails.
         // Cancellation is still cancellation, even after package publication.
         try
@@ -643,7 +1274,7 @@ public sealed class AppStoreService(
         File.Copy(source, Path.Combine(destination, "index.php"), overwrite: true);
     }
 
-    private async Task InstallRoundcubeAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
+    private async Task<DestinationPreparation> InstallRoundcubeAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.SiteName))
         {
@@ -652,7 +1283,9 @@ public sealed class AppStoreService(
 
         var site = await iisSiteService.GetSiteAsync(request.SiteName.Trim(), cancellationToken);
         var applicationRoot = ResolveApplicationRoot(site);
-        var prepared = EnsureLaravelDestinationReady(applicationRoot, request.CleanInstall);
+        var prepared = DestinationPreparation.None;
+        string? journalId = null;
+        IReadOnlyList<string> skippedRules = [];
 
         var php = await EnsurePhpRuntimeAsync(cancellationToken);
         var workspace = Path.Combine(dataRoot, "temp", "app-installs", Guid.NewGuid().ToString("N"));
@@ -673,7 +1306,11 @@ public sealed class AppStoreService(
             // uygulama köküne yazılan dosya HİÇ okunmazdı.
             await WriteRoundcubeWebConfigAsync(ResolveRoundcubeDocumentRoot(stagingRoot), cancellationToken);
 
+            // Her indirme/doğrulama BİTTİ; müşteri içeriğine ANCAK şimdi dokunulur.
+            (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
+            AppInstallJournal.MarkPublished(dataRoot, journalId);
+            skippedRules = MergeCustomerWebConfig(prepared, Path.Combine(ResolveRoundcubeDocumentRoot(applicationRoot), "web.config"));
             await InitRoundcubeSqliteAsync(php.PhpExecutable, applicationRoot, cancellationToken);
             await ApplyRoundcubeAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
             await phpService.SetSitePhpVersionAsync(
@@ -691,15 +1328,29 @@ public sealed class AppStoreService(
             }
 
             await VerifyRoundcubeIsServedAsync(site.Name, documentRoot, cancellationToken);
+            AppInstallJournal.Delete(dataRoot, journalId);
+            return prepared with { SkippedRules = skippedRules };
         }
         catch (AppException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            // İptal de başarısızlıktır: taşınan içerik geri konur (iptal belirteciyle değil, yarım bırakmamak için).
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw new AppException("store.install_failed", 500, 500, BuildDiagnosticDetails(exception));
         }
         finally
@@ -1077,7 +1728,7 @@ public sealed class AppStoreService(
         return builder.ToString();
     }
 
-    private async Task InstallLaravelAsync(
+    private async Task<DestinationPreparation> InstallLaravelAsync(
         InstallAppTemplateRequest request,
         CancellationToken cancellationToken)
     {
@@ -1088,7 +1739,9 @@ public sealed class AppStoreService(
 
         var site = await iisSiteService.GetSiteAsync(request.SiteName.Trim(), cancellationToken);
         var applicationRoot = ResolveApplicationRoot(site);
-        var prepared = EnsureLaravelDestinationReady(applicationRoot, request.CleanInstall);
+        var prepared = DestinationPreparation.None;
+        string? journalId = null;
+        IReadOnlyList<string> skippedRules = [];
 
         var dependencies = await EnsureLaravelDependenciesAsync(cancellationToken);
         var workspace = Path.Combine(dataRoot, "temp", "app-installs", Guid.NewGuid().ToString("N"));
@@ -1121,7 +1774,11 @@ public sealed class AppStoreService(
             await RunArtisanAsync(dependencies.PhpExecutable, stagingRoot, "migrate --force", cancellationToken);
             await RunArtisanAsync(dependencies.PhpExecutable, stagingRoot, "optimize", cancellationToken);
 
+            // Her indirme/derleme/doğrulama BİTTİ; müşteri içeriğine ANCAK şimdi dokunulur.
+            (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
+            AppInstallJournal.MarkPublished(dataRoot, journalId);
+            skippedRules = MergeCustomerWebConfig(prepared, Path.Combine(applicationRoot, "public", "web.config"));
             await ApplyLaravelAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
 
             await phpService.SetSitePhpVersionAsync(
@@ -1137,15 +1794,29 @@ public sealed class AppStoreService(
                 dependencies.PhpExecutable,
                 applicationRoot,
                 cancellationToken);
+            AppInstallJournal.Delete(dataRoot, journalId);
+            return prepared with { SkippedRules = skippedRules };
         }
         catch (AppException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            // İptal de başarısızlıktır: taşınan içerik geri konur (iptal belirteciyle değil, yarım bırakmamak için).
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw new AppException("store.install_failed", 500, 500, BuildDiagnosticDetails(exception));
         }
         finally
@@ -1375,7 +2046,7 @@ public sealed class AppStoreService(
     /// siteyi BOŞ bırakırdı.
     /// </para>
     /// </summary>
-    private async Task RollbackLaravelDeploymentAsync(
+    private async Task<IReadOnlyList<string>> RollbackLaravelDeploymentAsync(
         SiteDto site,
         DeploymentState? deployment,
         DestinationPreparation? prepared,
@@ -1384,7 +2055,7 @@ public sealed class AppStoreService(
     {
         if (deployment is null && (prepared is null || prepared.Sidelined.Count == 0))
         {
-            return;
+            return [];
         }
 
         try
@@ -1400,48 +2071,97 @@ public sealed class AppStoreService(
         {
             // Yerleştirmeye gelindiyse DeploymentState hazırlığı ZATEN kapsar (birleşik liste);
             // gelinmediyse yalnız hazırlık aşamasında yana alınanlar geri konur.
-            RestoreDeployment(
+            return RestoreDeployment(
                 deployment ?? new DeploymentState(applicationRoot, prepared!.SidelineDirectory, [], prepared.Sidelined),
                 logger);
         }
         catch (Exception exception)
         {
             logger.LogError(exception, "Laravel rollback could not restore site files for {SiteName}.", site.Name);
+            return [$"(rollback) {exception.Message}"];
         }
+    }
+
+    /// <summary>Geri alma bazı girdileri yerine koyamadıysa kullanıcıya KLASÖR YOLUYLA söylenir (veri silinmedi).</summary>
+    internal static void ThrowIfNotRestored(IReadOnlyList<string> failedEntries, DestinationPreparation prepared)
+    {
+        if (failedEntries.Count > 0)
+        {
+            throw new AppException("store.restore_failed", 500, 500,
+                $"Folder={prepared.SidelineDirectory}\r\nEntries: {string.Join(", ", failedEntries.Take(10))}");
+        }
+    }
+
+    /// <summary>Müşterinin eski web.config'indeki kurallar/başlıklar (WAF) yeni belge kökünün web.config'ine eklenir; PHP handler'ı eklenmez (PHP yeniden atanır).</summary>
+    private IReadOnlyList<string> MergeCustomerWebConfig(DestinationPreparation prepared, string targetWebConfig)
+    {
+        var skipped = new List<string>();
+        var entry = prepared.Sidelined.FirstOrDefault(item => !item.IsDirectory && item.Name.Equals("web.config", StringComparison.OrdinalIgnoreCase));
+        if (entry is null || !File.Exists(targetWebConfig) || !File.Exists(entry.SidelinePath))
+        {
+            return skipped;
+        }
+
+        try
+        {
+            PreservedConfigFiles.MergeXml(File.ReadAllBytes(entry.SidelinePath), targetWebConfig, includeHandlers: false, blockingRulesOnly: true, skippedRules: skipped);
+        }
+        catch (System.Xml.XmlException exception)
+        {
+            logger.LogWarning(exception, "Müşterinin eski web.config'i okunamadı, kuralları taşınmadı; dosya burada duruyor: {Path}", entry.SidelinePath);
+            skipped.Add("(web.config unreadable)");
+        }
+
+        return skipped;
     }
 
     /// <summary>
     /// Kurulumu geri alır: BİZİM kopyaladığımız girdiler silinir, yana alınan müşteri içeriği
     /// (dosya VE klasör) yerine konur. Yerine konamayan bir girdi silinmez; nerede durduğu loglanır.
     /// </summary>
-    private static void RestoreDeployment(DeploymentState state, ILogger? logger = null)
+    internal static IReadOnlyList<string> RestoreDeployment(DeploymentState state, ILogger? logger = null)
     {
+        var failed = new List<string>();
         // Yalnızca bu kurulumun oluşturduğu girdiler silinir: çakışan her şey zaten yana alındığı
         // için burada müşterinin klasörü kalmış olamaz.
         foreach (var entryName in state.DeployedEntries)
         {
             var path = Path.Combine(state.Destination, entryName);
-            if (File.Exists(path))
+            try
             {
-                File.Delete(path);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                else if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, recursive: true);
+                }
             }
-            else if (Directory.Exists(path))
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                Directory.Delete(path, recursive: true);
+                failed.Add(entryName);
+                logger?.LogError(exception, "Kurulum dosyası silinemedi: {Path}", path);
             }
         }
 
         ContentSideline.MoveBack(
             state.Destination,
             state.Sidelined,
-            (entry, exception) => logger?.LogError(
-                exception,
-                "'{Entry}' geri konamadi. VERI KAYBOLMADI, surada duruyor: {Path}",
-                entry.Name,
-                entry.SidelinePath));
+            (entry, exception) =>
+            {
+                failed.Add(entry.Name);
+                logger?.LogError(
+                    exception,
+                    "'{Entry}' geri konamadi. VERI KAYBOLMADI, surada duruyor: {Path}",
+                    entry.Name,
+                    entry.SidelinePath);
+            },
+            (entry, exception) => logger?.LogWarning(exception, "'{Entry}' geri kondu ama miras izinleri yeniden kurulamadi.", entry.Name));
 
         // Her şey yerine konduysa kardeş klasörü ortalıkta bırakma; bir şey kaldıysa DOKUNMA.
         ContentSideline.RemoveIfEmpty(state.SidelineDirectory);
+        return failed;
     }
 
     private static async Task ApplyLaravelAclAsync(
@@ -1635,16 +2355,12 @@ public sealed class AppStoreService(
     /// site boş kalıyor ve kimse nereye gittiğini söylemiyordu.
     /// </para>
     /// </summary>
-    internal static DestinationPreparation EnsureLaravelDestinationReady(string destination, bool cleanInstall)
+    internal static DestinationPreparation EnsureLaravelDestinationReady(string destination, bool cleanInstall, string? sidelineDirectory = null)
     {
         Directory.CreateDirectory(destination);
-        var unexpectedEntries = new DirectoryInfo(destination)
-            .EnumerateFileSystemInfos()
-            .Where(item =>
-                !ReplaceableStarterFiles.Contains(item.Name) &&
-                !(item is DirectoryInfo &&
-                  string.Equals(item.Name, "App_Data", StringComparison.OrdinalIgnoreCase)))
-            .Select(item => item.Name)
+        // Başlangıç dosyası ayrımı AD'a göre DEĞİL, panel işaretine göre (müşterinin kendi index.php/web.config'i veridir).
+        var unexpectedEntries = ListUserContent(destination)
+            .Where(name => !name.Equals("App_Data", StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
         if (unexpectedEntries.Length == 0)
@@ -1662,7 +2378,7 @@ public sealed class AppStoreService(
         }
 
         // Yedekle + temizle: kardeş klasör (destination'ın DIŞINDA) → klasör gerçekten boşalır.
-        var backup = ContentSideline.BuildSiblingPath(destination, "yedek");
+        var backup = sidelineDirectory ?? ContentSideline.BuildSiblingPath(destination, "yedek");
         var wanted = new HashSet<string>(unexpectedEntries, StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -1674,6 +2390,28 @@ public sealed class AppStoreService(
             // Veriyi koruyamıyorsak kuruluma BAŞLAMAYIZ. Yarım taşınmış bir kökün üzerine kurmak,
             // müşterinin dosyalarını kurtarılamaz biçimde karıştırmak demektir.
             throw new AppException("store.preserve_failed", 500, 500, $"Destination={destination}\r\n{exception.Message}");
+        }
+    }
+
+    /// <summary>Laravel/Roundcube için: içeriği yana almadan ÖNCE taşıma kaydını yazar (panel ölürse açılışta kurtarılır).</summary>
+    private (DestinationPreparation Prepared, string? JournalId) PrepareDestination(string root, bool cleanInstall)
+    {
+        var names = ListUserContent(root).Where(name => !name.Equals("App_Data", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (names.Length == 0 || !cleanInstall)
+        {
+            return (EnsureLaravelDestinationReady(root, cleanInstall), null);
+        }
+
+        var sideline = BuildSidelinePath(root);
+        var journalId = AppInstallJournal.Begin(dataRoot, root, sideline, names);
+        try
+        {
+            return (EnsureLaravelDestinationReady(root, cleanInstall, sideline), journalId);
+        }
+        catch
+        {
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            throw;
         }
     }
 
@@ -2017,6 +2755,9 @@ public sealed class AppStoreService(
         string? SidelineDirectory,
         IReadOnlyList<SidelinedEntry> Sidelined)
     {
+        /// <summary>Müşterinin eski web.config'inden YENİ uygulamaya taşınmayan (yönlendirme/yeniden yazma) kuralların adları.</summary>
+        public IReadOnlyList<string> SkippedRules { get; init; } = [];
+
         public static DestinationPreparation None { get; } = new(null, []);
     }
 

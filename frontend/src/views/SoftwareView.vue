@@ -311,6 +311,7 @@ import type { OperationProgress } from "../stores/setup";
 import { useI18n } from "vue-i18n";
 import AppStoreView from "./AppStoreView.vue";
 import { getSoftwareRunningJobs, type ComponentRemovalResult } from "../api/software";
+import { loadRemovalDialogExtras } from "../utils/componentRemoval";
 import { useConfirm } from "../components/ConfirmDialog.vue";
 import RunningTaskBanner from "../components/RunningTaskBanner.vue";
 import { runningJobLabel, useServerRunningTask } from "../composables/useRunningTask";
@@ -741,12 +742,18 @@ async function removeComponent(componentId: string) {
   }
 
   // Yüksek riskli onay: bileşen kaldırma (sistem geneli) → bileşen adı yazılmadan devam edilemez.
+  // Veri tutan bileşenlerde kaldırma VERİYİ KORUR; pencere nerede kaldığını ve neyin duracağını söyler,
+  // veriyi silmek ayrı, varsayılanı KAPALI bir onay kutusudur (sunucu adı yeniden denetler).
   busy.value = true;
   let invoked = false;
+  const extras = await loadRemovalDialogExtras(t, componentId, displayName);
+  if (!contextCurrent(context)) { busy.value = false; return; }
+  impact.push(...extras.impact);
   try { await confirm({
     title: t("panel.confirm.removeComponentTitle", { name: displayName }),
     message,
     impact,
+    ...(extras.checkbox ? { checkbox: extras.checkbox } : {}),
     requireText: displayName,
     confirmLabel: t("panel.confirm.remove"),
     busyLabel: t("panel.confirm.removing"),
@@ -756,7 +763,9 @@ async function removeComponent(componentId: string) {
       invoked = true;
       installationResult.value = null;
       try {
-        const result = await softwareStore.removeComponent(componentId);
+        const result = extras.checkbox?.value === true
+          ? await softwareStore.removeComponent(componentId, { deleteData: true, confirmName: extras.confirmationName })
+          : await softwareStore.removeComponent(componentId);
         if (!contextCurrent(context)) return;
         if (!softwareStore.loaded || installedRows.value.some(item => item.componentId === componentId)) { reportUnconfirmed(); return; }
         showRemovalResult(result);
@@ -776,6 +785,7 @@ function showRemovalResult(result: ComponentRemovalResult, refreshError?: unknow
   const partial = result.warnings.length > 0;
   showNotice([
     t(partial ? "software.remove.partial" : "software.remove.completed"),
+    result.dataDeleted ? t("panel.software.removal.resultDeleted") : result.dataPaths?.length ? t("panel.software.removal.resultKept", { paths: result.dataPaths.join("; ") }) : "",
     refreshError !== undefined ? t("panel.software.refreshAfterRemoveFailed") : ""
   ].filter(Boolean).join(" "), partial || refreshError !== undefined,
   [...result.warnings, refreshError !== undefined ? extractApiDetails(refreshError) : ""].filter(Boolean).join("\n\n"));

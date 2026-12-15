@@ -377,6 +377,8 @@
             </div>
 
             <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+            <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="isAdmin"
+              @notify="showNotice" @repaired="loadStats" />
             <p v-if="stats && !stats.hasData" class="empty-state">{{ t("panel.hosting.statsEmpty") }}</p>
 
             <template v-if="stats && stats.hasData">
@@ -391,7 +393,7 @@
                 </div>
                 <div class="summary-item">
                   <span>{{ t("panel.hosting.statsBandwidth") }}</span>
-                  <strong>{{ formatBytes(stats.totalBytes) }}</strong>
+                  <strong>{{ stats.bytesFieldMissing ? t("panel.subscription.notMeasured") : formatBytes(stats.totalBytes) }}</strong>
                 </div>
                 <div class="summary-item">
                   <span>2xx / 3xx / 4xx / 5xx</span>
@@ -558,6 +560,7 @@ import { getQuota, removeQuota, setQuota, type SiteDiskQuota, installFsrm } from
 import { configureGitDeployment, deployGit, getGitDeployment, type GitDeployment } from "../api/git";
 import { getSiteStatistics, type WebStatistics } from "../api/statistics";
 import { extractApiDetails, extractApiMessage, useAuthStore } from "../stores/auth";
+import TrafficLogFieldNotice from "../components/TrafficLogFieldNotice.vue";
 import { useSitesStore } from "../stores/sites";
 import { updateDocumentRoot, enableFrameworkRewrite, repairSitePermissions } from "../api/sites";
 import { useSubscriptionGate } from "../composables/useSubscriptionGate";
@@ -588,6 +591,7 @@ const busy = ref(false);
 // "her şey kapalı" sanıp yanlış karar veriyordu. Bu bayrak, "henüz bilmiyorum" ile "kapalı" arasındaki
 // farkı ekranda görünür kılar.
 const settingsLoaded = ref(false);
+const webConfigVersion = ref<string | null>(null);
 let workspaceVersion = 0;
 let disposed = false;
 onBeforeUnmount(() => { disposed = true; workspaceVersion++; });
@@ -787,6 +791,13 @@ async function load(siteChanged = false) {
     if (isAdmin.value) await loadGitFor(context);
     if (!context.current()) return;
     settingsLoaded.value = true;
+    webConfigVersion.value = settings.webConfigVersion ?? null;
+    if (settings.ipAllowListMode) {
+      showNotice(t("panel.hosting.ipAllowListMode", { list: (settings.allowedIpAddresses ?? []).join(", ") || "-" }), true);
+    }
+    if (settings.webConfigReadFailed) {
+      showNotice(`${t("panel.hosting.webConfigUnreadable")}${settings.webConfigReadDetail ? ` (${settings.webConfigReadDetail})` : ""}`, true);
+    }
   } catch (error) {
     if (context.current()) showNotice(resolveApiMessage(error), true);
   } finally {
@@ -802,8 +813,10 @@ async function save() {
       allowedReferrerHosts: splitLines(allowedReferrers.value),
       protectedExtensions: protectedExtensions.value.split(",").map(item => item.trim()).filter(Boolean),
       customErrorPages: parseErrorPages(),
-      mimeTypes: parseMimeTypes()
+      mimeTypes: parseMimeTypes(),
+      expectedWebConfigVersion: webConfigVersion.value
     }), saved => {
+    webConfigVersion.value = saved.webConfigVersion ?? null;
     // Sunucu normalleştirilmiş hâli döner ("woff2" -> ".woff2", sıralı liste). Ekran onunla
     // tazelenir ki kullanıcı SUNUCUDA DURANI görsün, yazdığını değil.
     errorPagesText.value = saved.customErrorPages.map((page) => `${page.statusCode} ${page.path}`).join("\n");
