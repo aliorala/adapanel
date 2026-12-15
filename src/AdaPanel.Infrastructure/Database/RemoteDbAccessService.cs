@@ -46,14 +46,8 @@ internal sealed partial class RemoteDbAccessService(
     private const string StatePath = "config/remote-db.json";
     private const int LegacyMariaDbPort = 3306;
 
-    /// <summary>
-    /// Kural adı port içerir; böylece her motorun kendi kuralı olur.
-    /// </summary>
-    /// <remarks>
-    /// 3306 için üretilen ad, servisin eski sürümünün kullandığı adla AYNIDIR. Bilerek: aksi hâlde
-    /// eski kural sunucuda öksüz kalır ve panel "kapalı" derken port açık kalırdı.
-    /// </remarks>
-    private static string RuleName(int port) => $"AdaPanel RemoteDB {port}";
+    /// <summary>Test seam: tests never touch a real Windows Firewall.</summary>
+    internal RemoteFirewall Firewall { get; init; } = new();
 
     // ---------------------------------------------------------------------------------------
     // Kullanıcı bazlı uzak erişim
@@ -160,7 +154,7 @@ internal sealed partial class RemoteDbAccessService(
                 .ToArray();
 
             var facts = await ReadFactsAsync(provider!, profile, userNames, cancellationToken);
-            var firewall = await ReadFirewallAsync(profile.Port, cancellationToken);
+            var firewall = await Firewall.ReadAsync(profile.Port, cancellationToken);
 
             return new DatabaseRemoteAccessEngineDto
             {
@@ -330,27 +324,8 @@ internal sealed partial class RemoteDbAccessService(
     /// Hiç kimsenin uzak erişimi yoksa kural KALDIRILIR. Böylece "son uzak kullanıcıyı kapattım
     /// ama port hâlâ açık" durumu oluşamaz.
     /// </remarks>
-    private async Task SyncFirewallAsync(string engineKey, int port, RemoteDbState state, CancellationToken cancellationToken)
-    {
-        var addresses = CollectFirewallAddresses(engineKey, state);
-        if (addresses.Count == 0)
-        {
-            await RemoveRuleAsync(port, cancellationToken);
-            return;
-        }
-
-        var script =
-            $"$ErrorActionPreference = 'Stop'; " +
-            $"Remove-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue | Out-Null; " +
-            $"New-NetFirewallRule -DisplayName '{RuleName(port)}' -Direction Inbound -Action Allow -Protocol TCP " +
-            $"-LocalPort {port} -RemoteAddress {string.Join(",", addresses)} -Profile Any | Out-Null";
-
-        var result = await ProcessRunner.RunPowerShellAsync(script, cancellationToken);
-        if (!result.Success)
-        {
-            throw new AppException("database.remote_firewall_failed", 500, 500, result.StandardError);
-        }
-    }
+    private Task SyncFirewallAsync(string engineKey, int port, RemoteDbState state, CancellationToken cancellationToken)
+        => Firewall.SyncAsync(port, CollectFirewallAddresses(engineKey, state), cancellationToken);
 
     internal static IReadOnlyList<string> CollectFirewallAddresses(string engineKey, RemoteDbState state)
     {
@@ -397,110 +372,101 @@ internal sealed partial class RemoteDbAccessService(
         return addresses;
     }
 
-    private static async Task RemoveRuleAsync(int port, CancellationToken cancellationToken)
-    {
-        // KAPATMA da açma kadar sıkı denetlenir. Kural silinemediğinde (grup ilkesiyle yönetilen
-        // firewall, başka profilde oluşmuş kural, yetki yok) panel "kapalı" yazarken veritabanı
-        // portu açık kalırdı. Kullanıcının kapalı sandığı bir port, açık bildiğinden tehlikelidir.
-        // Kural YOKSA hata değildir: kapatma isteği idempotent olmalı.
-        var script =
-            $"$ErrorActionPreference = 'Stop'; " +
-            $"$rule = Get-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue; " +
-            $"if ($rule) {{ Remove-NetFirewallRule -DisplayName '{RuleName(port)}' | Out-Null }}; " +
-            $"if (Get-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue) {{ throw 'kural silinemedi' }}";
-
-        var result = await ProcessRunner.RunPowerShellAsync(script, cancellationToken);
-        if (!result.Success)
-        {
-            throw new AppException("database.remote_firewall_failed", 500, 500, result.StandardError);
-        }
-    }
-
-    private static async Task<(bool Open, IReadOnlyList<string> Addresses, string WarningKey)> ReadFirewallAsync(
-        int port,
-        CancellationToken cancellationToken)
-    {
-        var script =
-            $"$rule = Get-NetFirewallRule -DisplayName '{RuleName(port)}' -ErrorAction SilentlyContinue | Select-Object -First 1; " +
-            $"if ($rule) {{ " +
-            $"$adres = (Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule).RemoteAddress; " +
-            $"[Console]::Out.WriteLine('ADAPANEL-KURAL=' + ($adres -join ';')) }} " +
-            $"else {{ [Console]::Out.WriteLine('ADAPANEL-KURAL-YOK') }}";
-
-        var result = await ProcessRunner.RunPowerShellAsync(script, cancellationToken);
-        var output = result.StandardOutput ?? string.Empty;
-
-        if (output.Contains("ADAPANEL-KURAL-YOK", StringComparison.Ordinal))
-        {
-            return (false, [], string.Empty);
-        }
-
-        var match = FirewallOutputPattern().Match(output);
-        if (!match.Success)
-        {
-            // BİLİNMİYOR ile KAPALI ayrı şeylerdir. PowerShell çalışmadıysa "kapalı" demek,
-            // kullanıcıya doğrulanmamış bir güvence vermek olurdu.
-            return (false, [], "database.remote_firewall_unknown");
-        }
-
-        var addresses = match.Groups[1].Value
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .ToArray();
-
-        return (true, addresses, string.Empty);
-    }
-
     // ---------------------------------------------------------------------------------------
     // Eski (sunucu geneli) uç — geriye uyum
     // ---------------------------------------------------------------------------------------
 
     /// <summary>
-    /// MariaDB portunun güvenlik duvarı durumunu döner (eski sözleşme).
+    /// MariaDB portunun güvenlik duvarı durumunu ve o durumun KAYNAĞINI döner.
     /// </summary>
     /// <remarks>
-    /// Artık panelin kaydını değil, GÜVENLİK DUVARINDAKİ gerçek kuralı raporlar. Eski hâli
-    /// dosyadaki bayrağı okuyordu; kural elle silinmişse panel "açık" demeye devam ederdi.
+    /// Güvenlik duvarındaki GERÇEK kuralı raporlar (dosyadaki bayrağı değil) ve kuralın hangi
+    /// veritabanı kullanıcılarından geldiğini listeler: adres kaynağı kullanıcı kayıtlarıdır, bu uç
+    /// ona adres YAZMAZ.
     /// </remarks>
     public async Task<RemoteDbAccessDto> GetAsync(CancellationToken cancellationToken = default)
     {
         var preferences = await preferencesService.GetAsync(cancellationToken);
-        var firewall = await ReadFirewallAsync(LegacyMariaDbPort, cancellationToken);
+        var firewall = await Firewall.ReadAsync(LegacyMariaDbPort, cancellationToken);
+        var state = await ReadStateAsync(cancellationToken);
 
         return new RemoteDbAccessDto
         {
             Enabled = firewall.Open,
-            AllowedIp = string.Join(", ", firewall.Addresses.Where(item => !item.Equals("Any", StringComparison.OrdinalIgnoreCase))),
+            AllowedIp = string.Join(", ", firewall.Addresses.Where(item => !IsAny(item))),
+            FirewallAddresses = firewall.Addresses,
+            AnywhereOpen = firewall.Addresses.Any(IsAny),
+            WarningKey = firewall.WarningKey,
+            Sources = BuildSources("mariadb", state),
             ServerHost = preferences.ServerAddress,
             Port = LegacyMariaDbPort
         };
     }
 
     /// <summary>
-    /// MariaDB portunu açar/kapatır (eski sözleşme), ama artık kullanıcı ayarlarına BAĞLI.
+    /// MariaDB portunu açar/kapatır, ama açılacak adresler KULLANICI kayıtlarından gelir.
     /// </summary>
     /// <remarks>
-    /// Eskiden bu uç, hiçbir veritabanı kullanıcısının uzak erişimi olmasa bile portu açabiliyordu —
-    /// yani asıl açığın kendisiydi. Artık açılacak adresler kullanıcı listelerinin birleşiminden
-    /// gelir; kimsenin uzak erişimi yoksa açacak bir şey yoktur ve istek reddedilir. Kapatma her
-    /// zaman çalışır (güvenli yön hiçbir koşulda engellenmez).
+    /// <para>
+    /// Eskiden bu uç hiçbir veritabanı kullanıcısının uzak erişimi olmasa bile portu açabiliyordu;
+    /// sonra kullanıcı listelerine bağlandı ama istekteki IP kutusu hâlâ okunmadan kabul ediliyordu:
+    /// ekran "yalnız senin IP'n" derken kural kullanıcı kayıtlarına göre açılıyordu. Artık dolu bir
+    /// <c>AllowedIp</c> sessizce yok sayılmaz, anlaşılır hatayla reddedilir.
+    /// </para>
+    /// <para>
+    /// Kapatma HER koşulda çalışır: eski bir istemci kapatırken dolu IP gönderse de, mutasyon
+    /// kilidi beklemeden ve kayıtlara bakmadan kural kaldırılır (güvenli yön asla engellenmez).
+    /// Kayıtlarda bir kullanıcı "her yer" ise etkinleştirme ayrıca onay ister.
+    /// </para>
     /// </remarks>
     public async Task<RemoteDbAccessDto> SetAsync(UpdateRemoteDbAccessRequest request, CancellationToken cancellationToken = default)
     {
-        using var mutation = await DatabaseLifecycle.EnterEngineAsync("mariadb", cancellationToken);
         if (!request.Enabled)
         {
-            await RemoveRuleAsync(LegacyMariaDbPort, cancellationToken);
+            await Firewall.RemoveAsync(LegacyMariaDbPort, cancellationToken);
             return await GetAsync(cancellationToken);
         }
 
+        if (!string.IsNullOrWhiteSpace(request.AllowedIp))
+        {
+            throw new AppException("database.remote_allowed_ip_unsupported", 400, 400);
+        }
+
+        using var mutation = await DatabaseLifecycle.EnterEngineAsync("mariadb", cancellationToken);
         var state = await ReadStateAsync(cancellationToken);
-        if (CollectFirewallAddresses("mariadb", state).Count == 0)
+        var addresses = CollectFirewallAddresses("mariadb", state);
+        if (addresses.Count == 0)
         {
             throw new AppException("database.remote_no_user_access", 409, 409);
         }
 
+        if (addresses.Any(IsAny) && !request.ConfirmAnywhere)
+        {
+            throw new AppException("database.remote_anywhere_not_confirmed", 400, 400);
+        }
+
         await SyncFirewallAsync("mariadb", LegacyMariaDbPort, state, cancellationToken);
         return await GetAsync(cancellationToken);
+    }
+
+    private static bool IsAny(string address) =>
+        address.Equals("Any", StringComparison.OrdinalIgnoreCase) || address is "0.0.0.0/0" or "::/0" or "%";
+
+    /// <summary>Kuralın kaynağı: uzak erişimi açık olan kullanıcılar ve kayıtlı adresleri (kapalılar listelenmez).</summary>
+    internal static IReadOnlyList<RemoteDbAccessSourceDto> BuildSources(string engineKey, RemoteDbState state)
+    {
+        var prefix = DatabaseAccountIdentity.FamilyKey(engineKey, string.Empty);
+        return [.. state.Users
+            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(pair.Value.Mode, "closed", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .Select(pair => new RemoteDbAccessSourceDto
+            {
+                Engine = engineKey,
+                UserName = pair.Key[prefix.Length..],
+                Mode = pair.Value.Origins.Any(origin => IsAny(origin)) ? "anywhere" : pair.Value.Mode,
+                Origins = pair.Value.Origins
+            })];
     }
 
     // ---------------------------------------------------------------------------------------
@@ -568,7 +534,4 @@ internal sealed partial class RemoteDbAccessService(
 
         public List<string> Origins { get; set; } = [];
     }
-
-    [GeneratedRegex(@"ADAPANEL-KURAL=(.*)", RegexOptions.Compiled)]
-    private static partial Regex FirewallOutputPattern();
 }

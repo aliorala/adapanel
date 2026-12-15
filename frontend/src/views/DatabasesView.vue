@@ -71,7 +71,7 @@
     <WebDbView v-else-if="activeModule === 'webdb'" />
     <CacheView v-else-if="activeModule === 'cache'" />
     <DbTransferView v-else-if="activeModule === 'transfer'" />
-    <DbToolSettingsView v-else-if="activeModule === 'settings'" />
+    <DbToolSettingsView v-else-if="activeModule === 'settings'" @open-user="openUserRemote" />
 
     <template v-else>
       <div class="module-toolbar engine-toolbar">
@@ -1318,6 +1318,13 @@ function selectEngine(engine: string) {
   showDatabaseForm.value = false;
   showUserForm.value = false;
   databasesStore.selectEngine(engine);
+}
+
+// Uzak erişim özetinden bir kullanıcının ayarına git: Veritabanları > Uzak erişim bölümü.
+function openUserRemote(payload: { engine: string; userName: string }) {
+  activeModule.value = "databases";
+  selectEngine(payload.engine);
+  openSection("remote");
 }
 
 function openSection(section: WorkspaceSection) {

@@ -137,10 +137,24 @@ export async function openPhpMyAdmin(engine: string, databaseName?: string) {
   return response.data.data;
 }
 
-// profesyonel panel benzeri uzak erişim: 3306'yı yalnız belirtilen IP'ye aç/kapat (masaüstü DB istemcileri için).
+// Sunucu geneli uzak erişim: 3306'nın GERÇEKTE hangi adreslere açık olduğu ve bu adreslerin hangi
+// veritabanı kullanıcı kayıtlarından geldiği. Adres bu ekrandan yazılmaz; kaynak kullanıcı kayıtlarıdır.
+export type RemoteDbAccessSource = {
+  engine: string;
+  userName: string;
+  mode: "allowlist" | "anywhere";
+  origins: string[];
+};
+
 export type RemoteDbAccess = {
   enabled: boolean;
+  // Eski sürüm uyumu: kuralın gerçek adreslerinden "Any" dışındakiler. Yazılamaz.
   allowedIp: string;
+  firewallAddresses: string[];
+  anywhereOpen: boolean;
+  // i18n anahtarı; boş = sorun yok (dolu = kural durumu doğrulanamadı).
+  warningKey: string;
+  sources: RemoteDbAccessSource[];
   serverHost: string;
   port: number;
 };
@@ -150,8 +164,9 @@ export async function getRemoteDbAccess() {
   return response.data.data;
 }
 
-export async function setRemoteDbAccess(enabled: boolean, allowedIp: string) {
-  const response = await apiClient.put<ApiEnvelope<RemoteDbAccess>>("/db/remote-access", { enabled, allowedIp });
+// confirmAnywhere: kayıtlarda "her yer" varken etkinleştirme için ek onay.
+export async function setRemoteDbAccess(enabled: boolean, confirmAnywhere = false) {
+  const response = await apiClient.put<ApiEnvelope<RemoteDbAccess>>("/db/remote-access", { enabled, confirmAnywhere });
   return response.data.data;
 }
 

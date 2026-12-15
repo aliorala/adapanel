@@ -164,6 +164,7 @@
   "database.dump_tool_missing": "Veritabanı dump aracı kurulum dizininde bulunamadı.",
   "database.dump_failed": "Veritabanı SQL yedeği oluşturulamadı.",
   "database.restore_failed": "Veritabanı SQL yedeği geri yüklenemedi.",
+  "database.remote_allowed_ip_unsupported": "Bu ekrandan IP yazılamaz: port, veritabanı kullanıcılarının kendi uzak erişim kayıtlarındaki adreslere açılır. Adresi kullanıcının ayarından değiştirin, sonra uzak erişimi açın.",
   "database.restore_not_started": "SQL aktarımı başlayamadı: veritabanı sunucusuna bağlanılamadı ya da giriş reddedildi. Hiçbir SQL çalışmadı ve veritabanı kilitlenmedi; ayarı düzeltip yeniden deneyebilirsiniz.",
   "database.restore_lock_not_confirmed": "Kilidi kaldırmak için veritabanını incelediğinizi onaylamanız gerekir.",
   "database.restore_lock_not_found": "Bu kilit kaydı bulunamadı; başka biri kaldırmış olabilir.",
