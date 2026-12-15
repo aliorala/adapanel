@@ -26,6 +26,7 @@ public sealed class BackupRestoreHealthTests
         Assert.Equal(onceDurum, BackupReplacementPolicy.ArchiveStatus(sonuc));
         Assert.Equal(onceTam, BackupReplacementPolicy.HasCompleteContent(sonuc));
         // Ikinci geri yukleme arsiv durumunu "restored" ile EZMEZ.
+        await Task.Delay(1500, alan.Iptal);
         var ikinci = await servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal);
         Assert.Equal(onceDurum, ikinci.StatusBeforeRestore);
     }
