@@ -159,4 +159,94 @@ public sealed class H1WebConfigPreservationTests : IDisposable
         await Assert.ThrowsAsync<AppException>(() => service.UpdateAsync("site.test", AsRequest(shown)));
         Assert.Equal(before, File.ReadAllBytes(Config));
     }
+
+    private const string IpAllowList = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <configuration><system.webServer><security>
+          <ipSecurity allowUnlisted="false"><add ipAddress="10.0.0.0" subnetMask="255.0.0.0" allowed="true" /><add ipAddress="1.2.3.4" allowed="false" /></ipSecurity>
+        </security></system.webServer></configuration>
+        """;
+
+    [Fact]
+    public async Task Ip_izin_listesi_kipi_ve_elle_yazilan_izin_girdileri_korunur()
+    {
+        File.WriteAllText(Config, IpAllowList);
+        var service = Service();
+        var shown = await service.GetAsync("site.test");
+        Assert.True(shown.IpAllowListMode);
+        Assert.Contains("10.0.0.0", shown.AllowedIpAddresses);
+        var request = AsRequest(shown);
+        request.DeniedIpAddresses = ["1.2.3.4", "5.6.7.8"];
+        await service.UpdateAsync("site.test", request);
+        var ip = XDocument.Load(Config).Descendants("ipSecurity").Single();
+        Assert.Equal("false", (string?)ip.Attribute("allowUnlisted"));
+        Assert.Contains(ip.Elements("add"), e => (string?)e.Attribute("ipAddress") == "10.0.0.0" && (string?)e.Attribute("subnetMask") == "255.0.0.0" && (string?)e.Attribute("allowed") == "true");
+        Assert.Contains(ip.Elements("add"), e => (string?)e.Attribute("ipAddress") == "5.6.7.8" && (string?)e.Attribute("allowed") == "false");
+
+        request.DeniedIpAddresses = ["5.6.7.8"];
+        await service.UpdateAsync("site.test", request);
+        ip = XDocument.Load(Config).Descendants("ipSecurity").Single();
+        Assert.DoesNotContain(ip.Elements("add"), e => (string?)e.Attribute("ipAddress") == "1.2.3.4");
+        Assert.Contains(ip.Elements("add"), e => (string?)e.Attribute("ipAddress") == "10.0.0.0");
+    }
+
+    [Fact]
+    public async Task Hata_sayfasi_degisince_File_ve_Redirect_turu_error_dugumleri_korunur()
+    {
+        File.WriteAllText(Path.Combine(SiteRoot, "403.php"), "x");
+        File.WriteAllText(Config, "<configuration><system.webServer><httpErrors><error statusCode=\"500\" path=\"C:\\err\\500.htm\" responseMode=\"File\" /><error statusCode=\"404\" path=\"/404.php\" responseMode=\"ExecuteURL\" /></httpErrors></system.webServer></configuration>");
+        var service = Service();
+        var request = AsRequest(await service.GetAsync("site.test"));
+        request.CustomErrorPages = [.. request.CustomErrorPages, new SiteErrorPageDto { StatusCode = 403, Path = "/403.php" }];
+        await service.UpdateAsync("site.test", request);
+        var errors = XDocument.Load(Config).Descendants("error").ToArray();
+        Assert.Contains(errors, e => (string?)e.Attribute("responseMode") == "File" && (string?)e.Attribute("statusCode") == "500");
+        Assert.Contains(errors, e => (string?)e.Attribute("statusCode") == "403");
+    }
+
+    [Fact]
+    public async Task Elle_yazilmis_sinir_disi_deger_dokunulmayan_grupta_kaydi_durdurmaz()
+    {
+        File.WriteAllText(Config, "<configuration><system.webServer><security><requestFiltering><requestLimits maxAllowedContentLength=\"500000\" /></requestFiltering></security></system.webServer></configuration>");
+        var service = Service();
+        var request = AsRequest(await service.GetAsync("site.test"));
+        Assert.Equal(500000, request.MaximumUploadBytes);
+        request.DirectoryBrowsingEnabled = true;
+        await service.UpdateAsync("site.test", request);
+        Assert.Equal("500000", (string?)XDocument.Load(Config).Descendants("requestLimits").Single().Attribute("maxAllowedContentLength"));
+        request.MaximumUploadBytes = 100; // değiştirilen sınır dışı değer yine reddedilir
+        await Assert.ThrowsAsync<AppException>(() => service.UpdateAsync("site.test", request));
+    }
+
+    [Fact]
+    public async Task Ekran_acikken_dosya_baska_yerden_degistiyse_kayit_409_ile_durur()
+    {
+        File.WriteAllText(Config, Realistic);
+        var service = Service();
+        var shown = await service.GetAsync("site.test");
+        File.WriteAllText(Config, Realistic.Replace("home.php", "baska.php"));
+        var request = AsRequest(shown);
+        request.ExpectedWebConfigVersion = shown.WebConfigVersion;
+        request.DirectoryBrowsingEnabled = true;
+        var error = await Assert.ThrowsAsync<AppException>(() => service.UpdateAsync("site.test", request));
+        Assert.Equal(409, error.HttpStatusCode);
+        Assert.Contains("baska.php", File.ReadAllText(Config));
+    }
+
+    [Fact]
+    public async Task Yedek_ilk_ozgun_ve_son_olarak_iki_dosyadir()
+    {
+        File.WriteAllText(Config, Realistic);
+        var service = Service();
+        var request = AsRequest(await service.GetAsync("site.test"));
+        request.DirectoryBrowsingEnabled = true;
+        await service.UpdateAsync("site.test", request);
+        var afterFirst = File.ReadAllText(Config);
+        request.DirectoryBrowsingEnabled = false;
+        await service.UpdateAsync("site.test", request);
+        var orig = Assert.Single(Directory.GetFiles(Path.Combine(root, "data"), "*.bak.orig", SearchOption.AllDirectories));
+        var last = Assert.Single(Directory.GetFiles(Path.Combine(root, "data"), "*.web.config.bak", SearchOption.AllDirectories));
+        Assert.Equal(Realistic, File.ReadAllText(orig));
+        Assert.Equal(afterFirst, File.ReadAllText(last));
+    }
 }

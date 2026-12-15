@@ -588,6 +588,7 @@ const busy = ref(false);
 // "her şey kapalı" sanıp yanlış karar veriyordu. Bu bayrak, "henüz bilmiyorum" ile "kapalı" arasındaki
 // farkı ekranda görünür kılar.
 const settingsLoaded = ref(false);
+const webConfigVersion = ref<string | null>(null);
 let workspaceVersion = 0;
 let disposed = false;
 onBeforeUnmount(() => { disposed = true; workspaceVersion++; });
@@ -787,6 +788,10 @@ async function load(siteChanged = false) {
     if (isAdmin.value) await loadGitFor(context);
     if (!context.current()) return;
     settingsLoaded.value = true;
+    webConfigVersion.value = settings.webConfigVersion ?? null;
+    if (settings.ipAllowListMode) {
+      showNotice(t("panel.hosting.ipAllowListMode", { list: (settings.allowedIpAddresses ?? []).join(", ") || "-" }), true);
+    }
     if (settings.webConfigReadFailed) {
       showNotice(`${t("panel.hosting.webConfigUnreadable")}${settings.webConfigReadDetail ? ` (${settings.webConfigReadDetail})` : ""}`, true);
     }
@@ -805,8 +810,10 @@ async function save() {
       allowedReferrerHosts: splitLines(allowedReferrers.value),
       protectedExtensions: protectedExtensions.value.split(",").map(item => item.trim()).filter(Boolean),
       customErrorPages: parseErrorPages(),
-      mimeTypes: parseMimeTypes()
+      mimeTypes: parseMimeTypes(),
+      expectedWebConfigVersion: webConfigVersion.value
     }), saved => {
+    webConfigVersion.value = saved.webConfigVersion ?? null;
     // Sunucu normalleştirilmiş hâli döner ("woff2" -> ".woff2", sıralı liste). Ekran onunla
     // tazelenir ki kullanıcı SUNUCUDA DURANI görsün, yazdığını değil.
     errorPagesText.value = saved.customErrorPages.map((page) => `${page.statusCode} ${page.path}`).join("\n");

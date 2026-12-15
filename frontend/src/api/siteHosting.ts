@@ -38,6 +38,10 @@ export type SiteHostingSettings = {
   hstsIncludeSubDomains: boolean;
   hstsPreload: boolean;
   webConfigReadFailed?: boolean;
+  ipAllowListMode?: boolean;
+  allowedIpAddresses?: string[];
+  webConfigVersion?: string;
+  expectedWebConfigVersion?: string | null;
   webConfigReadDetail?: string;
   // web.config DISKE indi mi ve IIS onu okuyabildi mi? UC DEGERLI olcum.
   webConfigWrite?: {

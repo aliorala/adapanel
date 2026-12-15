@@ -147,4 +147,17 @@ public sealed class H1WordPressAutoUpdateTests : IDisposable
             : Ok("[{\"name\":\"a\",\"auto_update\":\"on\"}]")).GetWordPressAutoUpdatesAsync("site.test");
         Assert.True(all.AllEnabled);
     }
+
+    [Fact]
+    public async Task Hic_eklenti_ya_da_tema_yoksa_kismen_denmez()
+    {
+        var result = await Service(args => args.StartsWith("config", StringComparison.Ordinal) ? Ok()
+            : Fail("Error: No plugins found.")).SetWordPressAutoUpdatesAsync("site.test", true);
+        Assert.True(result.Steps[1].Succeeded); // eklentiler: yapılacak iş yok
+        Assert.False(result.Steps[2].Succeeded); // temalar: asıl hata (mesaj "No themes" demiyor)
+        var allEmpty = await Service(args => args.StartsWith("config", StringComparison.Ordinal) ? Ok()
+            : Fail(args.StartsWith("plugin") ? "No plugins found." : "No themes found.")).SetWordPressAutoUpdatesAsync("site.test", true);
+        Assert.True(allEmpty.Succeeded);
+        Assert.False(allEmpty.PartiallyApplied);
+    }
 }
