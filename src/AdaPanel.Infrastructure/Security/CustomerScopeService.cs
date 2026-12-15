@@ -519,6 +519,9 @@ public sealed class CustomerScopeService(
 
         /// <summary>Disk tavanı aşımı tespiti (yalnız bildirim); yok = null.</summary>
         public DiskOverageState? DiskOverage { get; set; }
+
+        /// <summary>Trafik ölçülemedi bildirimi (kota tanımlı, günlük okunamadı); yok = null.</summary>
+        public TrafficUnmeasuredState? TrafficUnmeasured { get; set; }
     }
 
     public async Task SetOwnerAsync(Guid userId, Guid? ownerId, CancellationToken cancellationToken = default)
@@ -824,19 +827,24 @@ public sealed class CustomerScopeService(
         => DuzenleAsync(userId, entry => entry.DiskOverage = overage, cancellationToken);
 
     /// <inheritdoc />
+    public Task SetTrafficUnmeasuredAsync(Guid userId, TrafficUnmeasuredState? state, CancellationToken cancellationToken = default)
+        => DuzenleAsync(userId, entry => entry.TrafficUnmeasured = state, cancellationToken);
+
+    /// <inheritdoc />
     public async Task<IReadOnlyCollection<SubscriptionAttentionState>> GetAttentionStatesAsync(CancellationToken cancellationToken = default)
     {
         var state = await LoadAsync(cancellationToken);
         return state
             .Where(item => Guid.TryParseExact(item.Key, "N", out _) &&
-                (item.Value.DiskOverage is not null ||
+                (item.Value.DiskOverage is not null || item.Value.TrafficUnmeasured is not null ||
                  item.Value.Suspension is { PendingClose.Count: > 0 } or { PendingRestore.Count: > 0 } or { Unsupported.Count: > 0 }))
             .Select(item => new SubscriptionAttentionState(
                 Guid.ParseExact(item.Key, "N"),
                 item.Value.Suspension?.PendingClose.ToArray() ?? [],
                 item.Value.Suspension?.PendingRestore.ToArray() ?? [],
                 item.Value.Suspension?.Unsupported.ToArray() ?? [],
-                item.Value.DiskOverage))
+                item.Value.DiskOverage,
+                item.Value.TrafficUnmeasured))
             .ToArray();
     }
 

@@ -643,6 +643,13 @@
           <label class="stacked-field">
             <span class="field-label">{{ t("panel.security.allowedIps") }}</span>
             <textarea v-model="securityForm.allowedIpAddressesText" rows="4" :placeholder="t('panel.security.allowedIpsPlaceholder')"></textarea>
+            <span v-if="callerIpAddress" class="meta" data-testid="security-caller-ip">
+              {{ t("panel.security.callerIp", { ip: callerIpAddress }) }}
+              <button v-if="!callerIpListed" type="button" class="compact" data-testid="security-add-caller-ip" @click="addCallerIpToList">{{ t("panel.security.addCallerIp") }}</button>
+            </span>
+            <span v-if="authStore.securitySettings?.storedListCorrupt" class="notice error" role="alert" data-testid="security-list-corrupt">{{ t("panel.security.storedListCorrupt") }}</span>
+            <span class="meta">{{ t("panel.security.callerIpWarning") }}</span>
+            <span v-if="hasLoopbackEntry" class="notice error" role="alert" data-testid="security-loopback-warning">{{ t("panel.security.loopbackWarning") }}</span>
           </label>
         </div>
         <div class="row-actions">
@@ -1560,6 +1567,9 @@ async function loadDashboardData() {
   }
 
   if (!current()) return false;
+  // Zamanlayıcı YALNIZ oturum hâlâ geçerliyse başlar: çıkış sırasında biten bir yükleme onu yeniden başlatmasın.
+  // Askı kalkınca/gelince ekran sayfa yenilenmeden yetişsin (60 sn + sekme odağı).
+  if (customer || reseller) subscriptionStore.startAutoRefresh();
 
   // Each count is measured independently. A failed server overview must not turn
   // readable tenant data into zero, or prevent those scoped requests from running.
@@ -1858,6 +1868,22 @@ async function loadPanelUpdate() {
     panelUpdate.value = null;
     panelUpdateLoad.capture(error);
   }
+}
+
+const callerIpAddress = computed(() => authStore.securitySettings?.callerIpAddress ?? "");
+const callerIpListed = computed(() => {
+  const entries = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
+  return entries.length === 0 || entries.includes(callerIpAddress.value);
+});
+
+const hasLoopbackEntry = computed(() => securityForm.allowedIpAddressesText.split(/[\n,]/g)
+  .map((item) => item.trim().toLowerCase())
+  .some((item) => item === "127.0.0.1" || item === "::1" || item === "localhost"));
+
+function addCallerIpToList() {
+  if (!callerIpAddress.value || callerIpListed.value) return;
+  const current = securityForm.allowedIpAddressesText.trim();
+  securityForm.allowedIpAddressesText = current ? `${current}\n${callerIpAddress.value}` : callerIpAddress.value;
 }
 
 async function saveSecuritySettings() {

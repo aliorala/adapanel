@@ -316,7 +316,29 @@ public sealed class MailController(
             $"Mailbox created with {request.MaxSizeMB} MB quota.",
             await AdresSahibiAsync(request.Address, request.Domain, cancellationToken));
 
-        return Ok(ApiResponse<MailWorkspaceDto>.Ok(workspace, "mail.account_created"));
+        // postmaster@alan: DMARC/TLS-RPT raporlarının gittiği adres. Alan adının İLK kutusunda, kutu/
+        // yönlendirme/liste yoksa yeni kutuya yönlendirme açılır. Başarısızlık kutu açmayı BOZMAZ ama
+        // uyarı koduyla ayrıca bildirilir ("tam oldu" denmez). Yönlendirme kota harcamaz (kutu değil).
+        var postmaster = await MailPostmaster.EnsureAfterAccountCreatedAsync(
+            workspace,
+            request.Domain,
+            NormalizeAddress(request.Address, request.Domain),
+            mailService.CreateAliasAsync,
+            cancellationToken);
+        workspace = postmaster.Workspace;
+        if (postmaster.AliasCreated)
+        {
+            await auditService.AuditAsync(
+                HttpContext,
+                "mail.alias.created",
+                $"{MailPostmaster.LocalPart}@{request.Domain.Trim().ToLowerInvariant()}",
+                $"Automatic postmaster alias (first mailbox) forwards to '{postmaster.AliasTarget}'.",
+                await AdresSahibiAsync(request.Address, request.Domain, cancellationToken));
+        }
+
+        return Ok(ApiResponse<MailWorkspaceDto>.Ok(
+            workspace,
+            workspace.Warnings.Count > 0 ? "mail.account.created_with_warnings" : "mail.account_created"));
     }
 
     [HttpDelete("accounts/{address}")]
@@ -851,6 +873,20 @@ public sealed class MailController(
     {
         await CustomerAccess.EnsureMailDomainAsync(customerScopes, User, domain, cancellationToken);
         var result = await mailService.GetDiagnosticsAsync(domain, cancellationToken);
+
+        // postmaster@alan denetimi: DNS'e yazdığımız rua adresi gerçekten posta alıyor mu. Çalışma alanı
+        // okunamazsa denetim "unknown" olur ("yok" ya da "var" demeyiz); teşhisin kendisi düşmez.
+        MailDiagnosticCheckDto postmasterCheck;
+        try
+        {
+            postmasterCheck = MailPostmaster.BuildCheck(await mailService.GetWorkspaceAsync(domain, cancellationToken), domain);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            postmasterCheck = new MailDiagnosticCheckDto { Key = "postmaster", Status = "unknown", Expected = $"{MailPostmaster.LocalPart}@{domain.Trim().ToLowerInvariant()}" };
+        }
+
+        result.Checks = result.Checks.Where(check => check.Key != "postmaster").Append(postmasterCheck).ToArray();
         return Ok(ApiResponse<MailDiagnosticsDto>.Ok(result));
     }
 

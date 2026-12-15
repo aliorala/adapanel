@@ -377,6 +377,8 @@
             </div>
 
             <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+            <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="isAdmin"
+              @notify="showNotice" @repaired="loadStats" />
             <p v-if="stats && !stats.hasData" class="empty-state">{{ t("panel.hosting.statsEmpty") }}</p>
 
             <template v-if="stats && stats.hasData">
@@ -391,7 +393,7 @@
                 </div>
                 <div class="summary-item">
                   <span>{{ t("panel.hosting.statsBandwidth") }}</span>
-                  <strong>{{ formatBytes(stats.totalBytes) }}</strong>
+                  <strong>{{ stats.bytesFieldMissing ? t("panel.subscription.notMeasured") : formatBytes(stats.totalBytes) }}</strong>
                 </div>
                 <div class="summary-item">
                   <span>2xx / 3xx / 4xx / 5xx</span>
@@ -558,6 +560,7 @@ import { getQuota, removeQuota, setQuota, type SiteDiskQuota, installFsrm } from
 import { configureGitDeployment, deployGit, getGitDeployment, type GitDeployment } from "../api/git";
 import { getSiteStatistics, type WebStatistics } from "../api/statistics";
 import { extractApiDetails, extractApiMessage, useAuthStore } from "../stores/auth";
+import TrafficLogFieldNotice from "../components/TrafficLogFieldNotice.vue";
 import { useSitesStore } from "../stores/sites";
 import { updateDocumentRoot, enableFrameworkRewrite, repairSitePermissions } from "../api/sites";
 import { useSubscriptionGate } from "../composables/useSubscriptionGate";

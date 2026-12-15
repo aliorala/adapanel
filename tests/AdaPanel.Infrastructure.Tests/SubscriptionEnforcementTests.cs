@@ -7,8 +7,10 @@ using AdaPanel.Data.Persistence;
 using AdaPanel.Infrastructure.Subscriptions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
+using UsageTrafficCache = AdaPanel.Infrastructure.Subscriptions.SubscriptionEnforcementService.UsageTrafficCache;
 
 namespace AdaPanel.Infrastructure.Tests;
 
@@ -184,6 +186,348 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         Assert.Equal(string.Empty, kullanim.DiskUsageTruncatedReasonKey);
     }
 
+    // --- Madde 15: ölçülemeyen trafik ---
+
+    private SubscriptionEnforcementService TrafikServisi(SahteAbonelik kapsam, SiteTrafficDto trafik, SahteSiteKontrol? siteler = null)
+        => new(
+            kapsam,
+            new SahteTrafikIstatistik(trafik),
+            siteler ?? new SahteSiteKontrol(),
+            new RecordingAuditService(),
+            dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+    [Fact]
+    public async Task Eksik_olcumde_ALT_SINIR_kotayi_asiyorsa_kota_UYGULANIR()
+    {
+        // Okunabilen kısım zaten 3 GB; okunamayan kısım bunu azaltamaz.
+        var kapsam = new SahteAbonelik(trafikGb: 2);
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 3L * 1024 * 1024 * 1024, Measured = false, Reasons = ["file_unreadable"] });
+
+        var degisim = Assert.Single(await servis.EnforceAllAsync());
+        Assert.Equal("suspended", degisim.Action);
+        Assert.Equal("traffic", degisim.Reason);
+        Assert.True(kapsam.Askida);
+    }
+
+    [Fact]
+    public async Task Eksik_olcumde_alt_sinir_asmiyorsa_ASKIYA_ALINMAZ_ama_yonetici_uyarisi_konur()
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 2);
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 1024, Measured = false, Reasons = ["bytes_field_missing"] });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.False(kapsam.Askida);
+        // "aşılmadı" denmez: ölçülemedi bayrağı yazılır, sebebiyle.
+        Assert.NotNull(kapsam.OlculemediBayragi);
+        Assert.Equal("bytes_field_missing", kapsam.OlculemediBayragi!.Reasons);
+        Assert.Equal(1024, kapsam.OlculemediBayragi.LowerBoundBytes);
+    }
+
+    [Fact]
+    public async Task Olcum_duzelince_ölculemedi_bayragi_KALDIRILIR()
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 2)
+        {
+            OlculemediBayragi = new TrafficUnmeasuredState { DetectedAtUtc = DateTime.UtcNow, Reasons = "bytes_field_missing" }
+        };
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 1024, Measured = true });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.Null(kapsam.OlculemediBayragi);
+    }
+
+    [Fact]
+    public async Task Eksik_olcumde_trafikten_askiya_alinmis_abonelik_GERI_ACILMAZ()
+    {
+        // Okunamayan kısım yüzünden "kota altına indi" sonucu çıkarılamaz.
+        var kapsam = new SahteAbonelik(trafikGb: 2) { Askida = true, Sebep = "traffic" };
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 10, Measured = false, Reasons = ["file_unreadable"] });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.True(kapsam.Askida);
+    }
+
+    [Fact]
+    public async Task Kullanim_ekrani_trafik_olcumunu_KISA_ONBELLEKTEN_okur_gunluk_her_acilista_okunmaz()
+    {
+        UsageTrafficCache.Clear();
+        var sayac = new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true });
+        var servis = new SubscriptionEnforcementService(
+            new SahteAbonelik(trafikGb: 2), sayac, new SahteSiteKontrol(), new RecordingAuditService(), dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+        await Task.WhenAll(servis.GetUsageAsync(Musteri), servis.GetUsageAsync(Musteri), servis.GetUsageAsync(Musteri));
+        await servis.GetUsageAsync(Musteri);
+
+        Assert.Equal(1, sayac.Cagri);
+    }
+
+    // --- ÜRETİM YOLU: gerçek ServiceCollection, Scoped ömürler, ValidateScopes açık ---
+
+    private sealed class OmurIzleyici
+    {
+        public int Okuma;
+        public readonly TaskCompletionSource Kapi = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Basladi = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly List<KapsamBagimliligi> Bagimliliklar = [];
+    }
+
+    /// <summary>İstek kapsamına bağlı Scoped bağımlılık (DbContext gibi): kapsam kapanınca kullanılamaz.</summary>
+    private sealed class KapsamBagimliligi(OmurIzleyici izleyici) : IDisposable
+    {
+        public bool Kapandi { get; private set; }
+        public void Kullan() => ObjectDisposedException.ThrowIf(Kapandi, this);
+        public void Dispose() => Kapandi = true;
+        public void Kaydet() { lock (izleyici.Bagimliliklar) izleyici.Bagimliliklar.Add(this); }
+    }
+
+    private sealed class OmurluIstatistik(KapsamBagimliligi bagimlilik, OmurIzleyici izleyici) : IWebStatisticsService
+    {
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+        {
+            bagimlilik.Kaydet();
+            Interlocked.Increment(ref izleyici.Okuma);
+            izleyici.Basladi.TrySetResult();
+            await izleyici.Kapi.Task.WaitAsync(cancellationToken);
+            bagimlilik.Kullan(); // kapsamı kapanmış bağımlılığa dokunulursa ObjectDisposedException
+            return new SiteTrafficDto { Bytes = 5, Measured = true };
+        }
+    }
+
+    private ServiceProvider UretimBenzeriKaynak(OmurIzleyici izleyici)
+    {
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        services.AddSingleton(izleyici);
+        services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(NullLoggerFactory.Instance);
+        services.AddSingleton(typeof(Microsoft.Extensions.Logging.ILogger<>), typeof(NullLogger<>));
+        // ServiceCollectionExtensions.cs ile AYNI ömürler: hepsi Scoped.
+        services.AddScoped(_ => new AdaPanelDbContext(new DbContextOptionsBuilder<AdaPanelDbContext>().UseSqlite(baglanti).Options));
+        services.AddScoped<ICustomerScopeService>(_ => new SahteAbonelik(trafikGb: 2));
+        services.AddScoped<IIisSiteService, SahteSiteKontrol>();
+        services.AddScoped<IAuditService, RecordingAuditService>();
+        services.AddScoped<KapsamBagimliligi>();
+        services.AddScoped<IWebStatisticsService, OmurluIstatistik>();
+        services.AddScoped<ISubscriptionEnforcementService, SubscriptionEnforcementService>();
+        return services.BuildServiceProvider(new Microsoft.Extensions.DependencyInjection.ServiceProviderOptions
+        {
+            ValidateScopes = true,
+            ValidateOnBuild = true
+        });
+    }
+
+    [Fact]
+    public async Task Uretim_yolu_iki_AYRI_istek_kapsami_tek_okuma_yapar_olcum_kapsami_kapanir()
+    {
+        UsageTrafficCache.Clear();
+        var izleyici = new OmurIzleyici();
+        izleyici.Kapi.SetResult();
+        await using var kaynak = UretimBenzeriKaynak(izleyici);
+
+        await using (var birinci = kaynak.CreateAsyncScope())
+            await birinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+        await using (var ikinci = kaynak.CreateAsyncScope())
+            await ikinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+
+        Assert.Equal(1, izleyici.Okuma);
+        // Ölçüm KENDİ kapsamında koştu ve iş bitince o kapsam kapandı (istek kapsamı olsaydı sızardı/ayrı olurdu).
+        var olcum = Assert.Single(izleyici.Bagimliliklar);
+        Assert.True(olcum.Kapandi);
+    }
+
+    [Fact]
+    public async Task Uretim_yolu_ilk_kapsam_olcum_surerken_kapanirsa_ikinci_istek_sonucu_alir_ObjectDisposed_yok()
+    {
+        UsageTrafficCache.Clear();
+        var izleyici = new OmurIzleyici();
+        await using var kaynak = UretimBenzeriKaynak(izleyici);
+
+        using var ilkIptal = new CancellationTokenSource();
+        var birinci = kaynak.CreateAsyncScope();
+        var ilkCagri = birinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>()
+            .GetUsageAsync(Musteri, ilkIptal.Token);
+        await izleyici.Basladi.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var ikinci = kaynak.CreateAsyncScope();
+        var ikinciCagri = ikinci.ServiceProvider.GetRequiredService<ISubscriptionEnforcementService>().GetUsageAsync(Musteri);
+
+        // İlk istek kopar ve KAPSAMI kapanır; ölçüm hâlâ sürüyor.
+        ilkIptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ilkCagri);
+        await birinci.DisposeAsync();
+
+        izleyici.Kapi.SetResult();
+        var kullanim = await ikinciCagri;
+        await ikinci.DisposeAsync();
+
+        Assert.Equal(1, izleyici.Okuma);
+        Assert.True(kullanim.TrafficMeasured);
+        var olcum = Assert.Single(izleyici.Bagimliliklar);
+        Assert.True(olcum.Kapandi);
+    }
+
+    private SubscriptionEnforcementService YeniServis(IWebStatisticsService istatistik)
+        => new(new SahteAbonelik(trafikGb: 2), istatistik, new SahteSiteKontrol(), new RecordingAuditService(), dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+    [Fact]
+    public async Task Onbellek_iki_AYRI_servis_ve_istatistik_nesnesi_arasinda_paylasilir()
+    {
+        // Servisler Scoped: her istek yeni nesne üretir. Anahtarda nesne kimliği olursa önbellek hiç tutmaz.
+        UsageTrafficCache.Clear();
+        var sayac = new int[1];
+        var bir = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+        var iki = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+
+        await bir.GetUsageAsync(Musteri);
+        await iki.GetUsageAsync(Musteri);
+
+        Assert.Equal(1, sayac[0]);
+    }
+
+    [Fact]
+    public async Task Eszamanli_iki_cagri_tek_okuma_yapar()
+    {
+        UsageTrafficCache.Clear();
+        var sayac = new int[1];
+        var bir = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+        var iki = YeniServis(new SayanTrafikIstatistik(new SiteTrafficDto { Bytes = 5, Measured = true }, sayac));
+
+        await Task.WhenAll(bir.GetUsageAsync(Musteri), iki.GetUsageAsync(Musteri));
+
+        Assert.Equal(1, sayac[0]);
+    }
+
+    [Fact]
+    public async Task Ilk_cagiran_iptal_edilince_ikincisi_sonucu_alir_okuma_surer()
+    {
+        var anahtar = "iptal-" + Guid.NewGuid();
+        var kapi = new TaskCompletionSource();
+        var okuma = 0;
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            Interlocked.Increment(ref okuma);
+            await kapi.Task.WaitAsync(token);
+            return (42, true);
+        }
+
+        using var ilkIptal = new CancellationTokenSource();
+        var ilk = UsageTrafficCache.GetAsync(anahtar, Olc, ilkIptal.Token);
+        var ikinci = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None);
+        ilkIptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ilk);
+
+        kapi.SetResult();
+        Assert.Equal((42L, true), await ikinci);
+        Assert.Equal(1, okuma);
+    }
+
+    [Fact]
+    public async Task Tum_bekleyenler_vazgecince_okuma_DURDURULUR()
+    {
+        var anahtar = "vazgec-" + Guid.NewGuid();
+        var baslayan = new TaskCompletionSource();
+        var durdu = new TaskCompletionSource();
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            baslayan.SetResult();
+            try { await Task.Delay(Timeout.Infinite, token); }
+            catch (OperationCanceledException) { durdu.SetResult(); throw; }
+            return (0, true);
+        }
+
+        using var iptal = new CancellationTokenSource();
+        var cagri = UsageTrafficCache.GetAsync(anahtar, Olc, iptal.Token);
+        await baslayan.Task;
+        iptal.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cagri);
+
+        await durdu.Task.WaitAsync(TimeSpan.FromSeconds(5)); // arka planda sonuna kadar okumaz
+    }
+
+    [Fact]
+    public async Task Suren_okuma_gecerlilik_suresini_asarsa_bile_YENI_okuma_baslatmaz()
+    {
+        var anahtar = "uzun-" + Guid.NewGuid();
+        var kapi = new TaskCompletionSource();
+        var okuma = 0;
+        async Task<(long, bool)> Olc(CancellationToken token)
+        {
+            Interlocked.Increment(ref okuma);
+            await kapi.Task.WaitAsync(token);
+            return (7, true);
+        }
+
+        var kisa = TimeSpan.FromMilliseconds(1);
+        var ilk = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        await Task.Delay(60); // süre, okuma bitmeden çoktan geçti
+        var ikinci = UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        kapi.SetResult();
+        await Task.WhenAll(ilk, ikinci);
+        Assert.Equal(1, okuma);
+
+        // Süre BİTİŞTEN başlar: bittikten sonra süre dolunca yeni okuma yapılır.
+        await Task.Delay(30);
+        await UsageTrafficCache.GetAsync(anahtar, Olc, CancellationToken.None, kisa);
+        Assert.Equal(2, okuma);
+    }
+
+    [Fact]
+    public async Task Yeni_kayit_eklenirken_suresi_dolanlar_supurulur()
+    {
+        UsageTrafficCache.Clear();
+        var kisa = TimeSpan.FromMilliseconds(1);
+        for (var i = 0; i < 5; i++)
+            await UsageTrafficCache.GetAsync("supur-" + i, _ => Task.FromResult((1L, true)), CancellationToken.None, kisa);
+        await Task.Delay(30);
+
+        await UsageTrafficCache.GetAsync("supur-yeni", _ => Task.FromResult((1L, true)), CancellationToken.None, kisa);
+
+        Assert.Equal(1, UsageTrafficCache.Count);
+    }
+
+    [Fact]
+    public async Task Iki_farkli_musteri_karismaz()
+    {
+        var siteler = new[] { "ornek" };
+        var a = UsageTrafficCache.KeyFor(Guid.NewGuid(), siteler);
+        var b = UsageTrafficCache.KeyFor(Guid.NewGuid(), siteler);
+        Assert.NotEqual(a, b);
+
+        var sonucA = await UsageTrafficCache.GetAsync(a, _ => Task.FromResult((100L, true)), CancellationToken.None);
+        var sonucB = await UsageTrafficCache.GetAsync(b, _ => Task.FromResult((200L, true)), CancellationToken.None);
+        Assert.Equal(100L, sonucA.Bytes);
+        Assert.Equal(200L, sonucB.Bytes);
+    }
+
+    private sealed class SayanTrafikIstatistik(SiteTrafficDto trafik, int[]? paylasilanSayac = null) : IWebStatisticsService
+    {
+        private readonly int[] sayac = paylasilanSayac ?? new int[1];
+        public int Cagri => sayac[0];
+
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref sayac[0]);
+            await Task.Delay(30, cancellationToken);
+            return trafik;
+        }
+    }
+
+    private sealed class SahteTrafikIstatistik(SiteTrafficDto trafik) : IWebStatisticsService
+    {
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("Kota artık satır sınırlı istatistiği değil trafik toplamını okur.");
+
+        public Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => Task.FromResult(trafik);
+    }
+
     // --- düzenek ---
 
     private SubscriptionEnforcementService Servis(
@@ -204,6 +548,20 @@ public sealed class SubscriptionEnforcementTests : IDisposable
     {
         public bool Askida { get; set; }
         public string Sebep { get; set; } = string.Empty;
+
+        /// <summary>"Trafik ölçülemedi" bayrağı (yazılan değer; null = yok).</summary>
+        public TrafficUnmeasuredState? OlculemediBayragi { get; set; }
+
+        public Task SetTrafficUnmeasuredAsync(Guid userId, TrafficUnmeasuredState? state, CancellationToken cancellationToken = default)
+        {
+            OlculemediBayragi = state;
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyCollection<SubscriptionAttentionState>> GetAttentionStatesAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyCollection<SubscriptionAttentionState>>(OlculemediBayragi is null
+                ? []
+                : [new SubscriptionAttentionState(Musteri, [], [], [], null, OlculemediBayragi)]);
 
         public Task<IReadOnlyCollection<Guid>> GetSubscriptionUserIdsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyCollection<Guid>>([Musteri]);

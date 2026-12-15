@@ -20,6 +20,12 @@ public sealed class WebStatisticsDto
     /// <summary>Reading stopped at the record budget; totals cover only the records read.</summary>
     public bool ScanLimitReached { get; set; }
 
+    /// <summary>
+    /// Günlükte veri satırları var ama <c>sc-bytes</c> alanı YOK: <see cref="TotalBytes"/> bu yüzden sıfırdır ve
+    /// "trafik yok" demek DEĞİLDİR (kota trafiği ölçemez). Yönetici günlük alanını onarım düğmesiyle açar.
+    /// </summary>
+    public bool BytesFieldMissing { get; set; }
+
     public long TotalRequests { get; set; }
 
     public long UniqueVisitors { get; set; }

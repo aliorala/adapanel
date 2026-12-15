@@ -525,6 +525,24 @@ if (!empty($_SERVER['HTTP_HOST']) && preg_match('/\.nip\.io$/i', (string) $_SERV
         return Ok(ApiResponse<SitePermissionRepairResultDto>.Ok(result, action));
     }
 
+    /// <summary>
+    /// VAR OLAN sitenin IIS günlüğüne <c>sc-bytes</c> (gönderilen bayt) alanını ekler. Trafik kotası bu alanın
+    /// toplamıdır; alan yoksa trafik "ölçülemedi" olur. Panel var olan siteye KENDİLİĞİNDEN dokunmaz: yönetici
+    /// bu düğmeye basar. Günlük kapalıysa ya da W3C değilse hiçbir şey yazılmaz ve sebebi söylenir.
+    /// Sonuç ÖLÇÜLEN durumu taşır, denetim kaydı yapılan iddiayı değil sonucu yazar.
+    /// </summary>
+    [HttpPost("{siteName}/repair-traffic-logging")]
+    [Authorize(Roles = "Administrator")]
+    public async Task<ActionResult<ApiResponse<SiteLogFieldRepairResult>>> RepairTrafficLoggingAsync(string siteName, CancellationToken cancellationToken)
+    {
+        await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        var result = await iisSiteService.EnableTrafficLogFieldAsync(siteName, cancellationToken);
+
+        var action = result.Changed ? "sites.traffic_logging.repaired" : "sites.traffic_logging.unchanged";
+        await WriteAuditAsync(action, siteName, cancellationToken, ayrinti: $"state before: {result.StateBefore}; changed: {result.Changed}");
+        return Ok(ApiResponse<SiteLogFieldRepairResult>.Ok(result, action));
+    }
+
     // --- Korumalı dizinler (panel "Password-Protected Directories") ---
 
     [HttpGet("{siteName}/protected-dirs")]

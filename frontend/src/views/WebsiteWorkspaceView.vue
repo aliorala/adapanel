@@ -148,6 +148,7 @@ import { useI18n } from "vue-i18n";
 import { getPanelPreferences } from "../api/panelSettings";
 import type { SiteBindingPayload, SiteDefaultsResult } from "../api/sites";
 import { useConfirm } from "../components/ConfirmDialog.vue";
+import { confirmUnmeasuredDeletion, loadSiteDeletionImpact } from "../composables/siteDeletionImpact";
 import SiteHealthStrip from "../components/SiteHealthStrip.vue";
 import SiteRepairNotice from "../components/SiteRepairNotice.vue";
 import { extractApiMessage, useAuthStore } from "../stores/auth";
@@ -415,15 +416,20 @@ async function handleStop(siteName: string) {
 }
 
 async function handleDelete(siteName: string) {
+  // Etkilenecekler listesi site listesiyle AYNI modülden gelir. Plan okunamazsa onay açılmaz.
+  const impact = await loadSiteDeletionImpact(siteName, t);
+  if (!impact) {
+    showNotice(t("panel.sites.deletePlan.unavailableBlocked"), true);
+    return;
+  }
+  // Okunamayan bölüm varsa silme AYRI onay ister.
+  if (!(await confirmUnmeasuredDeletion(confirm, impact, siteName, t))) return;
+
   // Yüksek riskli onay: cascade silme (dosya + veritabanı) için site adı yazılmadan devam edilemez.
   await confirm({
     title: t("panel.confirm.deleteSiteTitle", { name: siteName }),
     message: t("panel.sites.confirmDelete"),
-    impact: [
-      t("panel.sites.deletePlan.files"),
-      t("panel.sites.deletePlan.databases"),
-      t("panel.sites.deletePlan.dns"),
-    ],
+    impact: impact.lines,
     requireText: siteName,
     action: async () => {
       try {

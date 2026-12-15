@@ -211,6 +211,10 @@ public interface ICustomerScopeService
     Task SetDiskOverageAsync(Guid userId, DiskOverageState? state, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 
+    /// <summary>Trafik ÖLÇÜLEMEDİ bayrağı (yoksa null): kota tanımlı ama günlük okunamadığı/alanı olmadığı için "aşılmadı" denemiyor.</summary>
+    Task SetTrafficUnmeasuredAsync(Guid userId, TrafficUnmeasuredState? state, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
     /// <summary>Dikkat gerektiren abonelikler: bekleyen askı adımı olanlar ve diski aşanlar.</summary>
     Task<IReadOnlyCollection<SubscriptionAttentionState>> GetAttentionStatesAsync(CancellationToken cancellationToken = default)
         => Task.FromResult<IReadOnlyCollection<SubscriptionAttentionState>>([]);
@@ -248,10 +252,26 @@ public sealed class DiskOverageState
     public int MaxDiskMb { get; set; }
 }
 
+/// <summary>
+/// Trafik kotası tanımlı ama trafik ÖLÇÜLEMEYEN abonelik (yalnız bildirim). Alt sınır kotayı aşmıyor: panel
+/// "aşılmadı" DEMEZ, yönetici uyarı görür.
+/// </summary>
+public sealed class TrafficUnmeasuredState
+{
+    public DateTime DetectedAtUtc { get; set; }
+
+    /// <summary>Okunabilen kısmın toplamı (gerçek kullanım DEĞİL, alt sınır).</summary>
+    public long LowerBoundBytes { get; set; }
+
+    /// <summary>Sebep kodları (<c>SiteTrafficDto.ReasonCodes</c>), virgülle birleşik.</summary>
+    public string Reasons { get; set; } = string.Empty;
+}
+
 /// <summary>Bir abonelik için "dikkat" bilgisi.</summary>
 public sealed record SubscriptionAttentionState(
     Guid UserId,
     IReadOnlyList<string> PendingClose,
     IReadOnlyList<string> PendingRestore,
     IReadOnlyList<string> Unsupported,
-    DiskOverageState? DiskOverage);
+    DiskOverageState? DiskOverage,
+    TrafficUnmeasuredState? TrafficUnmeasured = null);

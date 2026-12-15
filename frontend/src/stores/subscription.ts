@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 
 import { getSessionEpoch, setReadOnlyMode } from "../api/client";
-import { getMySubscription, type SubscriptionUsage } from "../api/subscriptions";
+import { getMySubscription, getMySubscriptionStatus, type SubscriptionUsage } from "../api/subscriptions";
 
 /**
  * Oturum açan kiracının kendi aboneliği — ASKI DURUMUNUN TEK KAYNAĞI.
@@ -14,6 +14,17 @@ import { getMySubscription, type SubscriptionUsage } from "../api/subscriptions"
  * böylece askıdaki kullanıcının yazma isteği ağa hiç çıkmaz ve ekranlar sunucudan gelmiş gibi
  * çevrilebilir bir mesaj görür.
  */
+/** Askı durumu sunucudan en sık bu aralıkla (ms) yeniden okunur. */
+export const SUBSCRIPTION_REFRESH_MS = 60_000;
+/** Sekme yeniden odaklanınca yapılan okumalar arasındaki en kısa süre (ms). */
+const FOCUS_REFRESH_MIN_GAP_MS = 10_000;
+
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let focusListening = false;
+let refreshing = false;
+let lastRefreshAt = 0;
+let stopFocusListening: () => void = () => undefined;
+
 export const useSubscriptionStore = defineStore("subscription", {
   state: () => ({
     usage: null as SubscriptionUsage | null,
@@ -45,8 +56,84 @@ export const useSubscriptionStore = defineStore("subscription", {
         }
       }
     },
+    /**
+     * Askı durumunu SESSİZCE tazeler (ilk yüklemeden sonra). Okuma BAŞARISIZ olursa son bilinen durum
+     * korunur: geçici bir ağ hatası askıdaki kullanıcının ekranını yanlışlıkla açmamalı (ya da tersi).
+     * Asıl denetim sunucuda kalır; burada yalnız ekranın gerçeğe yetişmesi sağlanır.
+     */
+    async refresh() {
+      if (refreshing) return;
+      const epoch = getSessionEpoch();
+      refreshing = true;
+      try {
+        // HAFİF uç: yalnız askı/süre durumu. Tam kullanım (trafik günlüğü, disk) burada ÖLÇÜLMEZ.
+        const status = await getMySubscriptionStatus();
+        if (epoch !== getSessionEpoch()) return;
+        if (this.usage) {
+          this.usage = {
+            ...this.usage,
+            isSuspended: status.isSuspended,
+            suspendReason: status.suspendReason ?? "",
+            suspendedAtUtc: status.suspendedAtUtc,
+            expiresAtUtc: status.expiresAtUtc,
+            isExpired: status.isExpired
+          } as SubscriptionUsage;
+        } else {
+          this.usage = {
+            isSuspended: status.isSuspended,
+            suspendReason: status.suspendReason ?? "",
+            suspendedAtUtc: status.suspendedAtUtc,
+            expiresAtUtc: status.expiresAtUtc,
+            isExpired: status.isExpired
+          } as SubscriptionUsage;
+        }
+        this.loaded = true;
+        this.applyReadOnly();
+      } catch {
+        // Son bilinen durum korunur; bir sonraki turda yeniden denenir.
+      } finally {
+        refreshing = false;
+        lastRefreshAt = Date.now();
+      }
+    },
+    /**
+     * Kiracı oturumu için otomatik tazelemeyi başlatır: en sık 60 sn'de bir ve sekme yeniden
+     * odaklanınca. Sekme arka plandayken zamanlayıcı boşa çalışmaz. Çağrı tekrarlanabilir.
+     */
+    startAutoRefresh() {
+      if (refreshTimer === null) {
+        refreshTimer = setInterval(() => {
+          if (typeof document === "undefined" || !document.hidden) void this.refresh();
+        }, SUBSCRIPTION_REFRESH_MS);
+      }
+      if (!focusListening && typeof document !== "undefined" && typeof window !== "undefined") {
+        focusListening = true;
+        const onFocus = () => {
+          if (refreshTimer === null) return;
+          if (document.hidden) return;
+          if (Date.now() - lastRefreshAt < FOCUS_REFRESH_MIN_GAP_MS) return;
+          void this.refresh();
+        };
+        document.addEventListener("visibilitychange", onFocus);
+        window.addEventListener("focus", onFocus);
+        stopFocusListening = () => {
+          document.removeEventListener("visibilitychange", onFocus);
+          window.removeEventListener("focus", onFocus);
+          focusListening = false;
+        };
+      }
+    },
+    stopAutoRefresh() {
+      if (refreshTimer !== null) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+      stopFocusListening();
+      lastRefreshAt = 0;
+    },
     /** Oturum kapanınca: bayrak bir sonraki kullanıcıya sızmamalı. */
     reset() {
+      this.stopAutoRefresh();
       this.usage = null;
       this.loaded = false;
       this.applyReadOnly();

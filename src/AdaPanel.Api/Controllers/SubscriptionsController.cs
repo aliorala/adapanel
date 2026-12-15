@@ -50,6 +50,25 @@ public sealed class SubscriptionsController(
         return Ok(ApiResponse<SubscriptionUsageDto>.Ok(usage));
     }
 
+    /// <summary>
+    /// Kendi aboneliğinin YALNIZ askı/süre durumu (kayıttan). Ekranın periyodik tazelemesi bunu çağırır;
+    /// <c>me</c> gibi trafik günlüğünü okutmaz ve diski yürütmez.
+    /// </summary>
+    [HttpGet("me/status")]
+    public async Task<ActionResult<ApiResponse<SubscriptionStatusDto>>> GetMineStatusAsync(CancellationToken cancellationToken)
+    {
+        var subscriptionId = await CustomerAccess.GetSubscriptionUserIdAsync(customerScopes, User, cancellationToken);
+        var scope = await customerScopes.GetScopeAsync(subscriptionId, cancellationToken);
+        return Ok(ApiResponse<SubscriptionStatusDto>.Ok(new SubscriptionStatusDto
+        {
+            IsSuspended = scope.IsSuspended,
+            SuspendReason = scope.SuspendReason,
+            SuspendedAtUtc = scope.SuspendedAtUtc,
+            ExpiresAtUtc = scope.ExpiresAtUtc,
+            IsExpired = scope.IsExpired
+        }));
+    }
+
     /// <summary>Belirli bir aboneliğin kullanımı (yönetici; bayi yalnız kendi müşterisini).</summary>
     [HttpGet("{userId:guid}")]
     [Authorize(Roles = "Administrator,Reseller")]
