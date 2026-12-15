@@ -85,6 +85,13 @@
         <span :class="['status-pill', verification.unreachable ? 'warn' : '']">
           {{ t("panel.backup.verify.unreachable", { count: verification.unreachable }) }}
         </span>
+        <!-- "Doğrulanamadı" SAĞLAM DEĞİLDİR; sıfır olsa da görünür ki sessiz geçmesin. -->
+        <span :class="['status-pill', verification.unverifiable ? 'warn' : '']">
+          {{ t("panel.backup.verify.unverifiable", { count: verification.unverifiable ?? 0 }) }}
+        </span>
+        <span :class="['status-pill', verification.chainAffected ? 'danger' : '']">
+          {{ t("panel.backup.verify.chainAffected", { count: verification.chainAffected ?? 0 }) }}
+        </span>
       </span>
 
       <p v-if="verification.unreachable" class="notice" role="status">
@@ -302,6 +309,12 @@
                   class="status-pill danger"
                   :title="t('panel.backup.missingLocalHint')">
                   {{ t("panel.backup.missingLocalBadge") }}
+                </span>
+                <span
+                  v-if="backup.chainBroken"
+                  class="status-pill danger"
+                  :title="t('panel.backup.chainBrokenHint')">
+                  {{ t("panel.backup.chainBrokenBadge") }}
                 </span>
                 <span
                   v-if="backup.orphaned"

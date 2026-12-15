@@ -279,4 +279,10 @@ public sealed class BackupRecordDto
     /// türetilir (<c>BackupController</c>).
     /// </summary>
     public bool Orphaned { get; set; }
+
+    /// <summary>
+    /// Zincirde bu halkadan ÖNCE gelen (dayandığı) bir halka bozuk ölçülmüş: kendi dosyası sağlam
+    /// olsa bile bu halka geri yüklenemez. Diskte saklanmaz, liste anında türetilir.
+    /// </summary>
+    public bool ChainBroken { get; set; }
 }

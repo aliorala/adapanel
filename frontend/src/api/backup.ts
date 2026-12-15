@@ -78,6 +78,8 @@ export type BackupRecord = {
   remoteVerifiedUtc: string | null;
   /** Abonelik yedeğinin aboneliği/programı yok: hiçbir saklama kuralı kendiliğinden silmez. */
   orphaned?: boolean;
+  /** Zincirde dayandığı bir halka bozuk ölçülmüş: kendi dosyası sağlam olsa da geri yüklenemez. */
+  chainBroken?: boolean;
 };
 
 /** "Yedekleri doğrula" sonucunda sorunlu bulunan tek bir kayıt. */
@@ -112,6 +114,10 @@ export type BackupVerificationResult = {
    * DEĞİLDİR: burada dosya yerinde, içi yok — çözümü de farklıdır (yedeği yeniden al).
    */
   unsound: number;
+  /** Doğrulanamayan kayıt sayısı (şifreli ve parola yok/yanlış, dosya okunamadı): "sağlam" DEĞİLDİR. */
+  unverifiable?: number;
+  /** Bozuk bir halkaya dayandığı için geri yüklenemez hâle gelen sonraki artımsal halkalar. */
+  chainAffected?: number;
   issues: BackupVerificationIssue[];
   orphans: BackupOrphan[];
   /** Yetim taraması YAPILAMAYAN hedefler; boş yetim listesi "yetim yok" demek değildir. */

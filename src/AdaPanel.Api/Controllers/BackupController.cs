@@ -153,7 +153,8 @@ public sealed class BackupController(
             BaseBackupId = record.BaseBackupId,
             SubscriptionUserId = record.SubscriptionUserId,
             ItemCount = record.ItemCount,
-            Orphaned = record.Orphaned
+            Orphaned = record.Orphaned,
+            ChainBroken = record.ChainBroken
         };
     }
 

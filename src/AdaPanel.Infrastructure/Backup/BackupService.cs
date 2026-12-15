@@ -335,6 +335,8 @@ public sealed partial class BackupService(
             ApplyCopyPresence(record);
         }
 
+        MarkBrokenChains(records);
+
         return records
             .OrderByDescending(record => record.CreatedAtUtc)
             .ToArray();
@@ -4939,6 +4941,20 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             cancellationToken);
     }
 
+    /// <summary>Bozuk ölçülmüş bir halkaya dayanan sonraki halkaları <c>ChainBroken</c> işaretler.</summary>
+    private static void MarkBrokenChains(IReadOnlyCollection<BackupRecordDto> records)
+    {
+        foreach (var chain in records.Where(item => !string.IsNullOrWhiteSpace(item.ChainId))
+            .GroupBy(item => (item.ChainId.ToUpperInvariant(), item.Type.ToUpperInvariant(), item.Source.ToUpperInvariant())))
+        {
+            var members = chain.ToArray();
+            var firstBroken = members.Where(item => item.IntegrityState == BackupIntegrity.Unsound)
+                .Select(item => item.ChainIndex).DefaultIfEmpty(int.MaxValue).Min();
+            foreach (var later in members.Where(item => item.ChainIndex > firstBroken))
+                later.ChainBroken = true;
+        }
+    }
+
     private static bool SameRemoteObject(BackupRecordDto left, BackupRecordDto right) =>
         !string.IsNullOrWhiteSpace(left.RemoteUri)
         && string.Equals(left.TargetType, right.TargetType, StringComparison.OrdinalIgnoreCase)
@@ -5006,6 +5022,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // ARŞİVİN İÇİ de aynı turda ölçülür ve aynı yazmada kaydedilir (ikinci bir tur, ikinci bir
         // yarış demekti).
         var butunlukDurumu = new Dictionary<string, string>(StringComparer.Ordinal);
+        var butunlukUyarisi = new Dictionary<string, string>(StringComparer.Ordinal);
 
         foreach (var record in records)
         {
@@ -5040,15 +5057,18 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 // BackupArchiveProbe'ta yazılı). Bu yüzden liste çizilişinde değil, kullanıcının
                 // bilerek bastığı bu düğmede yapılır — uzak yoklamayla aynı maliyet disiplini.
                 var olcum = BackupArchiveProbe.Measure(record.Path, record.Format);
-                if (olcum.State != BackupIntegrity.Unknown)
-                {
-                    // "Ölçemedim" KAYDA YAZILMAZ: şifreli/kilitli dosyanın son kesin ölçümünü
-                    // silmek, bildiğimizi unutmak olurdu (uzak ölçümdeki kararla aynı).
-                    butunlukDurumu[record.Id] = olcum.State;
-                }
+                var yolVar = !string.IsNullOrWhiteSpace(record.Path);
+                // Yalnız uzak kopyası olan kayıtta (yerel yol yok) derin ölçüm yoktur; uzak yoklama aşağıda.
+                var derin = yolVar
+                    ? await BackupDeepVerifier.VerifyAsync(record, olcum,
+                        token => ResolveEncryptionPasswordAsync(null, token), cancellationToken)
+                    : new BackupDeepVerifier.Result(BackupDeepVerifier.Verdict.Verified, "path=empty");
 
-                if (olcum.Unsound)
+                if (derin.Verdict == BackupDeepVerifier.Verdict.Unsound)
                 {
+                    // BOZUK: kayıt işaretlenir (budama bunu "taze yedek" saymaz), kayda uyarı yazılır.
+                    butunlukDurumu[record.Id] = BackupIntegrity.Unsound;
+                    butunlukUyarisi[record.Id] = derin.HashMismatch ? "backup.integrity_mismatch" : "backup.verify.unsound";
                     sonuc.Unsound++;
                     sonuc.Issues.Add(new BackupVerificationIssueDto
                     {
@@ -5056,9 +5076,28 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         Name = record.Name,
                         Source = record.Source,
                         TargetType = record.TargetType,
-                        MessageKey = "backup.verify.unsound",
-                        Detail = olcum.Detail
+                        MessageKey = derin.HashMismatch ? "backup.verify.hash_mismatch" : "backup.verify.unsound",
+                        Detail = derin.Detail
                     });
+                }
+                else if (derin.Verdict == BackupDeepVerifier.Verdict.Unverifiable)
+                {
+                    // "Ölçemedim" KAYDA YAZILMAZ (son kesin ölçümü silmek bildiğimizi unutmak olurdu)
+                    // ama "sağlam" da DENMEZ: ayrı sayaç ve ayrı satır.
+                    sonuc.Unverifiable++;
+                    sonuc.Issues.Add(new BackupVerificationIssueDto
+                    {
+                        BackupId = record.Id,
+                        Name = record.Name,
+                        Source = record.Source,
+                        TargetType = record.TargetType,
+                        MessageKey = "backup.verify.unverifiable",
+                        Detail = derin.Detail
+                    });
+                }
+                else if (olcum.State == BackupIntegrity.Sound)
+                {
+                    butunlukDurumu[record.Id] = BackupIntegrity.Sound;
                 }
             }
 
@@ -5155,6 +5194,32 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             }
         }
 
+        // ZİNCİR: bozuk (ya da daha önce bozuk ölçülmüş) bir halkaya DAYANAN sonraki halkalar da
+        // etkilenmiş görünür. Sağlam dosyalı bir artımsal halka, tabanı bozuksa geri yüklenemez; bunu
+        // yalnız tabanda söylemek, kullanıcıyı "sonraki yedeklerim sağlam" yanılgısına sokardı.
+        string EffectiveState(BackupRecordDto item) =>
+            butunlukDurumu.TryGetValue(item.Id, out var olculen) ? olculen : item.IntegrityState;
+        var etkilenenZincir = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var bozuk in records.Where(item => !string.IsNullOrWhiteSpace(item.ChainId)
+            && EffectiveState(item) == BackupIntegrity.Unsound))
+        {
+            foreach (var sonraki in BackupChainPlanner.GetChain(records, bozuk.ChainId, bozuk.Type, bozuk.Source)
+                .Where(item => item.ChainIndex > bozuk.ChainIndex && EffectiveState(item) != BackupIntegrity.Unsound))
+            {
+                if (!etkilenenZincir.Add(sonraki.Id)) continue;
+                sonuc.ChainAffected++;
+                sonuc.Issues.Add(new BackupVerificationIssueDto
+                {
+                    BackupId = sonraki.Id,
+                    Name = sonraki.Name,
+                    Source = sonraki.Source,
+                    TargetType = sonraki.TargetType,
+                    MessageKey = "backup.verify.chain_affected",
+                    Detail = $"broken_base={bozuk.Name}; broken_chain_index={bozuk.ChainIndex}"
+                });
+            }
+        }
+
         if (uzakDurum.Count > 0 || butunlukDurumu.Count > 0)
         {
             var olcumAni = DateTime.UtcNow;
@@ -5168,6 +5233,18 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         if (butunlukDurumu.TryGetValue(item.Id, out var butunluk))
                         {
                             item.IntegrityState = butunluk;
+                        }
+
+                        // BOZUK ÇIKAN YEDEK UYARI ÜRETİR: kayıtta kalıcı uyarı (liste ve ayrıntıda görünür).
+                        if (butunlukUyarisi.TryGetValue(item.Id, out var uyariAnahtari)
+                            && !item.Warnings.Any(warning => warning.MessageKey == uyariAnahtari))
+                        {
+                            item.Warnings.Add(new BackupRestoreWarningDto
+                            {
+                                MessageKey = uyariAnahtari,
+                                Target = item.Name,
+                                Detail = "source=verify"
+                            });
                         }
 
                         if (uzakDurum.TryGetValue(item.Id, out var durum))
@@ -5196,13 +5273,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // BOZUK ARŞİV DE DENETİM KAYDINA GİRER: "dosya duruyor ama içi açılmıyor", kayıp dosya
         // kadar ağır bir bulgudur ve izi olmadan geçmesi, geri yükleme gününde kimsenin
         // "ne zaman bozulmuş" sorusuna cevap bulamaması demektir.
-        if (sonuc.MissingLocal > 0 || sonuc.MissingRemote > 0 || sonuc.Unsound > 0)
+        if (sonuc.MissingLocal > 0 || sonuc.MissingRemote > 0 || sonuc.Unsound > 0
+            || sonuc.Unverifiable > 0 || sonuc.ChainAffected > 0)
         {
             await WriteAuditAsync(
                 "backup.verification",
                 "backups",
                 $"Yedek dogrulama: {sonuc.MissingLocal} yerel dosya, {sonuc.MissingRemote} uzak kopya bulunamadi, "
-                + $"{sonuc.Unsound} arsiv acilamadi/bos "
+                + $"{sonuc.Unsound} arsiv bozuk/acilamadi/bos, {sonuc.Unverifiable} arsiv dogrulanamadi, "
+                + $"{sonuc.ChainAffected} zincir halkasi bozuk tabana bagli "
                 + $"({sonuc.Unreachable} kayit icin hedefe ulasilamadi).",
                 // KONUSU YOK ve olamaz: doğrulama SUNUCU GENELİNDEKİ bütün kayıtları tarar, tek
                 // bir aboneliğe ait değildir. Uç zaten yalnız yöneticiye açık; kapsamlı role

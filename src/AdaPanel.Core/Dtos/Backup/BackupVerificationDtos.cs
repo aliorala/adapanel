@@ -45,6 +45,18 @@ public sealed class BackupVerificationResultDto
     /// </remarks>
     public int Unsound { get; set; }
 
+    /// <summary>
+    /// Doğrulanamayan kayıt sayısı: şifreli ve parola yok/yanlış, ya da dosya okunamadı.
+    /// <b>"Sağlam" DEĞİLDİR</b> ve "bozuk" da sayılmaz; ayrı gösterilir ki sessizce geçmesin.
+    /// </summary>
+    public int Unverifiable { get; set; }
+
+    /// <summary>
+    /// Bozuk bir halkaya dayandığı için geri yüklenemez hâle gelen sonraki artımsal halkaların sayısı
+    /// (kendi dosyaları sağlam olsa bile).
+    /// </summary>
+    public int ChainAffected { get; set; }
+
     /// <summary>Sorunlu kayıtların ayrıntısı.</summary>
     public List<BackupVerificationIssueDto> Issues { get; set; } = [];
 
