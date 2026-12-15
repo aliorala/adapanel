@@ -616,7 +616,9 @@ function installationConfirmed(result: ComponentInstallResult, componentId: stri
     measured?.status.toLowerCase() === "installed" && !!measured.version && (!result.version || measured.version === result.version);
 }
 
-async function runInstall(componentId: string, force: boolean, context: number, allowMajorUpgrade = false) {
+// Dönüş "major": sunucu ana sürüm atlamasını onaysız reddetti. İkinci soru BURADA sorulmaz: çağıran, ilk onay penceresi KAPANDIKTAN
+// sonra sorar (ConfirmDialog aynı anda tek pencere açar; içeriden ikinci confirm() sessizce false dönerdi).
+async function runInstall(componentId: string, force: boolean, context: number, allowMajorUpgrade = false): Promise<"major" | undefined> {
   installationResult.value = null;
   showNotice("", false);
   try {
@@ -629,8 +631,7 @@ async function runInstall(componentId: string, force: boolean, context: number, 
     // ANA SÜRÜM atlaması (ör. 4.x -> 5.x): sunucu onaysız reddetti (hiçbir şeye dokunulmadı). Kullanıcıya SORULUR;
     // yalnız onaylarsa aynı güncelleme allowMajorUpgrade ile yeniden gönderilir (madde 70).
     if (contextCurrent(context) && force && !allowMajorUpgrade && extractApiMessage(error) === MAJOR_UPGRADE_KEY) {
-      await confirmMajorUpgrade(componentId, context);
-      return;
+      return "major";
     }
     if (contextCurrent(context)) handleInstallationError(error, force ? "update" : "install");
   }
@@ -641,7 +642,7 @@ const MAJOR_UPGRADE_KEY = "software.major_upgrade_confirmation_required";
 async function confirmMajorUpgrade(componentId: string, context: number) {
   const target = manifestRows.value.find(row => row.id === componentId);
   let invoked = false;
-  await confirm({
+  const accepted = await confirm({
     title: t("panel.software.majorUpdateConfirmTitle"),
     message: t("panel.software.majorUpdateConfirmMessage"),
     confirmLabel: t("panel.software.update"),
@@ -654,6 +655,8 @@ async function confirmMajorUpgrade(componentId: string, context: number) {
       await runInstall(componentId, true, context, true);
     }
   });
+  // Reddedildi: hiçbir şey gönderilmedi; kullanıcı sessiz kapanış yerine "güncellenmedi" görür.
+  if (!accepted && !invoked && contextCurrent(context)) showNotice(t("panel.software.majorUpdateDeclined"), false);
 }
 
 function showInstallationResult(kind: InstallationResult["kind"], results: ComponentInstallResult[], refreshFailed = false) {
@@ -700,11 +703,11 @@ async function updateComponent(item: { id: string; installed?: { version?: strin
   const action = async () => {
     if (invoked || !confirmed()) return;
     invoked = true;
-    await runInstall(componentId, true, context);
+    majorNeeded = (await runInstall(componentId, true, context)) === "major";
   };
+  let majorNeeded = false;
   try {
-    if (!restartsOnUpdate(target)) { await action(); return; }
-    await confirm({
+    if (restartsOnUpdate(target)) await confirm({
       title: t("panel.software.updateConfirmTitle"),
       message: t("panel.software.updateConfirmMessage"),
       confirmLabel: t("panel.software.update"),
@@ -716,6 +719,9 @@ async function updateComponent(item: { id: string; installed?: { version?: strin
       ],
       action
     });
+    else await action();
+    // Ana sürüm onayı, ilk pencere KAPANDIKTAN sonra sorulur (servisli ve servissiz bileşende aynı yol).
+    if (majorNeeded) await confirmMajorUpgrade(componentId, context);
   } finally {
     busy.value = false;
   }

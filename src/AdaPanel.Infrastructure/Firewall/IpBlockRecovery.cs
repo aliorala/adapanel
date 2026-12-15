@@ -22,30 +22,49 @@ namespace AdaPanel.Infrastructure.Firewall;
 /// </remarks>
 public static class IpBlockRecovery
 {
-    /// <summary>
-    /// Kurtarma bayrağının, YALNIZ IP engelleri kalmışken yeniden yazıldığı içerik. Sonraki açılış kilit/izin listesi
-    /// temizliğini TEKRARLAMAZ (yönetici arada yeni bir izin listesi kurmuş olabilir); yalnız kalan IP engellerini yeniden dener.
-    /// </summary>
-    public const string IpBlocksOnlyMarker = "ip-blocks-only";
+    /// <summary>Aynı kurtarma bayrağı en çok kaç açılışta yeniden denenir (sonsuza dek tekrarlamaz).</summary>
+    public const int MaxRetryBoots = 3;
+
+    /// <summary>İlk denemede silinemeyen IP engellerinin adları ve kaçıncı yeniden deneme olduğu. Bayrak dosyasının içeriği.</summary>
+    public sealed record RetryFlag(int Attempt, IReadOnlyList<string> Rules);
 
     /// <summary>
-    /// Bayrak silinmeli mi: IP engellerinin HEPSİ kalktıysa evet. Kaldırılamayan kural ya da ölçülemeyen durumda
-    /// bayrak KALIR ve sonraki açılışta yeniden denenir (kaldırma idempotent, yeniden denemek güvenli).
+    /// Sonraki bayrak durumu: null = bayrak SİLİNİR. IP engellerinin hepsi kalktıysa, ölçülemediyse (liste okunamadı; adı bilinmeyen
+    /// kuralı sonsuza dek aramayız) ya da deneme hakkı bittiyse silinir. Aksi halde YALNIZ silinemeyen kuralların adları ve
+    /// artan sayaçla kalır: sonraki açılış yalnız onları dener, kurtarmadan SONRA eklenen yeni engellere dokunmaz.
     /// </summary>
-    public static bool ShouldDeleteFlag(FirewallBlockCleanupReport report) => report.Temiz;
-
-    /// <summary>Bayrağın içeriği "yalnız IP engelleri" işaretini taşıyor mu.</summary>
-    public static bool IsIpBlocksOnlyFlag(string flagPath)
+    public static RetryFlag? NextFlag(FirewallBlockCleanupReport report, int previousAttempt)
     {
-        try { return File.ReadAllText(flagPath).Trim() == IpBlocksOnlyMarker; }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
+        if (report.Temiz || !report.Measured || report.Remaining.Count == 0) return null;
+        return previousAttempt + 1 >= MaxRetryBoots ? null : new RetryFlag(previousAttempt + 1, [.. report.Remaining]);
     }
+
+    /// <summary>Bayrak bir yeniden deneme bayrağıysa içeriğini okur; olağan (boş) bayrak ya da okunamayan içerik için null.</summary>
+    public static RetryFlag? TryReadRetryFlag(string flagPath)
+    {
+        try
+        {
+            var node = JsonNode.Parse(File.ReadAllText(flagPath));
+            var rules = (node?["rules"] as JsonArray)?.Select(item => item?.GetValue<string>() ?? string.Empty)
+                .Where(name => name.StartsWith(IpBlockService.RulePrefix, StringComparison.Ordinal)).ToArray();
+            var attempt = node?["attempt"]?.GetValue<int>();
+            return rules is null || attempt is null ? null : new RetryFlag(attempt.Value, rules);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    public static string SerializeRetryFlag(RetryFlag flag) =>
+        new JsonObject { ["attempt"] = flag.Attempt, ["rules"] = new JsonArray([.. flag.Rules.Select(name => (JsonNode?)JsonValue.Create(name))]) }.ToJsonString();
 
     public static async Task<FirewallBlockCleanupReport> ClearAsync(
         string stateFilePath,
         IIpBlockRuleWriter ruleWriter,
         ILogger logger,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? onlyRules = null)
     {
         if (!File.Exists(stateFilePath))
         {
@@ -71,7 +90,9 @@ public static class IpBlockRecovery
         foreach (var node in entries)
         {
             var name = node?["ruleName"]?.GetValue<string>();
-            if (node is null || string.IsNullOrWhiteSpace(name) || !name.StartsWith(IpBlockService.RulePrefix, StringComparison.Ordinal))
+            // onlyRules verilmişse (yeniden deneme) YALNIZ o adlar işlenir: kurtarmadan sonra eklenen yeni engeller korunur.
+            if (node is null || string.IsNullOrWhiteSpace(name) || !name.StartsWith(IpBlockService.RulePrefix, StringComparison.Ordinal) ||
+                (onlyRules is not null && !onlyRules.Contains(name, StringComparer.Ordinal)))
             {
                 if (node is not null)
                 {

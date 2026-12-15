@@ -551,7 +551,8 @@ static async Task ApplyAccessRecoveryFlagAsync(
         }
 
         // Önceki açılışta yalnız IP engelleri kalmış (silinememiş) ise sadece onlar yeniden denenir (madde 56).
-        var onlyIpBlocks = AdaPanel.Infrastructure.Firewall.IpBlockRecovery.IsIpBlocksOnlyFlag(flagPath);
+        var retryFlag = AdaPanel.Infrastructure.Firewall.IpBlockRecovery.TryReadRetryFlag(flagPath);
+        var onlyIpBlocks = retryFlag is not null;
 
         var locked = onlyIpBlocks
             ? []
@@ -605,7 +606,8 @@ static async Task ApplyAccessRecoveryFlagAsync(
             ipBlocksCleared = await AdaPanel.Infrastructure.Firewall.IpBlockRecovery.ClearAsync(
                 Path.Combine(dataRoot, "config", "ip-blocklist.json"),
                 new AdaPanel.Infrastructure.Firewall.PowerShellIpBlockRuleWriter(),
-                logger);
+                logger,
+                onlyRules: retryFlag?.Rules);
         }
         catch (Exception ipBlockException)
         {
@@ -620,14 +622,19 @@ static async Task ApplyAccessRecoveryFlagAsync(
         await dbContext.SaveChangesAsync();
         // Bayrak ANCAK IP engellerinin hepsi kalktıysa silinir (madde 56). Kaldırılamayan/ölçülemeyen varsa kalır
         // ve "yalnız IP engelleri" işaretiyle yeniden yazılır: sonraki açılış yalnız onları yeniden dener.
-        if (AdaPanel.Infrastructure.Firewall.IpBlockRecovery.ShouldDeleteFlag(ipBlocksCleared))
+        var nextFlag = AdaPanel.Infrastructure.Firewall.IpBlockRecovery.NextFlag(ipBlocksCleared, retryFlag?.Attempt ?? 0);
+        if (nextFlag is null)
         {
             File.Delete(flagPath);
+            if (!ipBlocksCleared.Temiz)
+                logger.LogError("Erişim kurtarma: IP engelleri tam kaldırılamadı ve bayrak SİLİNDİ (liste okunamadı ya da {Max} açılış denendi): {IpBlocks}. Kalan kuralları elle kaldırın.",
+                    AdaPanel.Infrastructure.Firewall.IpBlockRecovery.MaxRetryBoots, ipBlocksCleared.Describe());
         }
         else
         {
-            File.WriteAllText(flagPath, AdaPanel.Infrastructure.Firewall.IpBlockRecovery.IpBlocksOnlyMarker);
-            logger.LogWarning("Erişim kurtarma: bazı IP engelleri kaldırılamadı ya da ölçülemedi; bayrak KALDI ve sonraki açılışta yeniden denenecek: {IpBlocks}", ipBlocksCleared.Describe());
+            File.WriteAllText(flagPath, AdaPanel.Infrastructure.Firewall.IpBlockRecovery.SerializeRetryFlag(nextFlag));
+            logger.LogWarning("Erişim kurtarma: bazı IP engelleri kaldırılamadı; bayrak KALDI ve yalnız bu kurallar sonraki açılışta yeniden denenecek (deneme {Attempt}/{Max}): {IpBlocks}",
+                nextFlag.Attempt, AdaPanel.Infrastructure.Firewall.IpBlockRecovery.MaxRetryBoots, ipBlocksCleared.Describe());
         }
 
         // Kurtarma kolunun kendi cumlesi ARTIK OLCUMDEN geliyor: kaldirilamayan kural varsa

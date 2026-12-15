@@ -60,28 +60,48 @@ public sealed class IpBlockRecoveryTests : IDisposable
         Assert.Equal("{bozuk", File.ReadAllText(yol));
     }
 
+    private static AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport Rapor(bool olculdu, string[] kalan)
+        => new(olculdu, [], kalan);
+
     [Fact]
-    public void Bayrak_yalniz_IP_engellerinin_hepsi_kalktiysa_silinir()
+    public void Bayrak_yalniz_silinemeyen_kurallarin_adiyla_ve_en_cok_3_acilis_kalir()
     {
-        var F = typeof(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport);
-        Assert.True(IpBlockRecovery.ShouldDeleteFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Bos));
-        Assert.True(IpBlockRecovery.ShouldDeleteFlag(new AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport(true, ["a"], [])));
-        // Silinemeyen kural kaldi: bayrak KALIR, sonraki acilista yeniden denenir.
-        Assert.False(IpBlockRecovery.ShouldDeleteFlag(new AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport(true, ["a"], ["b"])));
-        // Olculemedi: "temiz" denemez.
-        Assert.False(IpBlockRecovery.ShouldDeleteFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi));
-        Assert.NotNull(F);
+        Assert.Null(IpBlockRecovery.NextFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Bos, 0));
+        // Olculemedi (liste okunamadi): adi bilinmeyen kurali sonsuza dek aramayiz.
+        Assert.Null(IpBlockRecovery.NextFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi, 0));
+
+        var ilk = IpBlockRecovery.NextFlag(Rapor(true, ["AdaPanel IpBlock 1"]), 0);
+        Assert.Equal(1, ilk!.Attempt);
+        Assert.Equal(["AdaPanel IpBlock 1"], ilk.Rules);
+        var ikinci = IpBlockRecovery.NextFlag(Rapor(true, ["AdaPanel IpBlock 1"]), ilk.Attempt);
+        Assert.Equal(2, ikinci!.Attempt);
+        Assert.Null(IpBlockRecovery.NextFlag(Rapor(true, ["AdaPanel IpBlock 1"]), ikinci.Attempt));   // 3. acilista birakilir
     }
 
     [Fact]
-    public void Yalniz_IP_engelleri_isareti_okunur_ve_bos_ya_da_eksik_bayrak_isaret_sayilmaz()
+    public void Yeniden_deneme_bayragi_yazilir_okunur_ve_olagan_bayrak_yeniden_deneme_sayilmaz()
     {
         var yol = Path.Combine(kok, "recover-access.flag");
-        File.WriteAllText(yol, IpBlockRecovery.IpBlocksOnlyMarker);
-        Assert.True(IpBlockRecovery.IsIpBlocksOnlyFlag(yol));
+        File.WriteAllText(yol, IpBlockRecovery.SerializeRetryFlag(new IpBlockRecovery.RetryFlag(2, ["AdaPanel IpBlock 7", "baska ad"])));
+        var okunan = IpBlockRecovery.TryReadRetryFlag(yol);
+        Assert.Equal(2, okunan!.Attempt);
+        Assert.Equal(["AdaPanel IpBlock 7"], okunan.Rules);   // panelin olmayan ad elenir
         File.WriteAllText(yol, "");
-        Assert.False(IpBlockRecovery.IsIpBlocksOnlyFlag(yol));
-        Assert.False(IpBlockRecovery.IsIpBlocksOnlyFlag(Path.Combine(kok, "yok.flag")));
+        Assert.Null(IpBlockRecovery.TryReadRetryFlag(yol));
+        Assert.Null(IpBlockRecovery.TryReadRetryFlag(Path.Combine(kok, "yok.flag")));
+    }
+
+    [Fact]
+    public async Task Yeniden_denemede_kurtarmadan_sonra_eklenen_yeni_engele_dokunulmaz()
+    {
+        var yol = Dosya("[{\"ruleName\":\"AdaPanel IpBlock eski\"},{\"ruleName\":\"AdaPanel IpBlock yeni\"}]");
+        var yazici = new SahteYazici();
+
+        var rapor = await IpBlockRecovery.ClearAsync(yol, yazici, NullLogger.Instance, onlyRules: ["AdaPanel IpBlock eski"]);
+
+        Assert.Equal(["AdaPanel IpBlock eski"], yazici.Denenen);
+        Assert.Contains("AdaPanel IpBlock yeni", File.ReadAllText(yol));
+        Assert.Equal(["AdaPanel IpBlock eski"], rapor.Removed);
     }
 
     [Fact]
