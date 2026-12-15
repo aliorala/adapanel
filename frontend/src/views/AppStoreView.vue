@@ -382,10 +382,12 @@ async function install(templateId: string) {
       if (!current()) return;
       if (extractApiMessage(error) !== "store.site_has_content") throw error;
       if (!canContinue()) return;
+      const existingCount = /Existing file count: (\d+)/.exec(extractApiDetails(error))?.[1];
       const approved = await confirm({
         title: t("panel.confirm.cleanInstallTitle", { name: siteName }),
         message: t("panel.appStore.cleanInstallConfirm"),
-        impact: [`${t("panel.files.siteLabel")}: ${siteName}`, `${t("panel.appStore.application")}: ${template.displayName}`],
+        impact: [`${t("panel.files.siteLabel")}: ${siteName}`, `${t("panel.appStore.application")}: ${template.displayName}`,
+          ...(existingCount ? [t("panel.appStore.existingContentCount", { count: existingCount })] : [])],
         requireText: siteName,
         confirmLabel: t("panel.appStore.install")
       });
@@ -401,7 +403,10 @@ async function install(templateId: string) {
     wpAdmin.adminUrl = result.adminUrl || "";
     wpAdmin.adminUser = result.adminUser || "";
     wpAdmin.adminPassword = result.adminPassword || "";
-    const installationMessage = t(result.requiresManualSetup ? "panel.appStore.manualSetupRequired" : "panel.appStore.installed");
+    const backupNote = (result.previousEntryCount ?? 0) > 0
+      ? `\n\n${t("panel.appStore.backupTaken", { count: result.previousEntryCount, backup: result.backupPath || result.backupId || "-", folder: result.preservedFolder || "-" })}`
+      : "";
+    const installationMessage = t(result.requiresManualSetup ? "panel.appStore.manualSetupRequired" : "panel.appStore.installed") + backupNote;
     showNotice(installationMessage, result.requiresManualSetup === true);
     try {
       await sitesStore.fetchSites();

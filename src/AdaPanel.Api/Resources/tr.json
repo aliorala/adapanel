@@ -244,6 +244,8 @@
   "store.target_required": "Şablon kurulumu için hedef site veya hedef yol gerekli.",
   "store.site_required": "Laravel kurulumu için bir IIS sitesi secilmelidir.",
   "store.site_has_content": "Seçilen site boş değil. Mevcut dosyaları yedekleyip temizledikten sonra kurulumu yeniden deneyin.",
+  "store.backup_failed": "Kurulum başlatılmadı: siteyi üzerine kurmadan önce yedeği alınamadı. Hiçbir dosya değiştirilmedi. Yedek ayarlarını kontrol edip tekrar deneyin.",
+  "store.backup_unavailable": "Kurulum başlatılmadı: yedek hizmeti kullanılamıyor, bu yüzden dolu sitenin üzerine kurulum yapılmadı.",
   "store.php_unsupported": "Laravel için PHP 8.3 veya daha yeni bir PHP bileşeni gerekli.",
   "store.dependencies_failed": "Laravel için gereken PHP, Composer veya IIS URL Rewrite bileşenleri hazırlanamadı.",
   "store.invalid_laravel_package": "Indirilen Laravel projesi beklenen dosyaları icermiyor.",

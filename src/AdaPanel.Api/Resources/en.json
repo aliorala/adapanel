@@ -244,6 +244,8 @@
   "store.target_required": "A target site or target path is required to install a template.",
   "store.site_required": "An IIS site must be selected to install Laravel.",
   "store.site_has_content": "The selected site is not empty. Back up and clear its existing files before trying again.",
+  "store.backup_failed": "The installation was not started: the site could not be backed up before installing over it. No files were changed. Check the backup settings and try again.",
+  "store.backup_unavailable": "The installation was not started: the backup service is unavailable, so nothing was installed over the existing site.",
   "store.php_unsupported": "Laravel requires PHP 8.3 or a newer PHP component.",
   "store.dependencies_failed": "The PHP, Composer, or IIS URL Rewrite components required by Laravel could not be prepared.",
   "store.invalid_laravel_package": "The downloaded Laravel project does not contain the expected files.",

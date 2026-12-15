@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AdaPanel.Core.Common;
+using AdaPanel.Core.Dtos.Backup;
 using AdaPanel.Core.Dtos.Components;
 using AdaPanel.Core.Dtos.Databases;
 using AdaPanel.Core.Dtos.Php;
@@ -30,7 +31,10 @@ public sealed class AppStoreService(
     IDatabaseService databaseService,
     ISchedulerService schedulerService,
     IOptions<PanelRuntimeOptions> runtimeOptions,
-    ILogger<AppStoreService> logger) : IAppStoreService
+    ILogger<AppStoreService> logger,
+    // H1-12: "üstüne kur" öncesi site dosyası yedeği için. İsteğe bağlı: verilmezse (dar testler) yedek
+    // gerektiren kurulum KAPALI BAŞARISIZ olur; sessizce yedeksiz devam etmez.
+    IBackupService? backupService = null) : IAppStoreService
 {
     internal Func<string, CancellationToken, Task>? PrepareWordPressFiles { get; init; }
     private static readonly SemaphoreSlim LaravelInstallLock = new(1, 1);
@@ -256,6 +260,24 @@ public sealed class AppStoreService(
         var destination = await ResolveDestinationAsync(request, cancellationToken);
         Directory.CreateDirectory(destination);
 
+        // H1-12: hedef klasörde panelin koyduğu karşılama sayfası dışında bir şey varsa 409 ile durulur;
+        // yalnız açık onayla ("üstüne kur") ve ÖNCE yedek alındıktan sonra devam edilir.
+        var existing = ListUserContent(destination);
+        AppInstallBackupInfo? backupInfo = null;
+        if (existing.Count > 0)
+        {
+            if (!request.CleanInstall)
+            {
+                throw new AppException(
+                    "store.site_has_content",
+                    409,
+                    409,
+                    $"Existing file count: {existing.Count}\r\nExisting entries: {string.Join(", ", existing.Take(10))}");
+            }
+
+            backupInfo = await BackUpExistingContentAsync(request, destination, existing, cancellationToken);
+        }
+
         (string Url, string User, string Password)? wordpressAdmin = null;
         switch (template.Id)
         {
@@ -272,7 +294,8 @@ public sealed class AppStoreService(
                 await InstallDownloadableAppAsync(template, destination, cancellationToken);
                 break;
             case "plain-php":
-                await File.WriteAllTextAsync(Path.Combine(destination, "index.php"), "<?php phpinfo();", cancellationToken);
+                // phpinfo() HİÇ bırakılmaz: sürüm, yol ve ortam bilgisini herkese açar. Sıradan başlangıç sayfası.
+                await File.WriteAllTextAsync(Path.Combine(destination, "index.php"), PlainPhpStarterPage, cancellationToken);
                 break;
             case "aspnet-static":
                 await File.WriteAllTextAsync(Path.Combine(destination, "web.config"), """
@@ -306,8 +329,123 @@ public sealed class AppStoreService(
             RequiresManualSetup = template.Id == "wordpress" && wordpressAdmin is null,
             AdminUrl = wordpressAdmin?.Url ?? string.Empty,
             AdminUser = wordpressAdmin?.User ?? string.Empty,
-            AdminPassword = wordpressAdmin?.Password ?? string.Empty
+            AdminPassword = wordpressAdmin?.Password ?? string.Empty,
+            PreviousEntryCount = backupInfo?.EntryCount ?? 0,
+            BackupId = backupInfo?.BackupId ?? string.Empty,
+            BackupPath = backupInfo?.BackupPath ?? string.Empty,
+            PreservedFolder = backupInfo?.PreservedFolder ?? string.Empty
         };
+    }
+
+    internal const string PlainPhpStarterPage = """
+        <?php
+        // AdaPanel starter file: replace this file with your own application.
+        ?><!doctype html>
+        <html lang="en">
+        <head><meta charset="utf-8"><title>PHP site is ready</title></head>
+        <body><h1>PHP site is ready</h1><p>Replace <code>index.php</code> with your own application.</p></body>
+        </html>
+        """;
+
+    internal sealed record AppInstallBackupInfo(int EntryCount, string BackupId, string BackupPath, string PreservedFolder);
+
+    /// <summary>
+    /// Hedefteki müşteri içeriği: panelin siteye koyduğu karşılama sayfası (işaretli index.html) SAYILMAZ.
+    /// Boş klasör de sayılmaz. Okunamayan klasör "dolu" kabul edilir (kapalı başarısız).
+    /// </summary>
+    internal static IReadOnlyList<string> ListUserContent(string destination)
+    {
+        if (!Directory.Exists(destination))
+        {
+            return [];
+        }
+
+        var result = new List<string>();
+        foreach (var item in new DirectoryInfo(destination).EnumerateFileSystemInfos())
+        {
+            if (item is FileInfo file && string.Equals(file.Name, "index.html", StringComparison.OrdinalIgnoreCase) && IsPanelStarterPage(file))
+            {
+                continue;
+            }
+
+            result.Add(item.Name);
+        }
+
+        return result;
+    }
+
+    private static bool IsPanelStarterPage(FileInfo file)
+    {
+        try
+        {
+            return file.Length <= 64 * 1024 && File.ReadAllText(file.FullName).Contains(Iis.StarterPage.Marker, StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// "Üstüne kur" onayı sonrası: (1) varsa siteye bağlı mevcut yedek hizmetiyle dosya yedeği, (2) içeriği kardeş
+    /// "_yedek_" klasörüne taşıma. Biri başarısızsa kurulum HİÇ BAŞLAMAZ (hiçbir dosya değişmez).
+    /// </summary>
+    private async Task<AppInstallBackupInfo> BackUpExistingContentAsync(
+        InstallAppTemplateRequest request,
+        string destination,
+        IReadOnlyList<string> existing,
+        CancellationToken cancellationToken)
+    {
+        var backupId = string.Empty;
+        var backupPath = string.Empty;
+        if (!string.IsNullOrWhiteSpace(request.SiteName))
+        {
+            if (backupService is null)
+            {
+                throw new AppException("store.backup_unavailable", 500, 500);
+            }
+
+            try
+            {
+                var record = await backupService.BackupSiteAsync(new BackupSiteRequest
+                {
+                    SiteName = request.SiteName.Trim(),
+                    IncludeFiles = true,
+                    IncludeConfig = false,
+                    IncludeMail = false
+                }, cancellationToken);
+                if (record is null
+                    || string.IsNullOrWhiteSpace(record.Id)
+                    || record.Status.Contains("error", StringComparison.OrdinalIgnoreCase)
+                    || record.Status.Contains("fail", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new AppException("store.backup_failed", 500, 500, $"Status={record?.Status}");
+                }
+
+                backupId = record.Id;
+                backupPath = string.IsNullOrWhiteSpace(record.RemoteUri) ? record.Path : record.RemoteUri;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (AppException) { throw; }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "Kurulum öncesi site yedeği alınamadı, kurulum başlatılmadı: {Site}", request.SiteName);
+                throw new AppException("store.backup_failed", 500, 500, exception.Message);
+            }
+        }
+
+        var sideline = ContentSideline.BuildSiblingPath(destination, "yedek");
+        var wanted = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            ContentSideline.MoveAside(destination, sideline, item => wanted.Contains(item.Name));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new AppException("store.preserve_failed", 500, 500, $"Destination={destination}\r\n{exception.Message}");
+        }
+
+        return new AppInstallBackupInfo(existing.Count, backupId, backupPath, sideline);
     }
 
     // WordPress için gereken/önerilen PHP eklentileri. mysqli OLMADAN WordPress DB'ye HİÇ bağlanamaz (en kritik).
