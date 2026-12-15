@@ -23,6 +23,34 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
         store = new JsonFileStore(Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = root }));
     }
 
+    [Fact]
+    public async Task SqlFileOpenForWritingIsRefusedAndNothingRuns()
+    {
+        var source = Path.Combine(root, "busy.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        await using var writer = new FileStream(source, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        var calls = 0;
+        var error = await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(
+            new(store), "mariadb", "busy", source, false, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default));
+        Assert.Equal("database.restore_not_started", error.MessageKey);
+        Assert.Equal(0, calls);
+        await new MySqlRestoreJournal(store).EnsureCanStartAsync("mariadb", "busy", default);
+    }
+
+    [Fact]
+    public async Task SqlFileCannotBeWrittenWhileTheImportRuns()
+    {
+        var source = Path.Combine(root, "guarded.sql");
+        await File.WriteAllTextAsync(source, Sql);
+        Exception? writeError = null;
+        await MySqlRestoreExecutor.ExecuteAsync(new(store), "mariadb", "guarded", source, false, (_, _) =>
+        {
+            writeError = Record.Exception(() => { using var w = new FileStream(source, FileMode.Open, FileAccess.Write, FileShare.ReadWrite); });
+            return Task.FromResult(new CommandResult());
+        }, default);
+        Assert.IsType<IOException>(writeError);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

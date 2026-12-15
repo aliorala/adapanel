@@ -38,6 +38,16 @@ internal static partial class MySqlRestoreExecutor
             ct.ThrowIfCancellationRequested();
             // Every database the dump can write to is locked (USE, CREATE DATABASE, db.table names), plus the
             // named target. If the scope cannot be derived safely the whole engine is locked.
+            // The file is held closed to writers from the scan until the import ends, so what was scanned is what runs.
+            FileStream guard;
+            try { guard = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None); }
+            catch (IOException error)
+            {
+                throw new AppException("database.restore_not_started", 503, 503,
+                    "No SQL was executed; the SQL file is open for writing by another program. " + error.Message);
+            }
+
+            using var guardLifetime = guard;
             var scan = await MySqlDumpScope.ScanAsync(input, ct);
             var scopes = ScopesFor(database, scan);
             await journal.EnsureCanStartAsync(engine, scopes, ct);
