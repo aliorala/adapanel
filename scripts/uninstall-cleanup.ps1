@@ -395,6 +395,38 @@ function Remove-AdaAgacGuvenli {
     }
 }
 
+# --- PANELIN KURDUGU SERVIS MI? ------------------------------------------------------------------
+#
+# "docker" GENEL bir ad: yonetici Docker'i panelden BAGIMSIZ kurmus olabilir (Docker Desktop, resmi kurulum). Tam kaldirma
+# eskiden adi "docker" olan servisi kosulsuz siliyordu -- panelin kurmadigi bir servisi (madde 72). Panel docker'i
+# `dockerd.exe --register-service` ile kendi klasorunun ALTINDAN kaydeder (components.json: %ProgramData%\AdaPanel\runtimes\docker).
+# KANIT = servisin ImagePath'i DataRoot ya da InstallDir ALTINDA. Kanit yoksa (yol okunamadi ya da baska bir yerde) SILINMEZ.
+function Test-AdaServisPanelinKurdugu {
+    param(
+        [string] $ImagePath,
+        [string] $DataRoot,
+        [string] $InstallDir
+    )
+    if ([string]::IsNullOrWhiteSpace($ImagePath)) { return $false }
+    $text = $ImagePath.Trim()
+    if ($text.StartsWith('"')) {
+        $close = $text.IndexOf('"', 1)
+        if ($close -lt 1) { return $false }
+        $exe = $text.Substring(1, $close - 1)
+    } else {
+        $dot = $text.IndexOf(".exe", [System.StringComparison]::OrdinalIgnoreCase)
+        if ($dot -lt 0) { return $false }
+        $exe = $text.Substring(0, $dot + 4)
+    }
+    try { $full = [System.IO.Path]::GetFullPath([System.Environment]::ExpandEnvironmentVariables($exe)) } catch { return $false }
+    foreach ($root in @($DataRoot, $InstallDir)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        try { $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\') + '\' } catch { continue }
+        if ($full.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
 if ($DefineFunctionsOnly) { return }
 
 # =============================================================================================
@@ -477,6 +509,15 @@ foreach ($serviceName in $serviceNames) {
     Invoke-AdaAdim "Servis kaldirildi: $serviceName" {
         $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
         if (-not $service) { return "yok" }
+
+        # Genel adli servis ("docker"): yalniz PANELIN kurdugu silinir; kanit yoksa dokunulmaz (madde 72).
+        if ($serviceName -eq "docker") {
+            $imagePath = $null
+            try { $imagePath = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name ImagePath -ErrorAction Stop).ImagePath } catch { }
+            if (-not (Test-AdaServisPanelinKurdugu -ImagePath $imagePath -DataRoot $DataRoot -InstallDir $InstallDir)) {
+                return "KORUNDU: panelin kurdugu kanitlanamadi (ImagePath: $imagePath)"
+            }
+        }
 
         Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
         for ($attempt = 0; $attempt -lt 20; $attempt++) {

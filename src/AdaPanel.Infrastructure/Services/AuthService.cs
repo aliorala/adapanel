@@ -651,7 +651,7 @@ public sealed class AuthService(
         // düşülüyordu; `Host` istemcinin serbest metnidir, yani belirteci yabancı bir ana ada
         // götüren bir bağlantı ürettirilebilirdi. Yedek kaldırıldı ve hiçbir şey kaybolmadı:
         // `PanelPreferencesService` `ServerAddress`'i asla boş bırakmaz (bkz. PanelAddress belgesi).
-        var url = PanelAddress.BuildBaseUrl(preferences.ServerAddress, preferences.PreferredHttpsPort)
+        var url = PanelAddress.BuildBaseUrl(preferences.LinkServerAddress, preferences.LinkPort)
             + $"/api/v1/auth/sso?token={Uri.EscapeDataString(token)}";
 
         // BELİRTEÇ KAYDA YAZILMAZ; yalnız kimin kimin adına, ne zamana kadar geçerli bir bağlantı

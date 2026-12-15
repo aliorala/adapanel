@@ -893,6 +893,102 @@ public sealed class ComponentRecoveryTests : IDisposable
         return proxy;
     }
 
+    // ---- Orta dalga B1/B2/B3 (bileşen bakiyeleri) ----
+
+    /// <summary>GetStateAsync'i FIRLATAN çalışma katmanı (B2); gerisi sahteye gider.</summary>
+    private sealed class StateThrowingRuntime(FakeRuntime inner) : IComponentRuntimeOps
+    {
+        public Task StopAsync(string serviceName, string installDirectory, CancellationToken ct) => inner.StopAsync(serviceName, installDirectory, ct);
+        public Task StopKeepingRegistrationAsync(string serviceName, string installDirectory, CancellationToken ct) => inner.StopKeepingRegistrationAsync(serviceName, installDirectory, ct);
+        public Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken ct) => throw new IOException("service control manager is not reachable");
+        public Task<RuntimeState> GetServiceStateAsync(string serviceName, CancellationToken ct) => inner.GetServiceStateAsync(serviceName, ct);
+        public Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken ct) => inner.WaitStoppedAsync(serviceName, timeout, ct);
+        public Task StartExistingAsync(string serviceName, CancellationToken ct) => inner.StartExistingAsync(serviceName, ct);
+        public Task RegisterAsync(ComponentManifestItemDto component, string installDirectory, string password, CancellationToken ct) => inner.RegisterAsync(component, installDirectory, password, ct);
+        public Task MeasureAsync(ComponentManifestItemDto component, string installDirectory, string password, bool strict, CancellationToken ct) => inner.MeasureAsync(component, installDirectory, password, strict, ct);
+    }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("preserve")]
+    public async Task B1_when_stopping_or_setting_data_aside_fails_a_service_that_was_running_is_restarted_and_measured(string failingStep)
+    {
+        var outcome = new ComponentBootstrapper.StagedReplacementOutcome { ServiceWasRunning = true };
+        var restarted = 0;
+
+        var error = await Assert.ThrowsAsync<IOException>(() => Create().StopAndSetAsideAsync(
+            RedisSvc, outcome, hadPrevious: true,
+            stopAsync: _ => failingStep == "stop" ? throw new IOException("stop failed") : Task.CompletedTask,
+            preserve: () => failingStep == "preserve" ? throw new IOException("move failed") : null!,
+            restoreOldAsync: () => { restarted++; return Task.CompletedTask; },
+            default));
+
+        Assert.Contains("failed", error.Message);
+        Assert.Equal(1, restarted);
+        Assert.True(outcome.PreviousRunning);
+        Assert.True(outcome.PreviousUntouched);
+    }
+
+    [Fact]
+    public async Task B1_a_service_that_was_deliberately_stopped_is_not_started_and_a_failed_restart_is_never_reported_as_running()
+    {
+        var stoppedBefore = new ComponentBootstrapper.StagedReplacementOutcome { ServiceWasRunning = false };
+        var started = 0;
+        await Assert.ThrowsAsync<IOException>(() => Create().StopAndSetAsideAsync(
+            RedisSvc, stoppedBefore, true, _ => throw new IOException("stop failed"), () => null!, () => { started++; return Task.CompletedTask; }, default));
+        Assert.Equal(0, started);
+
+        var runningBefore = new ComponentBootstrapper.StagedReplacementOutcome { ServiceWasRunning = true };
+        var failure = await Assert.ThrowsAsync<AppException>(() => Create().StopAndSetAsideAsync(
+            RedisSvc, runningBefore, true, _ => throw new IOException("stop failed"), () => null!, () => throw new IOException("port busy"), default));
+        Assert.Equal("software.update_rollback_failed", failure.MessageKey);
+        Assert.False(runningBefore.PreviousRunning);
+    }
+
+    [Fact]
+    public async Task B2_when_the_service_state_cannot_be_read_the_untouched_healthy_old_version_stays_installed_with_the_error()
+    {
+        SeedRedis();
+        var row = AddRow("redis", Install, "", "5.0.14");
+        var service = Create();
+        service.Runtime = new StateThrowingRuntime(new FakeRuntime());
+        var outcome = new ComponentBootstrapper.StagedReplacementOutcome();
+
+        await Assert.ThrowsAsync<IOException>(() => service.ApplyStagedReplacementAsync(
+            RedisSvc, Install, outcome, _ => Task.CompletedTask, _ => Task.CompletedTask, () => Task.CompletedTask, () => Task.CompletedTask, default));
+        Assert.True(outcome.PreviousUntouched);
+
+        await service.RecordInstallFailureAsync(RedisSvc, Install, row, installationFilesChanged: true, outcome, "state unreadable", default);
+
+        var saved = await db.InstalledComponents.AsNoTracking().SingleAsync();
+        Assert.Equal(ComponentInstallStatus.Installed, saved.Status);
+        Assert.Equal("state unreadable", saved.LastError);
+        Assert.Equal("OLD binary", File.ReadAllText(Path.Combine(Install, "bin", "redis-server.exe")));
+    }
+
+    [Fact]
+    public async Task B3_a_record_whose_folder_has_no_program_and_whose_undo_was_blocked_by_a_lock_is_not_marked_installed()
+    {
+        AddRow("redis", Install, "", "5.0.14");
+        SeedRedis();
+        var swap = ComponentSwap.Begin(SwapJournals, "redis", Install, "AdaRedis");
+        Write(swap.StagingDirectory, "readme.txt", "new package without a program");
+        swap.MarkRuntimeStopping();
+        swap.Activate(["data"]);
+        var repaired = 0;
+
+        // Durdurma düşer -> dosyalar kilitli sayılır -> InPlaceRepair; klasörde .exe yok.
+        await Worker(out _).RecoverAsync(default,
+            repair: (_, _, _) => { repaired++; return Task.CompletedTask; },
+            runtime: new FakeRuntime { OnStop = (_, _) => throw new IOException("locked") });
+
+        var saved = await db.InstalledComponents.AsNoTracking().SingleAsync();
+        Assert.Equal(ComponentInstallStatus.Failed, saved.Status);
+        Assert.Contains("NOT marked installed", saved.LastError);
+        Assert.Equal(0, repaired);
+        Assert.NotEmpty(Directory.GetFiles(SwapJournals)); // günlük kalır: sonraki açılışta yeniden denenir
+    }
+
     private sealed class Plain : ISecretProtector
     {
         public string Protect(string plaintext) => "protected:" + plaintext;

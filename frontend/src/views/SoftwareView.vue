@@ -303,6 +303,7 @@
 <script setup lang="ts">
 import { getFormattingLocale } from '../utils/locale';
 import { componentNote } from '../utils/componentNote';
+import { restartsOnUpdate } from '../utils/componentUpdate';
 import { computed, onMounted, onScopeDispose, ref, watch } from "vue";
 import { CanceledError } from "axios";
 import { getSessionEpoch } from "../api/client";
@@ -615,17 +616,47 @@ function installationConfirmed(result: ComponentInstallResult, componentId: stri
     measured?.status.toLowerCase() === "installed" && !!measured.version && (!result.version || measured.version === result.version);
 }
 
-async function runInstall(componentId: string, force: boolean, context: number) {
+// Dönüş "major": sunucu ana sürüm atlamasını onaysız reddetti. İkinci soru BURADA sorulmaz: çağıran, ilk onay penceresi KAPANDIKTAN
+// sonra sorar (ConfirmDialog aynı anda tek pencere açar; içeriden ikinci confirm() sessizce false dönerdi).
+async function runInstall(componentId: string, force: boolean, context: number, allowMajorUpgrade = false): Promise<"major" | undefined> {
   installationResult.value = null;
   showNotice("", false);
   try {
-    const work = force ? softwareStore.installComponent(componentId, true) : softwareStore.installComponent(componentId);
+    const work = allowMajorUpgrade ? softwareStore.installComponent(componentId, true, true)
+      : force ? softwareStore.installComponent(componentId, true) : softwareStore.installComponent(componentId);
     const result = await pollProgressWhile(work, context);
     if (!contextCurrent(context)) return;
     showInstallationResult(force ? "update" : "install", [result]);
   } catch (error) {
+    // ANA SÜRÜM atlaması (ör. 4.x -> 5.x): sunucu onaysız reddetti (hiçbir şeye dokunulmadı). Kullanıcıya SORULUR;
+    // yalnız onaylarsa aynı güncelleme allowMajorUpgrade ile yeniden gönderilir (madde 70).
+    if (contextCurrent(context) && force && !allowMajorUpgrade && extractApiMessage(error) === MAJOR_UPGRADE_KEY) {
+      return "major";
+    }
     if (contextCurrent(context)) handleInstallationError(error, force ? "update" : "install");
   }
+}
+
+const MAJOR_UPGRADE_KEY = "software.major_upgrade_confirmation_required";
+
+async function confirmMajorUpgrade(componentId: string, context: number) {
+  const target = manifestRows.value.find(row => row.id === componentId);
+  let invoked = false;
+  const accepted = await confirm({
+    title: t("panel.software.majorUpdateConfirmTitle"),
+    message: t("panel.software.majorUpdateConfirmMessage"),
+    confirmLabel: t("panel.software.update"),
+    busyLabel: t("panel.software.installing"),
+    tone: "neutral",
+    impact: [`${target?.displayName ?? componentId}: ${target?.installed?.version ?? "?"} → ${target?.installed?.availableVersion ?? "?"}`],
+    action: async () => {
+      if (invoked || !contextCurrent(context)) return;
+      invoked = true;
+      await runInstall(componentId, true, context, true);
+    }
+  });
+  // Reddedildi: hiçbir şey gönderilmedi; kullanıcı sessiz kapanış yerine "güncellenmedi" görür.
+  if (!accepted && !invoked && contextCurrent(context)) showNotice(t("panel.software.majorUpdateDeclined"), false);
 }
 
 function showInstallationResult(kind: InstallationResult["kind"], results: ComponentInstallResult[], refreshFailed = false) {
@@ -656,7 +687,7 @@ function handleInstallationError(error: unknown, kind: InstallationResult["kind"
 
 // Servisi olan bileşenler (veritabanı motorları, mail, önbellek) yükseltme sırasında KISA SÜRE DURUR.
 // Bunu sessizce yapmak yanlış olur; onay isteriz. Servissiz araçlar (phpMyAdmin, win-acme...) doğrudan.
-const RESTARTS_ON_UPDATE = ["mysql-8", "mariadb-11", "postgresql-16", "stalwart-mail", "redis", "memcached", "docker", "nginx"];
+// Hangi bileşenlerin durduğu TEK yerde (utils/componentUpdate.ts): elle yazılmış kimlik listesi manifestle ayrışmıştı.
 
 async function updateComponent(item: { id: string; installed?: { version?: string; availableVersion?: string } | null; displayName?: string }) {
   const componentId = item.id;
@@ -672,11 +703,11 @@ async function updateComponent(item: { id: string; installed?: { version?: strin
   const action = async () => {
     if (invoked || !confirmed()) return;
     invoked = true;
-    await runInstall(componentId, true, context);
+    majorNeeded = (await runInstall(componentId, true, context)) === "major";
   };
+  let majorNeeded = false;
   try {
-    if (!RESTARTS_ON_UPDATE.includes(componentId.toLowerCase())) { await action(); return; }
-    await confirm({
+    if (restartsOnUpdate(target)) await confirm({
       title: t("panel.software.updateConfirmTitle"),
       message: t("panel.software.updateConfirmMessage"),
       confirmLabel: t("panel.software.update"),
@@ -688,6 +719,9 @@ async function updateComponent(item: { id: string; installed?: { version?: strin
       ],
       action
     });
+    else await action();
+    // Ana sürüm onayı, ilk pencere KAPANDIKTAN sonra sorulur (servisli ve servissiz bileşende aynı yol).
+    if (majorNeeded) await confirmMajorUpgrade(componentId, context);
   } finally {
     busy.value = false;
   }

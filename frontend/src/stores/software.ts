@@ -175,12 +175,12 @@ export const useSoftwareStore = defineStore("software", {
     },
     // force: bileşen zaten kurulu ve sağlıklıysa sunucu kurulumu ATLAR. Sürüm yükseltmesi tam
     // olarak bu atlamayı aşmak ister — "Güncelle" düğmesi force=true gönderir, ilk kurulum göndermez.
-    async installComponent(componentId: string, force = false) {
+    async installComponent(componentId: string, force = false, allowMajorUpgrade = false) {
       const request = beginRequest(this, "installingComponentId", true);
       this.installingComponentId = componentId;
 
       try {
-        const result = await installSoftwareComponent(componentId, force).catch(async error => {
+        const result = await (allowMajorUpgrade ? installSoftwareComponent(componentId, force, true) : installSoftwareComponent(componentId, force)).catch(async error => {
           // Failed attempts can alter server records. Refresh once, only in their
           // originating session, while preserving the original install failure.
           finishCatalogWrite(request);

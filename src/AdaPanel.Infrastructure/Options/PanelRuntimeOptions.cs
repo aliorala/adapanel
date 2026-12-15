@@ -12,6 +12,13 @@ public sealed class PanelRuntimeOptions
 
     public int PreferredHttpsPort { get; set; } = 8888;
 
+    /// <summary>
+    /// Panelin BAŞLANGIÇTA gerçekten dinlediği port (Program.cs ölçer; yapılandırmadan okunmaz). 0 = ölçülmedi.
+    /// <see cref="PreferredHttpsPort"/> yalnız TERCİHTİR: servis komut satırındaki <c>--urls</c> portu kazanır, yani
+    /// ayardan değiştirilen port yeniden başlatmada bile uygulanmaz (madde 73). E-posta bağlantıları bu değeri kullanır.
+    /// </summary>
+    public int ActiveHttpsPort { get; set; }
+
     public string SecureEntryPath { get; set; } = "panel";
 
     public bool AllowHttpFallback { get; set; }

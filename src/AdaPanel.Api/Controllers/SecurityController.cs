@@ -138,7 +138,7 @@ public sealed class SecurityController(
         await AuditSiteSecurityAsync(
             "security.site_rate_limit_changed",
             siteName,
-            $"Istek hizi siniri ayarlandi (istenen={request.RequestsPerMinute}/dk)",
+            request.RequestsPerMinute == 0 ? "Istek hizi siniri kaldirildi (0 = kapali)" : $"Istek hizi siniri ayarlandi (istenen={request.RequestsPerMinute}/dk)",
             configuration);
         return Ok(ApiResponse<SiteSecurityConfigurationDto>.Ok(configuration, "security.site_saved"));
     }

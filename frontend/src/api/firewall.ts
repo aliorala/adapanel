@@ -19,6 +19,10 @@ export type FirewallRule = {
    * kural yazıldı ama durumu doğrulanamadı. Listeleme yolundan gelen satırlarda her zaman true.
    */
   verified: boolean;
+  /** "İzin ver" ile kaldırılan PANELİN Block kuralları. */
+  removedBlockRules?: string[];
+  /** true = bir Block kuralı (panelin olmayan) portu HÂLÂ kapatıyor; null/undefined = ölçülemedi. */
+  stillBlocked?: boolean | null;
 };
 
 export type PortStatus = {
@@ -32,6 +36,9 @@ export type PortStatus = {
   listenScope: string;
   firewallAllowed: boolean;
   firewallMeasured?: boolean;
+  /** Etkin bir Block kuralı bu portu kapsıyor (Block, Allow'u ezer). `firewallBlockMeasured === false` ise anlamsız. */
+  firewallBlocked?: boolean;
+  firewallBlockMeasured?: boolean;
   listeningMeasured?: boolean;
 };
 

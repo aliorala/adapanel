@@ -628,6 +628,10 @@ public sealed partial class ReverseProxyService(
             {
                 runtimeOptions?.Value.PreferredHttpsPort ?? new AdaPanel.Infrastructure.Options.PanelRuntimeOptions().PreferredHttpsPort
             };
+            if (runtimeOptions?.Value.ActiveHttpsPort is > 0 and var activePanelPort)
+            {
+                panelPorts.Add(activePanelPort);
+            }
             if (context is not null)
             {
                 panelPorts.Add(context.Connection.LocalPort);

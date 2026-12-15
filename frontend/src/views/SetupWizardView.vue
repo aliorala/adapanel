@@ -128,7 +128,8 @@
         </label>
         <label>
           <span>{{ t("panel.form.port") }}</span>
-          <input v-model.number="setupForm.preferredHttpsPort" type="number" min="1" max="65535" required />
+          <input v-model.number="setupForm.preferredHttpsPort" type="number" min="1" max="65535" required readonly aria-readonly="true" />
+          <span class="meta">{{ t("panel.settings.httpsPortFixed", { port: setupForm.preferredHttpsPort }) }}</span>
         </label>
         <label class="checkbox">
           <input v-model="setupForm.installRecommendedComponents" type="checkbox" />
@@ -488,7 +489,8 @@
           </label>
           <label class="stacked-field">
             <span class="field-label">{{ t("panel.form.port") }}</span>
-            <input v-model.number="panelPreferences.preferredHttpsPort" type="number" min="1" max="65535" />
+            <input v-model.number="panelPreferences.preferredHttpsPort" type="number" min="1" max="65535" readonly aria-readonly="true" />
+            <span class="meta" data-testid="https-port-fixed">{{ t("panel.settings.httpsPortFixed", { port: panelPreferences.preferredHttpsPort }) }}</span>
           </label>
           <label class="stacked-field">
             <span class="field-label">{{ t("panel.settings.lockoutMinutes") }}</span>

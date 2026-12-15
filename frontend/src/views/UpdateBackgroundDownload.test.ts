@@ -13,7 +13,7 @@ vi.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string, values?: Record<
 const { confirm } = vi.hoisted(() => ({ confirm: vi.fn() }));
 vi.mock("../components/ConfirmDialog.vue", () => ({ useConfirm: () => ({ confirm }) }));
 type State = { status: UpdateStatus | null; busy: string; notice: string; noticeError: boolean; downloadRunning: boolean; canInstall: boolean; canDownload: boolean;
-  downloadUpdate(): Promise<void> };
+  downloadUpdate(): Promise<void>; cancelDownload(): Promise<void> };
 const download = (state: UpdateDownload["state"], extra: Partial<UpdateDownload> = {}): UpdateDownload =>
   ({ state, percent: null, errorKey: "", targetVersion: "0.8.76", startedAtUtc: null, updatedAtUtc: null, ...extra });
 const valid = (extra: Partial<UpdateStatus> = {}): UpdateStatus => ({ currentVersion: "0.8.75", latestVersion: "0.8.76", isUpdateAvailable: true, isCheckFailed: false, lastAttempt: null,
@@ -134,4 +134,20 @@ it("starts the download on the server, returns immediately and surfaces a later 
   expect(state.downloadRunning).toBe(false);
   expect(state.noticeError).toBe(true);
   expect(state.notice).toBe("update.checksum_mismatch");
+});
+
+it("cancels a stuck download on the server and shows the cancelled message instead of waiting forever", async () => {
+  let current = valid({ download: download("downloading", { percent: 40 }) });
+  read = () => current;
+  write = () => (current = valid({ download: download("failed", { errorKey: "update.download_cancelled", updatedAtUtc: "2026-10-04T10:00:01Z" }) }));
+  const state = await mount();
+  expect(state.downloadRunning).toBe(true);
+
+  await state.cancelDownload();
+  await flush();
+
+  expect(calls.some(config => config.method === "post" && String(config.url).endsWith("/update/cancel-download"))).toBe(true);
+  expect(state.downloadRunning).toBe(false);
+  expect(state.noticeError).toBe(true);
+  expect(state.notice).not.toBe("");
 });

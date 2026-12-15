@@ -80,8 +80,8 @@
                `tabular-nums` kaliyor: basamaklar satirdan satira ayni sutunda dursun. -->
           <span class="mono">{{ portLabel(p) }}</span>
           <span :class="['cell', listenClass(p)]">{{ listenLabel(p) }}</span>
-          <span :class="['cell', p.firewallMeasured === false ? 'warn' : p.firewallAllowed ? 'ok' : 'bad']">
-            {{ p.firewallMeasured === false ? t("panel.security.unmeasured") : p.firewallAllowed ? t("panel.firewall.ports.allowed") : t("panel.firewall.ports.missing") }}
+          <span :class="['cell', p.firewallMeasured === false ? 'warn' : isBlocked(p) ? 'bad' : p.firewallAllowed ? 'ok' : 'bad']">
+            {{ p.firewallMeasured === false ? t("panel.security.unmeasured") : isBlocked(p) ? t("panel.firewall.ports.blocked") : p.firewallAllowed ? t("panel.firewall.ports.allowed") : t("panel.firewall.ports.missing") }}
           </span>
           <span class="cell action-cell">
             <span :class="['dot', rowStatus(p)]"></span>
@@ -92,7 +92,7 @@
                  dusuyordu. Panelin gercek kucuk dugmesi `.compact` (30px). Ton da `secondary`
                  oldu: ServerHealth ("Yeniden baslat"), Cluster ("Test/Ac/Duzenle") ve bu satir
                  ayni rutbede satir eylemi; ucu de artik ayni gorunuyor. -->
-            <button v-if="p.firewallMeasured !== false && !p.firewallAllowed" class="secondary compact row-button" :disabled="busy" @click="openPort(p)">
+            <button v-if="p.firewallMeasured !== false && (!p.firewallAllowed || isBlocked(p))" class="secondary compact row-button" :disabled="busy" @click="openPort(p)">
               {{ t("panel.firewall.ports.open") }}
             </button>
           </span>
@@ -219,7 +219,7 @@ const requiredTotalCount = computed(() => portStatus.value.filter((p) => p.requi
 const requiredOpenCount = computed(
   () => portStatus.value.filter((p) => p.required && p.listeningMeasured !== false && p.firewallMeasured !== false && p.listening && p.firewallAllowed).length
 );
-const missingRequired = computed(() => portStatus.value.filter((p) => p.required && p.firewallMeasured !== false && !p.firewallAllowed));
+const missingRequired = computed(() => portStatus.value.filter((p) => p.required && p.firewallMeasured !== false && (!p.firewallAllowed || isBlocked(p))));
 
 /**
  * PANELİN KENDİ PORTU — TAHMİN DEĞİL, ÖLÇÜM.
@@ -353,8 +353,14 @@ function listenClass(p: PortStatus) {
   return p.listenScope === "loopback" ? "warn" : "ok";
 }
 
+// Windows'ta Block, Allow'u ezer: etkin bir Block kuralı varsa port "izinli" DEĞİLDİR (okunamadıysa bilinmez, engel sayılmaz).
+function isBlocked(p: PortStatus): boolean {
+  return p.firewallBlockMeasured !== false && p.firewallBlocked === true;
+}
+
 function rowStatus(p: PortStatus): "ok" | "warn" | "problem" | "unused" {
   if (p.firewallMeasured === false || p.listeningMeasured === false) return "warn";
+  if (isBlocked(p)) return "problem";
   // Aralık (FTP pasif): dinleme istek anında olur; durum yalnızca firewall'a bakar.
   if (p.rangeEnd > 0) {
     return p.firewallAllowed ? "ok" : "warn";
@@ -379,6 +385,7 @@ async function openPort(p: PortStatus) {
     const result = await allowPort(p.port, p.protocol || "TCP", `AdaPanel ${serviceName(p.serviceKey)} ${p.port}`);
     if (!context.current()) return;
     if (!result.verified) { showNotice(t("panel.firewall.savedUnverified"), true); return; }
+    if (result.stillBlocked === true) { await refreshAll(); if (context.current()) showNotice(t("panel.firewall.ports.stillBlocked"), true); return; }
     if (await refreshAll() && context.current()) showNotice(t("panel.firewall.ports.opened"), false);
   } catch (error) {
     if (context.current()) showNotice(resolveApiMessage(error), true);
@@ -398,6 +405,7 @@ async function openAllMissing() {
       const result = await allowPort(p.port, p.protocol || "TCP", `AdaPanel ${serviceName(p.serviceKey)} ${p.port}`);
       if (!context.current()) return;
       if (!result.verified) { showNotice(t("panel.firewall.savedUnverified"), true); return; }
+      if (result.stillBlocked === true) { await refreshAll(); if (context.current()) showNotice(t("panel.firewall.ports.stillBlocked"), true); return; }
     }
     if (await refreshAll() && context.current()) showNotice(t("panel.firewall.ports.opened"), false);
   } catch (error) {

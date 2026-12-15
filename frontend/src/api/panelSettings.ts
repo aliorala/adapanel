@@ -47,6 +47,8 @@ export type PanelPreferences = {
   defaultRuntimeProfile: string;
   installRuntimeIfMissing: boolean;
   restartRequired: boolean;
+  /** Panelin ŞU AN gerçekten dinlediği port (0/yok = ölçülmedi). OPSİYONEL: eski tercih nesneleri alanı taşımak zorunda değil. */
+  activeHttpsPort?: number;
 };
 
 export async function getPanelPreferences() {

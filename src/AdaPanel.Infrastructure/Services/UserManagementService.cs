@@ -313,7 +313,7 @@ public sealed class UserManagementService(
             var securePath = await securityService.GetSecureEntryPathAsync(cancellationToken);
             var panelName = string.IsNullOrWhiteSpace(preferences.PanelName) ? "AdaPanel" : preferences.PanelName;
             // Adres kurgusu TEK yerde (PanelAddress): aynı satırlar parola sıfırlama e-postasında da vardı.
-            var loginUrl = PanelAddress.BuildEntryUrl(preferences.ServerAddress, preferences.PreferredHttpsPort, securePath);
+            var loginUrl = PanelAddress.BuildEntryUrl(preferences.LinkServerAddress, preferences.LinkPort, securePath);
             var isTurkish = user.PreferredLanguage.StartsWith("tr", StringComparison.OrdinalIgnoreCase);
 
             var subject = isTurkish
@@ -843,6 +843,9 @@ public sealed class UserManagementService(
                 await atomic.CommitAsync(cancellationToken);
             }
         }
+
+        // "Kilit aç" bellekteki hesap deneme tavanını da temizler (madde 53); yalnız bu hesap, IP koruması kalır.
+        AccountAttemptThrottle.Reset(user.Id);
 
         var scope = user.Role == UserRole.Customer
             ? await customerScopeService.GetScopeAsync(user.Id, cancellationToken)
@@ -1381,12 +1384,14 @@ public sealed class UserManagementService(
             throw new InvalidOperationException("users.duplicate_email");
         }
 
+        var passwordChanged = false;
         if (!string.IsNullOrWhiteSpace(request.Password))
         {
             // Aynı kural, aynı kaynak (PasswordPolicy) — sayının kopyası burada duruyordu.
             PasswordPolicy.Ensure(request.Password);
 
             user.PasswordHash = passwordHasher.HashPassword(user, request.Password);
+            passwordChanged = true;
 
             // Parolayi BASKASI degistirdi: alt kullanicinin urettigi API anahtarlari da dusurulur.
             // Aksi halde erisimi kesilen kisi anahtariyla MCP uzerinden calismaya devam edebilirdi.
@@ -1415,6 +1420,10 @@ public sealed class UserManagementService(
                 await atomic.CommitAsync(cancellationToken);
             }
         }
+
+        // Parola değişikliği KAYDEDİLDİKTEN sonra bu hesabın deneme sayacı temizlenir (madde 53): kayıt başarısızsa parola
+        // değişmemiştir ve sayaç korunur.
+        if (passwordChanged) AccountAttemptThrottle.Reset(user.Id);
 
         return await MapSubUserAsync(user, cancellationToken);
     }

@@ -1,3 +1,4 @@
+import { AxiosError } from "axios";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { createRenderer, h, nextTick, ssrContextKey, type App, type Component } from "vue";
@@ -167,4 +168,20 @@ it("also confirms Nginx updates that stop the proxy runtime", async () => {
 it("refreshes a completed background installation even while the applications workspace is visible", async () => {
   vi.mocked(getSoftwareRunningJobs).mockResolvedValueOnce({ running: [{ kind: "software", title: "other", startedAtUtc: "2026-01-01T00:00:00Z" }], interrupted: [], serverTimeUtc: "2026-01-01T00:00:00Z" });
   const { state, store } = await mount(); state.activeWorkspace = "applications"; await vi.advanceTimersByTimeAsync(15000); await flush(); expect(store.fetchCatalog).toHaveBeenCalledOnce();
+});
+it("asks before a major version jump the server refused and retries with the explicit approval only after confirmation", async () => {
+  const { state, store } = await mount();
+  const refusal = new AxiosError("software.major_upgrade_confirmation_required", "ERR_BAD_REQUEST", undefined, undefined, { status: 409, statusText: "Conflict", headers: {}, config: {} as never, data: { success: false, message: "software.major_upgrade_confirmation_required" } });
+  vi.mocked(store.installComponent).mockRejectedValueOnce(refusal);
+  await finish(state.updateComponent(state.manifestRows[3]));
+  expect(shared.confirm).toHaveBeenCalledOnce();
+  expect(store.installComponent).toHaveBeenNthCalledWith(1, "adminer", true);
+  expect(store.installComponent).toHaveBeenNthCalledWith(2, "adminer", true, true);
+});
+it("does not retry a major version jump when the confirmation is declined", async () => {
+  const { state, store } = await mount();
+  const refusal = new AxiosError("software.major_upgrade_confirmation_required", "ERR_BAD_REQUEST", undefined, undefined, { status: 409, statusText: "Conflict", headers: {}, config: {} as never, data: { success: false, message: "software.major_upgrade_confirmation_required" } });
+  vi.mocked(store.installComponent).mockRejectedValueOnce(refusal); shared.confirm.mockResolvedValueOnce(false);
+  await finish(state.updateComponent(state.manifestRows[3]));
+  expect(store.installComponent).toHaveBeenCalledOnce();
 });

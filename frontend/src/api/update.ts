@@ -117,6 +117,12 @@ export async function applyUpdate(downloadUrl: string, packageSha256 = "") {
   return measuredStatus(response.data);
 }
 
+/** Süren indirmeyi iptal eder (takılan indirme için); yarım dosya sunucuda silinir. */
+export async function cancelUpdateDownload() {
+  const response = await apiClient.post<ApiEnvelope<UpdateStatus>>("/update/cancel-download");
+  return measuredStatus(response.data);
+}
+
 export async function installPreparedUpdate(expectedVersion: string, expectedPackageSha256: string) {
   const response = await apiClient.post<ApiEnvelope<UpdateStatus>>("/update/install", { expectedVersion, expectedPackageSha256 });
   return measuredStatus(response.data);

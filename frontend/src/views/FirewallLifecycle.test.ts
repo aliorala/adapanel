@@ -36,6 +36,11 @@ it.each(["single", "bulk"])("does not call an unverified %s port write successfu
   if (mode === "single") await state.openPort(port()); else await state.openAllMissing();
   expect(state.notice).toBe("panel.firewall.savedUnverified"); expect(state.noticeError).toBe(true); expect(allowPort).toHaveBeenCalledTimes(1);
 });
+it.each(["single", "bulk"])("does not call a %s port write successful while a foreign block rule still closes the port", async mode => {
+  const { state } = await mount(); vi.mocked(allowPort).mockResolvedValue({ ...rule(), stillBlocked: true });
+  if (mode === "single") await state.openPort(port()); else await state.openAllMissing();
+  expect(state.notice).toBe("panel.firewall.ports.stillBlocked"); expect(state.noticeError).toBe(true); expect(state.busy).toBe(false);
+});
 it.each(["single", "bulk", "form"])("preserves refresh failure after a verified %s write", async mode => {
   const { state } = await mount(); vi.mocked(getFirewallRules).mockRejectedValue(new Error("Readback unavailable"));
   if (mode === "single") await state.openPort(port()); else if (mode === "bulk") await state.openAllMissing(); else await state.saveRule("allow");

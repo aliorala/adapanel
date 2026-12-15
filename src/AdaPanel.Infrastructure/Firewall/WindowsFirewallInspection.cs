@@ -6,7 +6,14 @@ namespace AdaPanel.Infrastructure.Firewall;
 /// <summary>Read-only Windows Firewall COM API; avoids the NetSecurity module/CIM startup.</summary>
 internal static class WindowsFirewallInspection
 {
-    internal static Task<(bool CoversAllTcp, List<(int Lo, int Hi)> Ranges)> ReadAllowCoverageAsync(CancellationToken token) => Task.Run(() =>
+    internal static Task<(bool CoversAllTcp, List<(int Lo, int Hi)> Ranges)> ReadAllowCoverageAsync(CancellationToken token)
+        => ReadCoverageAsync(actionValue: 1, token);
+
+    /// <summary>Etkin inbound BLOCK kurallarının (panelin ya da yabancı) TCP port kapsamı. Windows'ta Block, Allow'u ezer.</summary>
+    internal static Task<(bool CoversAllTcp, List<(int Lo, int Hi)> Ranges)> ReadBlockCoverageAsync(CancellationToken token)
+        => ReadCoverageAsync(actionValue: 0, token);
+
+    private static Task<(bool CoversAllTcp, List<(int Lo, int Hi)> Ranges)> ReadCoverageAsync(int actionValue, CancellationToken token) => Task.Run(() =>
     {
         token.ThrowIfCancellationRequested();
         dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2", throwOnError: true)!)!;
@@ -20,7 +27,7 @@ internal static class WindowsFirewallInspection
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!(bool)rule.Enabled || (int)rule.Direction != 1 || (int)rule.Action != 1) continue;
+                    if (!(bool)rule.Enabled || (int)rule.Direction != 1 || (int)rule.Action != actionValue) continue;
                     var protocol = (int)rule.Protocol;
                     if (protocol == 256) ports.Add(("Any", "Any"));
                     else if (protocol == 6) ports.Add(("TCP", NormalizePorts((string?)rule.LocalPorts)));

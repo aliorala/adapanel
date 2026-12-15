@@ -65,6 +65,11 @@ internal static class PasswordAssignment
         // değişmemiş olurdu.
         await dbContext.SaveChangesAsync(cancellationToken);
 
+        // HESAP SAYACI da temizlenir (madde 53): veritabanındaki kilit açıldı ama bellekteki
+        // deneme tavanı (AccountAttemptThrottle) yerinde kalırsa kullanıcı yeni parolayla da
+        // 15 dakika giremezdi. YALNIZ bu hesabın sayacı; IP bazlı koruma ayrıdır ve dokunulmaz.
+        AccountAttemptThrottle.Reset(target.Id);
+
         return await apiTokenService.RevokeAllForUserAsync(target.Id, cancellationToken);
     }
 }
