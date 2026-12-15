@@ -43,6 +43,7 @@ namespace AdaPanel.Api.Controllers;
 public sealed class ServicePlansController(
     IServicePlanService servicePlanService,
     IResellerQuotaService resellerQuotas,
+    ICustomerScopeService customerScopes,
     IAuditService auditService) : ControllerBase
 {
     [HttpGet]
@@ -85,6 +86,15 @@ public sealed class ServicePlansController(
             await ResellerQuotaGuard.EnsurePlanFitsAsync(
                 resellerQuotas, User.GetRequiredUserId(), request.MaxSites, request.MaxDiskMb, cancellationToken);
         }
+
+        // PLAN BİR BAĞDIR: büyüyen plan, ona bağlı bütün müşterilerin payını anında büyütür. Bağlı
+        // müşterilerin sahibi olan her bayinin tavanı, yeni paylarla (müşteri payları + bayinin kendi
+        // siteleri) denetlenir; yalnız yeni ARTIŞ reddedilir, zaten tavanı aşmış mevcut hesaplar
+        // bozulmaz. Denetle + yaz aynı kilitte (bayi başına): eşzamanlı iki istek tavanı birlikte aşamaz.
+        using var tavanKilidi = await ResellerQuotaGuard.EnterAllAsync(
+            await ResellerQuotaGuard.ResellersUsingPlanAsync(customerScopes, id, cancellationToken), cancellationToken);
+        await ResellerQuotaGuard.EnsurePlanChangeFitsAsync(
+            resellerQuotas, customerScopes, id, request.MaxSites, request.MaxDiskMb, cancellationToken);
 
         // ÖNCEKİ değerler değişiklikten ÖNCE okunur: plan kaydı yalnız son hâli tutar, "neydi"
         // bilgisi güncellemeden sonra hiçbir yerde kalmaz. Faturalama uyuşmazlığının cevabı tam

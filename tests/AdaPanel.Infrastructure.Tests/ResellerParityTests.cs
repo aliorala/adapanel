@@ -385,7 +385,7 @@ public sealed class ResellerParityTests : IDisposable
     // Denetim kaydi bu testlerde ONEMSIZ (burada dogrulanan sey kapsam/tavan izolasyonu), ama
     // controller artik kaydi ZORUNLU bagimlilik olarak istiyor: kaydi opsiyonel birakmak, denetim
     // yazmayi yeniden "unutulabilir" hale getirirdi.
-    private ServicePlansController PlanControllerı(Guid userId, string rol) => new(planlar, tavanlar, new RecordingAuditService())
+    private ServicePlansController PlanControllerı(Guid userId, string rol) => new(planlar, tavanlar, kapsamlar, new RecordingAuditService())
     {
         ControllerContext = new ControllerContext
         {

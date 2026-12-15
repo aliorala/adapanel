@@ -88,6 +88,12 @@ public sealed class SubscriptionsController(
         CancellationToken cancellationToken)
     {
         await EnsureManageableAsync(userId, cancellationToken);
+
+        // DENETLE + YAZ TEK KİLİTTE: iki eşzamanlı plan bağlama tavanın son payını ikisi de boş
+        // görürse toplam tavanı aşardı. Kilit bayi başına (ResellerQuotaGuard.EnterAsync).
+        using var tavanKilidi = CustomerAccess.IsReseller(User)
+            ? await ResellerQuotaGuard.EnterAsync(User.GetRequiredUserId(), cancellationToken)
+            : null;
         await EnsurePlanUsableAsync(userId, request.PlanId, cancellationToken);
 
         // ÖNCEKİ plan değişiklikten ÖNCE ölçülür: abonelik kaydı yalnız güncel plan kimliğini tutar,
