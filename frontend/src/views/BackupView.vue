@@ -303,6 +303,12 @@
                   :title="t('panel.backup.missingLocalHint')">
                   {{ t("panel.backup.missingLocalBadge") }}
                 </span>
+                <span
+                  v-if="backup.orphaned"
+                  class="status-pill warn"
+                  :title="t('panel.backup.orphanedHint')">
+                  {{ t("panel.backup.orphanedBadge") }}
+                </span>
                 <!-- Uzak kopya YALNIZCA doğrulama çalıştıysa ölçülmüştür; ölçülmemiş bir kaydı
                      "uzakta yok" göstermek yalan olurdu, bu yüzden `remoteVerifiedUtc` şart. -->
                 <span
@@ -567,6 +573,7 @@
         <label class="stacked-field">
           <span class="field-label">{{ t("panel.backup.autoRetention") }}</span>
           <input v-model.number="autoForm.backupRetentionDays" type="number" min="0" />
+          <span class="field-hint">{{ t("panel.backup.autoRetentionSubscriptionNote") }}</span>
         </label>
       </div>
       <!-- Saatin hangi saat dilimine ait olduğu SÖYLENİR; sunucu bunu bildirmediyse satır çizilmez. -->

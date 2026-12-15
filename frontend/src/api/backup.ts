@@ -76,6 +76,8 @@ export type BackupRecord = {
   remoteMissing: boolean;
   /** Uzak kopyanın en son ne zaman ölçüldüğü; null = hiç doğrulanmadı. */
   remoteVerifiedUtc: string | null;
+  /** Abonelik yedeğinin aboneliği/programı yok: hiçbir saklama kuralı kendiliğinden silmez. */
+  orphaned?: boolean;
 };
 
 /** "Yedekleri doğrula" sonucunda sorunlu bulunan tek bir kayıt. */

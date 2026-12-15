@@ -3996,15 +3996,26 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             return new BackupPruneResultDto();
         }
 
-        var records = (await GetBackupsAsync(cancellationToken)).ToArray();
+        // ABONELİK YEDEKLERİ GENEL SÜREYE KARIŞMAZ: abonelik programından doğan yedeği yalnız o
+        // aboneliğin KENDİ saklama kuralı (PruneSubscriptionAsync) siler. Ekran müşteriye
+        // "0 = süresiz" der; sunucu geneli süre (varsayılan 14 gün) bu sözü bozuyor, uzak
+        // kopyayı da siliyordu. Aboneliği/programı silinmiş (sahipsiz) kayıtlar da otomatik
+        // silinmez; listede sahipsiz görünür, silme kararı yöneticinindir.
+        var records = (await GetBackupsAsync(cancellationToken))
+            .Where(record => !IsSubscriptionScopedRecord(record))
+            .ToArray();
         var result = await PruneRecordsAsync(records, retentionDays, keepCount: 0, remote, cancellationToken,
-            beforeMutation: beforeMutation);
+            record => !IsSubscriptionScopedRecord(record), beforeMutation);
         // A completed archive deletion publishes its index update even if cancellation
         // arrives during publication. Return that committed result; start no new sweep.
         if (!cancellationToken.IsCancellationRequested)
             await PruneExpiredDayFoldersAsync(retentionDays, remote, result, beforeMutation, cancellationToken);
         return result;
     }
+
+    /// <summary>Abonelik programının yedeği: yalnız aboneliğin kendi saklama kuralı bunu silebilir.</summary>
+    internal static bool IsSubscriptionScopedRecord(BackupRecordDto record) =>
+        string.Equals(record.Type, "subscription", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc />
     public Task<BackupPruneResultDto> PruneSubscriptionAsync(

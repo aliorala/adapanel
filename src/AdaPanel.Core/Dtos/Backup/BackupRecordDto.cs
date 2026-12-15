@@ -271,4 +271,12 @@ public sealed class BackupRecordDto
     /// Abonelik yedeğinde ekranda "8 öğe" demeyi mümkün kılar; 0 = ölçülmedi.
     /// </summary>
     public int ItemCount { get; set; }
+
+    /// <summary>
+    /// SAHİPSİZ abonelik yedeği: abonelik yedeğinin aboneliği ya da saklama programı artık yok.
+    /// Hiçbir saklama kuralı bu kaydı kendiliğinden silmez (genel süre abonelik yedeğine
+    /// dokunmaz); disk dolarsa silme kararı yöneticinindir. Diskte SAKLANMAZ, liste anında
+    /// türetilir (<c>BackupController</c>).
+    /// </summary>
+    public bool Orphaned { get; set; }
 }
