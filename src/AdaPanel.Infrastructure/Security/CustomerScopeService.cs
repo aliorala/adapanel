@@ -270,10 +270,18 @@ public sealed class CustomerScopeService(
             // Ayrıca EnsureDomainClaimAsync de BAŞKA sitelerin ADINI bir sahiplik kaynağı sayıyor;
             // buradan çıkarmak, kontrol ile koruduğu şeyi farklı kurallara bağlamak olurdu — bu
             // dosyada ve DomainClaimTests'te tam olarak bundan kaçınılıyor.
-            domains.Add(siteName.ToLowerInvariant());
+            // SİTE ADI ARTIK YALNIZ GERÇEK ALAN ADI KAYDINA UYUYORSA sayılır (madde 32): IIS adı "web-adapanel.host",
+            // bağlaması "adapanel.host" ise posta alanı "adapanel.host"tur; "web-adapanel.host" değil. Kural
+            // SiteDomainSelection.WebDomain ile aynıdır (ikinci bir kural yok): ad, bağlamasız (IP tabanlı) sitede ya da
+            // bağlamalardan biriyle (tam/www.) örtüşüyorsa alan adıdır. Bağlamalar OKUNAMADIYSA ad korunur: "ölçülemedi"
+            // "alan adı değil" demek değildir, müşteri erişimini kaybetmesin.
+            var name = siteName.Trim().TrimEnd('.').ToLowerInvariant();
+            var measured = false;
+            var realHosts = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+                measured = true;
                 foreach (var binding in site.Bindings)
                 {
                     var host = (binding.HostName ?? string.Empty).Trim().ToLowerInvariant();
@@ -283,6 +291,7 @@ public sealed class CustomerScopeService(
                     }
 
                     domains.Add(host);
+                    if (SiteDomainSelection.IsRealDomain(host.TrimEnd('.'))) realHosts.Add(host.TrimEnd('.'));
                     if (host.StartsWith("www.", StringComparison.Ordinal))
                     {
                         domains.Add(host[4..]);
@@ -292,6 +301,11 @@ public sealed class CustomerScopeService(
             catch
             {
                 // Site IIS'te bulunamadıysa yalnızca adıyla devam edilir.
+            }
+
+            if (!measured || realHosts.Count == 0 || realHosts.Contains(name) || realHosts.Contains("www." + name))
+            {
+                domains.Add(siteName.ToLowerInvariant());
             }
         }
 

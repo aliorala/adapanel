@@ -285,7 +285,7 @@ public sealed class MailController(
 
     private async Task RemoveDnsRecordsAsync(string domain, Core.Dtos.Mail.MailDnsDto mailDns, IDnsService dnsService, CancellationToken cancellationToken)
     {
-        var site = MailService.ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
+        var site = MailService.ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
         var zone = await dnsService.GetZoneAsync(site.Name, cancellationToken);
         MailDnsPublication.EnsureDomainZone(zone, domain);
         foreach (var record in zone.Records)
@@ -967,7 +967,7 @@ public sealed class MailController(
         Core.Dtos.Sites.SiteDnsZoneDto? zone = null;
         if (requests.Count > 0)
         {
-            var site = MailService.ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
+            var site = MailService.ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
             MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), dns.Domain);
             zone = await dnsService.UpsertRecordsAsync(site.Name, requests, cancellationToken);
         }

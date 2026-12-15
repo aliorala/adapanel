@@ -250,6 +250,22 @@ public sealed partial class MailService
         return owner ?? throw new AppException("mail.invalid_domain", 400, 400, "No managed IIS site matches the domain or requested HTTP hostname.");
     }
 
+    /// <summary>
+    /// Posta DNS kayıtlarının yazılacağı/silineceği siteyi bulur: <see cref="ResolveManagedIdentitySite"/> kuralı; sitenin
+    /// bağlaması yalnız "www.alan" ise (DnsService bölgeyi "alan" adıyla açar) o tek site kabul edilir.
+    /// </summary>
+    public static Core.Dtos.Sites.SiteDto ResolveManagedMailZoneSite(IReadOnlyCollection<Core.Dtos.Sites.SiteDto> sites, string domain)
+    {
+        try { return ResolveManagedIdentitySite(sites, domain); }
+        catch (AppException exception) when (exception.HttpStatusCode == 400 && exception.MessageKey == "mail.invalid_domain")
+        {
+            var host = "www." + domain.Trim().TrimEnd('.');
+            var www = sites.Where(s => s.Bindings.Any(b => b.HostName.Equals(host, StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (www.Length == 1) return www[0];
+            throw;
+        }
+    }
+
     private static bool HasMailHttpBinding(Core.Dtos.Sites.SiteDto site, string host) => site.Bindings.Any(b =>
         b.Protocol.Equals("http", StringComparison.OrdinalIgnoreCase) && b.Port == 80 && b.HostName.Equals(host, StringComparison.OrdinalIgnoreCase));
 

@@ -530,7 +530,7 @@ public sealed partial class MailService(
             {
                 // DNS operations accept the technical IIS name, which can differ from the
                 // mail domain for imported sites. Resolve the owner before publishing.
-                var site = ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
+                var site = ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
                 MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), dns.Domain);
                 bolge = await dnsService.UpsertRecordsAsync(site.Name, yazilacak, cancellationToken);
             }

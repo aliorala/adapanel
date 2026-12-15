@@ -381,7 +381,7 @@ public sealed partial class MailService
                 Value = $"v=DKIM1; k=rsa; p={publicKey}",
                 Ttl = 3600
             };
-            var site = ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
+            var site = ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
             MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), domain);
             var zone = await dnsService.UpsertRecordsAsync(site.Name, [record], cancellationToken);
             var verdict = MailDnsPublication.Evaluate(zone, 1);
@@ -476,7 +476,7 @@ public sealed partial class MailService
     {
         try
         {
-            var site = ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
+            var site = ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
             var zone = await dnsService.GetZoneAsync(site.Name, cancellationToken);
             MailDnsPublication.EnsureDomainZone(zone, domain); // başka bölgedeki kaydı asla silme
             var host = $"{selector}._domainkey";
