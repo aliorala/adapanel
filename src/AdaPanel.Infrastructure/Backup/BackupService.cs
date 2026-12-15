@@ -741,6 +741,8 @@ public sealed partial class BackupService(
             Status = DescribeDestinationStatus(remoteUri, remoteFailure),
             TargetType = target.Type,
             RemoteUri = remoteUri,
+            RemoteObjectKey = string.IsNullOrWhiteSpace(remoteUri) || target.Uri is null
+                ? string.Empty : BackupRemoteAddress.Fingerprint(target.Uri, remoteUri),
             Encrypted = encrypted,
             Compressed = compressed,
             PortableDefiners = portableDefiners,
@@ -4293,7 +4295,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // BU kaydın değil: silmek, daha yeni yedeğin TEK uzak kopyasını yok ederdi.
         var index = await fileStore.ReadAsync(IndexPath, Array.Empty<BackupRecordDto>(), cancellationToken);
         if (index.Any(other => other.Id != record.Id && other.CreatedAtUtc > record.CreatedAtUtc
-            && SameRemoteObject(other, record)))
+            && MaybeSameRemoteObject(other, record)))
         {
             return null;
         }
@@ -4969,7 +4971,26 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         }
     }
 
+    /// <summary>
+    /// ÜSTÜNE YAZILDI kararı (kayıt "uzakta yok" damgası alır): sorguyu kapsayan parmak izi İKİ tarafta da
+    /// bulunmalı ve eşit olmalı. Parmak izi olmayan eski kayda "üstüne yazıldı" DENMEZ: RemoteUri sorguyu atar,
+    /// ?user=a ile ?user=b aynı görünür ve yanlış "yok" damgası gerçek bir yedeği silinebilir gösterirdi.
+    /// </summary>
     private static bool SameRemoteObject(BackupRecordDto left, BackupRecordDto right) =>
+        SameRemoteAddress(left, right)
+        && !string.IsNullOrWhiteSpace(left.RemoteObjectKey)
+        && string.Equals(left.RemoteObjectKey, right.RemoteObjectKey, StringComparison.Ordinal);
+
+    /// <summary>
+    /// SİLME güvenliği için TUTUCU karar: aynı sorgusuz adres ve parmak izleri çelişmiyorsa (biri boşsa da)
+    /// "paylaşılıyor" sayılır; yanlış pozitif yalnız bir silmeyi erteler, yanlış negatif veri kaybıdır.
+    /// </summary>
+    private static bool MaybeSameRemoteObject(BackupRecordDto left, BackupRecordDto right) =>
+        SameRemoteAddress(left, right)
+        && (string.IsNullOrWhiteSpace(left.RemoteObjectKey) || string.IsNullOrWhiteSpace(right.RemoteObjectKey)
+            || string.Equals(left.RemoteObjectKey, right.RemoteObjectKey, StringComparison.Ordinal));
+
+    private static bool SameRemoteAddress(BackupRecordDto left, BackupRecordDto right) =>
         !string.IsNullOrWhiteSpace(left.RemoteUri)
         && string.Equals(left.TargetType, right.TargetType, StringComparison.OrdinalIgnoreCase)
         && string.Equals(left.RemoteUri.Trim(), right.RemoteUri.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -5457,7 +5478,15 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             try
             {
                 cleanupFailure = await TryDeleteRemoteBackupAsync(
-                    new BackupRecordDto { RemoteUri = uploaded, TargetType = target.Type }, remoteOptions, cancellationToken);
+                    new BackupRecordDto
+                    {
+                        // Yükleme adresi SORGUSUZ döner; sorgusu olan http/webdav adresinde silme isteği de
+                        // aynı sorguyla gitmeli (aksi hâlde başka bir nesneye/yola DELETE atılırdı).
+                        RemoteUri = target.Uri is { Query.Length: > 0 } && target.Type is "http" or "webdav"
+                            ? uploaded + target.Uri.Query
+                            : uploaded,
+                        TargetType = target.Type
+                    }, remoteOptions, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

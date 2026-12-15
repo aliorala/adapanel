@@ -25,8 +25,20 @@ internal static class BackupRemoteAddress
 
     /// <summary>Adreste <c>{file}</c> (ya da yüzde kodlu karşılığı) var mı?</summary>
     public static bool HasFilePlaceholder(Uri uri) =>
-        uri.OriginalString.Contains(FilePlaceholder, StringComparison.OrdinalIgnoreCase)
-        || uri.OriginalString.Contains(EncodedPlaceholder, StringComparison.OrdinalIgnoreCase);
+        uri.AbsolutePath.Contains(EncodedPlaceholder, StringComparison.OrdinalIgnoreCase)
+        || uri.AbsolutePath.Contains(FilePlaceholder, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Ayardaki adres + sonuçta yazılan (sorgusuz) adresten tek yönlü, kısaltılmış parmak izi.
+    /// Sorgu (ör. ?user=a) farkı parmak izini değiştirir; sır geri çıkarılamaz.
+    /// </summary>
+    public static string Fingerprint(Uri configured, string resultingRemoteUri)
+    {
+        var bytes = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("adapanel-remote-object|" + configured.GetLeftPart(UriPartial.Path)
+                + "|" + configured.Query + "|" + resultingRemoteUri));
+        return "fp1:" + Convert.ToHexString(bytes, 0, 8).ToLowerInvariant();
+    }
 
     /// <summary>
     /// http hedefinde bu yedeğin yazılacağı adres: yer tutucu doldurulur, klasör ise ad eklenir,
@@ -36,10 +48,11 @@ internal static class BackupRemoteAddress
     {
         if (HasFilePlaceholder(uri))
         {
-            var text = uri.OriginalString
+            // {file} YALNIZ yolda aranır ve yolda doldurulur; sorgu (?user=a&token=...) aynen korunur.
+            var path = uri.AbsolutePath
                 .Replace(FilePlaceholder, Uri.EscapeDataString(fileName), StringComparison.OrdinalIgnoreCase)
                 .Replace(EncodedPlaceholder, Uri.EscapeDataString(fileName), StringComparison.OrdinalIgnoreCase);
-            return new Uri(text, UriKind.Absolute);
+            return new Uri(uri.GetLeftPart(UriPartial.Authority) + path + uri.Query + uri.Fragment, UriKind.Absolute);
         }
 
         if (uri.AbsolutePath.EndsWith('/'))

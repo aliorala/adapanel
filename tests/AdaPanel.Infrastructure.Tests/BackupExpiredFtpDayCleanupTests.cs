@@ -77,6 +77,40 @@ public sealed class BackupExpiredFtpDayCleanupTests
         Assert.Empty(ftp.Mutations);
     }
 
+    [Fact]
+    public async Task Day_with_subscriptions_folder_is_skipped_even_when_scheme_and_host_differ()
+    {
+        var ftp = new FakeFtp();
+        ftp.AddFile("2026-10-27/subscriptions/u1/sub.zip");
+        ftp.AddFile("2026-10-27/panel/old.zip");
+        // Korunan kaydın adresi ftps + IP: şema/ana makine/port farkı günü korumasız bırakmamalı.
+        var result = await Sweep(ftp, [new Uri("ftps://203.0.113.9:990/backups/2026-10-27/subscriptions/u1/sub.zip")]);
+        Assert.Equal(0, result.RemovedDays);
+        Assert.Empty(ftp.Mutations);
+    }
+
+    [Fact]
+    public async Task Day_containing_a_protected_file_name_is_skipped_when_host_differs()
+    {
+        var ftp = new FakeFtp();
+        ftp.AddFile("2026-10-27/panel/keep.zip");
+        var result = await Sweep(ftp, [new Uri("ftps://other.example:2121/x/keep.zip")]);
+        Assert.Equal(0, result.RemovedDays);
+        Assert.Empty(ftp.Mutations);
+    }
+
+    [Fact]
+    public async Task Unique_connection_test_file_is_recognised_and_removed_with_its_day()
+    {
+        var ftp = new FakeFtp();
+        ftp.AddFile("2026-10-27/connection-test/adapanel-connection-test-" + new string('a', 32) + ".txt");
+        ftp.AddFile("2026-10-27/connection-test/adapanel-connection-test.txt");
+        var result = await Sweep(ftp);
+        Assert.Equal(1, result.RemovedDays);
+        Assert.Empty(ftp.Files);
+        Assert.False(BackupExpiredFtpDayCleanup.IsConnectionProbeName("adapanel-connection-test-xyz.txt"));
+    }
+
     [Theory]
     [InlineData("ftp://BACKUP.example/BACKUPS/2026-10-27/PANEL/keep.zip")]
     [InlineData("ftp://backup.example/backups/2026-10-27")]

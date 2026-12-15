@@ -141,6 +141,85 @@ public sealed class BackupRemoteSingleObjectTests
         Assert.Contains("cleanup=failed", result.Details, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Same_path_with_different_query_is_not_reported_as_overwritten()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+
+        var a = await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/yedek?user=a"), alan.Iptal);
+        var b = await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/yedek?user=b"), alan.Iptal);
+
+        var records = (await servis.GetBackupsAsync(alan.Iptal)).ToDictionary(record => record.Id);
+        Assert.NotEqual(BackupPresence.Missing, records[a.Id].RemoteState);
+        Assert.DoesNotContain(records[a.Id].Warnings, warning => warning.MessageKey == "backup.remote_overwritten");
+        Assert.NotEqual(records[a.Id].RemoteObjectKey, records[b.Id].RemoteObjectKey);
+        Assert.DoesNotContain("user=", records[a.Id].RemoteObjectKey, StringComparison.Ordinal);
+        Assert.DoesNotContain("user=", records[a.Id].RemoteUri, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Same_query_still_reports_overwrite_and_legacy_record_without_key_is_not_called_overwritten()
+    {
+        using var alan = new BulutAlani();
+        var servis = alan.ServisKur(new SahteBulut());
+        var url = "https://depo.example.test/yukle/yedek?user=a";
+        var first = await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+        await servis.BackupSiteAsync(Istek("http", url), alan.Iptal);
+        var records = (await servis.GetBackupsAsync(alan.Iptal)).ToDictionary(record => record.Id);
+        Assert.Equal(BackupPresence.Missing, records[first.Id].RemoteState);
+
+        // Parmak izi olmayan (eski) kayıt: aynı sorgusuz adres olsa da "üstüne yazıldı" denmez.
+        using var alan2 = new BulutAlani();
+        var servis2 = alan2.ServisKur(new SahteBulut());
+        var eski = await servis2.BackupSiteAsync(Istek("http", url), alan2.Iptal);
+        await alan2.KayitlariYazAsync(KeyiSil(eski));
+        await servis2.BackupSiteAsync(Istek("http", url), alan2.Iptal);
+        var kayitlar = (await servis2.GetBackupsAsync(alan2.Iptal)).ToDictionary(record => record.Id);
+        Assert.DoesNotContain(kayitlar[eski.Id].Warnings, warning => warning.MessageKey == "backup.remote_overwritten");
+    }
+
+    [Fact]
+    public async Task File_placeholder_is_honoured_in_the_path_only_and_the_query_is_kept()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+
+        // {file} yalnız sorguda: yol sabit kalır, tek nesne sayılır.
+        Assert.True(BackupRemoteAddress.IsSingleObject("http", "https://depo.example.test/yukle/yedek?name={file}", ""));
+        var uri = BackupRemoteAddress.ResolveHttpObject(new Uri("https://depo.example.test/yukle/{file}?user=a"), "x y.zip");
+        Assert.Equal("/yukle/x%20y.zip", uri.AbsolutePath);
+        Assert.Equal("?user=a", uri.Query);
+        await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/yedek?name={file}"), alan.Iptal);
+        Assert.Contains(bulut.Istekler, item => item.Method == "PUT" && item.Url.Contains("{file}", StringComparison.Ordinal) | item.Url.Contains("%7Bfile%7D", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Connection_test_delete_carries_the_same_query_as_the_upload()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut { VarsayilanDurum = HttpStatusCode.OK };
+
+        var result = await alan.ServisKur(bulut).TestRemoteTargetAsync(new BackupRemoteTestRequest
+        {
+            TargetType = "http", RemoteUrl = "https://depo.example.test/yukle/?user=a", RemoteUserName = "", RemotePassword = "p"
+        }, alan.Iptal);
+
+        Assert.True(result.Success, result.Details);
+        var put = Assert.Single(bulut.Istekler, item => item.Method == "PUT");
+        var delete = Assert.Single(bulut.Istekler, item => item.Method == "DELETE");
+        Assert.Equal(put.Url, delete.Url);
+        Assert.EndsWith("?user=a", delete.Url, StringComparison.Ordinal);
+    }
+
+    private static BackupRecordDto KeyiSil(BackupRecordDto record)
+    {
+        record.RemoteObjectKey = string.Empty;
+        return record;
+    }
+
     private static BackupSiteRequest Istek(string type, string url, string user = "") => new()
     {
         SiteName = BulutAlani.Site,

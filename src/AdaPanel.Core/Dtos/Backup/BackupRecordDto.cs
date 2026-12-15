@@ -25,6 +25,14 @@ public sealed class BackupRecordDto
     public string RemoteUri { get; set; } = string.Empty;
 
     /// <summary>
+    /// Uzak nesnenin TEK YÖNLÜ parmak izi: ayardaki adresin SORGUSUNU da kapsar (RemoteUri sorguyu ve
+    /// kimliği bilerek atar). Aynı yol + farklı sorgu (?user=a / ?user=b) farklı nesnedir; "üstüne
+    /// yazıldı" kararı bununla verilir. Sır içermez (geri çevrilemez, kısaltılmış). Boşsa (eski kayıt)
+    /// "üstüne yazıldı" denmez.
+    /// </summary>
+    public string RemoteObjectKey { get; set; } = string.Empty;
+
+    /// <summary>
     /// Yedek dosyası AES-256-GCM ile şifreli mi (dosya adı <c>.enc</c> ile biter).
     /// <para>
     /// Bu alan EKRAN İÇİNDİR; geri yüklerken biçim kararı dosyanın kendi başlığından verilir
