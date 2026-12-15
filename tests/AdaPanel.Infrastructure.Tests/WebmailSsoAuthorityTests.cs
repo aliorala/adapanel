@@ -261,7 +261,7 @@ public sealed class WebmailSsoAuthorityTests
                 "GetAllowedMailDomainsAsync" => Task.FromResult<IReadOnlyCollection<string>>(f.Domains),
                 "GetSiteOwnerUserIdAsync" => Task.FromResult<Guid?>((string)args![0]! == "example.test" ? f.Parent.Id : null),
                 "GetScopeAsync" => Task.FromResult(new CustomerScope([], 0, 0, 0, 0, 0, 0, SuspendedAtUtc: f.Suspended ? DateTime.UtcNow : null,
-                    ExpiresAtUtc: f.Expired ? DateTime.UtcNow.AddSeconds(-1) : null)),
+                    ExpiresAtUtc: f.Expired ? SubscriptionExpiry.TodayStoredValue(DateTime.UtcNow).AddDays(-1) : null)),
                 _ => throw new NotSupportedException(method.Name)
             };
             return f;

@@ -229,11 +229,17 @@ public sealed class PostaDnsYayinDurustlugTests
     {
         var zone = Bolge();
         zone.ZoneName = "baska.com";
+        // Gerçek alanla ORTAK olabilecek bir kayıt (A mail): sahte alan temizliği buna dokunmaz, yalnız bildirir.
+        zone.Records = [new() { Id = "ortak-a", Type = "A", Host = "mail", Value = "192.0.2.10" }];
         var dns = new SayanDnsServisi(zone);
         var controller = Denetleyici(dns);
         await Assert.ThrowsAsync<Core.Common.AppException>(() => controller.ApplyDnsAsync("ornek.com", dns, CancellationToken.None));
         var helper = typeof(MailController).GetMethod("RemoveDnsRecordsAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        await Assert.ThrowsAsync<Core.Common.AppException>(() => (Task)helper.Invoke(controller, ["ornek.com", new MailDnsDto(), dns, CancellationToken.None])!);
+        // Silme yolu artık atmaz (alan adı bölgenin adı değilse sahte alan kalıntısı temizlenir); ama başka bölgedeki ortak kayıt SİLİNMEZ,
+        // yalnız kalıntı olarak bildirilir.
+        var kalintilar = await (Task<List<string>>)helper.Invoke(controller, ["ornek.com",
+            new MailDnsDto { Domain = "ornek.com", Records = [new() { Type = "A", Host = "mail", Value = "192.0.2.10" }] }, dns, CancellationToken.None])!;
+        Assert.StartsWith("dns_fake_domain_remnants:baska.com", Assert.Single(kalintilar));
         Assert.Equal(0, dns.TopluYazmaSayisi);
         Assert.Empty(dns.Silinenler);
     }
