@@ -345,7 +345,7 @@ import { useI18n } from "vue-i18n";
 import PasswordField from "../components/PasswordField.vue";
 import type { SiteBindingPayload, SiteDefaultsResult, SiteRecord, SitePreview } from "../api/sites";
 import { getSitePreview } from "../api/sites";
-import { loadSiteDeletionImpact } from "../composables/siteDeletionImpact";
+import { confirmUnmeasuredDeletion, loadSiteDeletionImpact } from "../composables/siteDeletionImpact";
 import { getPanelPreferences } from "../api/panelSettings";
 import { useConfirm } from "../components/ConfirmDialog.vue";
 import TablePager from "../components/TablePager.vue";
@@ -783,8 +783,8 @@ async function handleStopSite(siteName: string) {
 async function handleDeleteSite(siteName: string) {
   // profesyonel paneller gibi: silmeden önce siteye bağlı tüm kaynakları göster, sonra cascade sil.
   // Liste site panosuyla AYNI modülden gelir (composables/siteDeletionImpact.ts).
-  const lines = await loadSiteDeletionImpact(siteName, t);
-  if (!lines) {
+  const impact = await loadSiteDeletionImpact(siteName, t);
+  if (!impact) {
     /*
      * Plan OKUNAMADI — bu, "silinecek bir şey yok" DEMEK DEĞİLDİR. Onay diyaloğu boş ya da
      * "okunamadı" yazan bir kutuyla açılırsa kullanıcı etkilenen kaynak olmadığını sanıp site
@@ -794,6 +794,9 @@ async function handleDeleteSite(siteName: string) {
     showNotice(t("panel.sites.deletePlan.unavailableBlocked"), true);
     return;
   }
+  // Okunamayan bölüm varsa silme AYRI onay ister.
+  if (!(await confirmUnmeasuredDeletion(confirm, impact, siteName, t))) return;
+  const lines = impact.lines;
 
   // Yüksek riskli onay: kullanıcı devam etmek için site adını birebir yazmalı.
   await confirm({

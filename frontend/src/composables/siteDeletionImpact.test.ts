@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const getSiteDeletionPlan = vi.fn();
 vi.mock("../api/sites", () => ({ getSiteDeletionPlan: (...args: unknown[]) => getSiteDeletionPlan(...args) }));
 
-import { describeSiteDeletionPlan, loadSiteDeletionImpact } from "./siteDeletionImpact";
+import { confirmUnmeasuredDeletion, describeSiteDeletionPlan, loadSiteDeletionImpact } from "./siteDeletionImpact";
 
 const t = (key: string) => key;
 const plan = {
@@ -44,6 +44,22 @@ describe("site deletion impact", () => {
     }
   });
 
+  it("okunamayan bölümler listede yazılır ve silme AYRI onay ister", async () => {
+    getSiteDeletionPlan.mockResolvedValueOnce({ ...plan, mailDomains: [], unmeasuredSections: ["mail", "databases"] });
+    const impact = await loadSiteDeletionImpact("ornek", t);
+    expect(impact?.hasUnmeasured).toBe(true);
+    expect(impact?.lines[0]).toContain("panel.sites.deletePlan.section.mail");
+    expect(impact?.lines[0]).toContain("panel.sites.deletePlan.section.databases");
+
+    const reddet = vi.fn().mockResolvedValue(false);
+    expect(await confirmUnmeasuredDeletion(reddet, impact!, "ornek", t as never)).toBe(false);
+    expect(reddet).toHaveBeenCalledTimes(1);
+
+    const sormaz = vi.fn();
+    expect(await confirmUnmeasuredDeletion(sormaz, { lines: [], hasUnmeasured: false }, "ornek", t as never)).toBe(true);
+    expect(sormaz).not.toHaveBeenCalled();
+  });
+
   it("plan okunamazsa null döner (onay açılmaz)", async () => {
     getSiteDeletionPlan.mockRejectedValueOnce(new Error("500"));
     expect(await loadSiteDeletionImpact("ornek", t)).toBeNull();
@@ -54,6 +70,7 @@ describe("site deletion impact", () => {
     expect(Object.keys(sources)).toHaveLength(2);
     for (const source of Object.values(sources)) {
       expect(source).toContain("loadSiteDeletionImpact");
+      expect(source).toContain("confirmUnmeasuredDeletion");
       expect(source).toContain("panel.sites.deletePlan.unavailableBlocked");
     }
   });

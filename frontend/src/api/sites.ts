@@ -138,6 +138,8 @@ export type SiteDeletionPlan = {
   hasAppRuntime: boolean;
   dockerContainers: string[];
   customerAssignments: number;
+  /** Okunamayan bölümler (mail, ftp, databases, reverseProxy, diskQuota, appRuntime, docker, scheduledTasks). */
+  unmeasuredSections?: string[];
   // Sitenin klasöründen çalışan zamanlanmış görev sayısı; site silinse de tetiklenmeye
   // devam edecekleri için kaldırılırlar.
   scheduledTasks: number;

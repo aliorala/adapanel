@@ -49,6 +49,10 @@ export function describeSiteDeletionPlan(plan: SiteDeletionPlan, t: Translate): 
   // Sunucu sertifika/yedek için plan alanı vermez; silme akışı ise HER sitede SSL kaydını ve
   // yenilemesini kaldırır ve yedek arşivlerine dokunmaz. Bu iki gerçek her zaman yazılır.
   items.push(t("panel.sites.deletePlan.certificate"));
+  // OKUNAMAYAN bölümler: "yok" demek değildir, ayrıca ve açıkça yazılır.
+  if (plan.unmeasuredSections?.length) {
+    items.unshift(`${t("panel.sites.deletePlan.unmeasured")}: ${plan.unmeasuredSections.map(section => t(`panel.sites.deletePlan.section.${section}`)).join(", ")}`);
+  }
   items.push(t("panel.sites.deletePlan.backups"));
   items.push(`${t("panel.sites.deletePlan.files")}: ${plan.applicationRootPath || plan.physicalPath}`);
   return items;
@@ -59,10 +63,30 @@ export function describeSiteDeletionPlan(plan: SiteDeletionPlan, t: Translate): 
  * onayını AÇMAZ. Boş ya da "okunamadı" yazan bir listeyle onay almak, kullanıcıya etkilenen
  * kaynak olmadığını sandırır; oysa silme veritabanlarını, posta alanlarını ve görevleri düşürür.
  */
-export async function loadSiteDeletionImpact(siteName: string, t: Translate): Promise<string[] | null> {
+export type SiteDeletionImpact = { lines: string[]; hasUnmeasured: boolean };
+
+export async function loadSiteDeletionImpact(siteName: string, t: Translate): Promise<SiteDeletionImpact | null> {
   try {
-    return describeSiteDeletionPlan(await getSiteDeletionPlan(siteName), t);
+    const plan = await getSiteDeletionPlan(siteName);
+    return { lines: describeSiteDeletionPlan(plan, t), hasUnmeasured: (plan.unmeasuredSections?.length ?? 0) > 0 };
   } catch {
     return null;
   }
+}
+
+type ConfirmFn = (options: { title: string; message: string; confirmLabel?: string }) => Promise<unknown>;
+
+/**
+ * Plan'ın bazı bölümleri ölçülemediyse silme AYRI bir onay ister: kullanıcı listeyi eksik görüyor olabilir.
+ * Ölçülemeyen bölüm yoksa true döner (ek onay yok).
+ */
+export async function confirmUnmeasuredDeletion(
+  confirm: ConfirmFn, impact: SiteDeletionImpact, siteName: string, t: Translate & ((key: string, params: Record<string, unknown>) => string),
+): Promise<boolean> {
+  if (!impact.hasUnmeasured) return true;
+  return Boolean(await confirm({
+    title: t("panel.sites.deletePlan.unmeasuredTitle", { name: siteName }),
+    message: t("panel.sites.deletePlan.unmeasuredMessage"),
+    confirmLabel: t("panel.sites.deletePlan.unmeasuredConfirm"),
+  }));
 }

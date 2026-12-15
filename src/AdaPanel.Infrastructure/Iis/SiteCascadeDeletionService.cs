@@ -53,26 +53,31 @@ public sealed class SiteCascadeDeletionService(
     public async Task<SiteDeletionPlanDto> GetPlanAsync(string siteName, CancellationToken cancellationToken = default)
     {
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
-        return new SiteDeletionPlanDto
+        // ÖLÇÜLEMEYEN bölümler: okunamayan bir kaynak "yok" demek DEĞİLDİR. Bölüm adı plana yazılır, ekran
+        // gösterir ve silme ayrıca onay ister (eskiden bu bölümler sessizce boş liste dönüyordu).
+        var unmeasured = new List<string>();
+        var plan = new SiteDeletionPlanDto
         {
             SiteName = site.Name,
             PhysicalPath = site.PhysicalPath,
             ApplicationRootPath = site.ApplicationRootPath,
             HasDnsZone = await HasDnsZoneAsync(site.Name, cancellationToken),
-            MailDomains = (await ResolveExistingMailDomainsAsync(site, site.Name, cancellationToken)).ToArray(),
-            FtpUsers = (await ResolveFtpUsersAsync(site.Name, cancellationToken)).ToArray(),
+            MailDomains = (await ResolveExistingMailDomainsAsync(site, site.Name, cancellationToken, unmeasured)).ToArray(),
+            FtpUsers = (await ResolveFtpUsersAsync(site.Name, cancellationToken, unmeasured)).ToArray(),
             // Önizleme, GERÇEKTE SİLİNECEK kümeyi gösterir — ne fazlası ne eksiği. Adı eşleşen ama
             // sahiplik kaydı olmayan veritabanları burada YOKTUR çünkü silinmeyecekler; silme
             // sonucunda ayrıca uyarı olarak bildirilirler (SiteDeletionResultDto.Warnings).
-            Databases = (await ResolveOwnedDatabasesAsync(site.Name, cancellationToken)).ToArray(),
-            HasReverseProxy = await SafeBoolAsync(async () => (await reverseProxyService.GetSiteConfigurationAsync(site.Name, cancellationToken)).IsProxyEnabled),
-            HasDiskQuota = await SafeBoolAsync(async () => (await diskQuotaService.GetQuotaAsync(site.Name, cancellationToken)).QuotaEnabled),
+            Databases = (await ResolveOwnedDatabasesAsync(site.Name, cancellationToken, unmeasured)).ToArray(),
+            HasReverseProxy = await SafeBoolAsync(async () => (await reverseProxyService.GetSiteConfigurationAsync(site.Name, cancellationToken)).IsProxyEnabled, unmeasured, "reverseProxy"),
+            HasDiskQuota = await SafeBoolAsync(async () => (await diskQuotaService.GetQuotaAsync(site.Name, cancellationToken)).QuotaEnabled, unmeasured, "diskQuota"),
             HasGitDeployment = File.Exists(fileStore.ResolvePath(GitConfigRelativePath(site.Name))),
-            HasAppRuntime = appRuntimeService is not null && await SafeBoolAsync(async () => (await appRuntimeService.GetSiteConfigurationAsync(site.Name, cancellationToken)).IsEnabled),
-            DockerContainers = dockerService is null ? [] : await SafeContainersAsync(dockerService, site.Name, cancellationToken),
+            HasAppRuntime = appRuntimeService is not null && await SafeBoolAsync(async () => (await appRuntimeService.GetSiteConfigurationAsync(site.Name, cancellationToken)).IsEnabled, unmeasured, "appRuntime"),
+            DockerContainers = dockerService is null ? [] : await SafeContainersAsync(dockerService, site.Name, cancellationToken, unmeasured),
             CustomerAssignments = await CountCustomerAssignmentsAsync(site.Name, cancellationToken),
-            ScheduledTasks = await CountScheduledTasksAsync(site, cancellationToken)
+            ScheduledTasks = await CountScheduledTasksAsync(site, cancellationToken, unmeasured)
         };
+        plan.UnmeasuredSections = unmeasured.Distinct(StringComparer.Ordinal).ToArray();
+        return plan;
     }
 
     public async Task<SiteDeletionResultDto> DeleteAsync(
@@ -379,7 +384,7 @@ public sealed class SiteCascadeDeletionService(
     /// aynı kuraldan gelir — kullanıcıya söylediğimizden farklı bir şey yapmayız.
     /// </para>
     /// </summary>
-    private async Task<int> CountScheduledTasksAsync(SiteDto site, CancellationToken cancellationToken)
+    private async Task<int> CountScheduledTasksAsync(SiteDto site, CancellationToken cancellationToken, List<string>? unmeasured = null)
     {
         try
         {
@@ -397,6 +402,7 @@ public sealed class SiteCascadeDeletionService(
         {
             // Sayamadıysak 0 gösteririz; önizleme bir tahmindir, silme adımı kendi ölçümünü yapar.
             logger.LogWarning(exception, "Site gorevleri sayilamadi ({SiteName}).", site.Name);
+            unmeasured?.Add("scheduledTasks");
             return 0;
         }
     }
@@ -408,7 +414,7 @@ public sealed class SiteCascadeDeletionService(
     }
 
     /// <summary>Siteye/bağlamalara karşılık gelen ve mail sunucusunda GERÇEKTEN var olan domainler.</summary>
-    private async Task<IReadOnlyList<string>> ResolveExistingMailDomainsAsync(SiteDto? site, string siteName, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<string>> ResolveExistingMailDomainsAsync(SiteDto? site, string siteName, CancellationToken cancellationToken, List<string>? unmeasured = null)
     {
         var candidates = BuildHostCandidates(site, siteName);
         if (candidates.Count == 0)
@@ -433,11 +439,12 @@ public sealed class SiteCascadeDeletionService(
         catch (Exception exception)
         {
             logger.LogInformation("Mail domainleri çözümlenemedi ({Site}): {Reason}", siteName, exception.Message);
+            unmeasured?.Add("mail");
             return [];
         }
     }
 
-    private async Task<IReadOnlyList<string>> ResolveFtpUsersAsync(string siteName, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<string>> ResolveFtpUsersAsync(string siteName, CancellationToken cancellationToken, List<string>? unmeasured = null)
     {
         try
         {
@@ -450,6 +457,7 @@ public sealed class SiteCascadeDeletionService(
         catch (Exception exception)
         {
             logger.LogInformation("FTP kullanıcıları çözümlenemedi ({Site}): {Reason}", siteName, exception.Message);
+            unmeasured?.Add("ftp");
             return [];
         }
     }
@@ -475,7 +483,7 @@ public sealed class SiteCascadeDeletionService(
     /// artık silme yolu da aynı kuralı kullanıyor.
     /// </para>
     /// </remarks>
-    private async Task<IReadOnlyList<string>> ResolveOwnedDatabasesAsync(string siteName, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<string>> ResolveOwnedDatabasesAsync(string siteName, CancellationToken cancellationToken, List<string>? unmeasured = null)
     {
         IReadOnlyList<SiteDatabaseLinkDto> baglar = [];
         try
@@ -487,6 +495,7 @@ public sealed class SiteCascadeDeletionService(
             // ÖLÇEMEDİK. Okunamayan bir kaydı "sahipli" saymak veri kaybettirir, "sahipsiz" saymak
             // yalnızca fazladan bir şey bırakır. Bu depodaki kural gereği ikincisini seçiyoruz.
             logger.LogWarning(exception, "Site-DB baglari okunamadi ({Site}); bagli veritabanlari silinmeyecek.", siteName);
+            unmeasured?.Add("databases");
         }
 
         IReadOnlyCollection<(string Engine, string DatabaseName, Guid OwnerUserId, string SiteName)> sahiplik = [];
@@ -497,6 +506,7 @@ public sealed class SiteCascadeDeletionService(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger.LogWarning(exception, "Veritabani sahiplik kayitlari okunamadi ({Site}).", siteName);
+            unmeasured?.Add("databases");
         }
 
         return SelectDeletableDatabases(siteName, baglar, sahiplik);
@@ -725,7 +735,7 @@ public sealed class SiteCascadeDeletionService(
         });
     }
 
-    private static async Task<bool> SafeBoolAsync(Func<Task<bool>> probe)
+    private static async Task<bool> SafeBoolAsync(Func<Task<bool>> probe, List<string>? unmeasured = null, string section = "")
     {
         try
         {
@@ -733,6 +743,7 @@ public sealed class SiteCascadeDeletionService(
         }
         catch
         {
+            if (section.Length > 0) unmeasured?.Add(section);
             return false;
         }
     }
@@ -1349,10 +1360,10 @@ public sealed class SiteCascadeDeletionService(
         }
     }
 
-    private static async Task<string[]> SafeContainersAsync(IDockerService docker, string siteName, CancellationToken cancellationToken)
+    private static async Task<string[]> SafeContainersAsync(IDockerService docker, string siteName, CancellationToken cancellationToken, List<string>? unmeasured = null)
     {
         try { return (await docker.ListSiteContainersAsync(siteName, cancellationToken)).ToArray(); }
-        catch (Exception exception) when (exception is not OperationCanceledException) { return []; }
+        catch (Exception exception) when (exception is not OperationCanceledException) { unmeasured?.Add("docker"); return []; }
     }
 
     private static string GitConfigRelativePath(string siteName)
