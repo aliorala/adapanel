@@ -41,6 +41,13 @@ internal static class SiteLogFields
                 return State.LoggingUnavailable;
             }
 
+            // Merkezî günlük (tüm siteler tek dosyada): site klasöründe satır yoktur, site başına ölçüm yapılamaz.
+            var central = GetOrNull(logFile, "CentralLogFileMode")?.ToString();
+            if (central is not null && !string.Equals(central, "Site", StringComparison.OrdinalIgnoreCase))
+            {
+                return State.LoggingUnavailable;
+            }
+
             var format = GetOrNull(logFile, "LogFormat")?.ToString();
             if (format is not null && !string.Equals(format, "W3C", StringComparison.OrdinalIgnoreCase))
             {

@@ -30,6 +30,13 @@ public interface IIisSiteService
     Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Sitenin IIS günlük ayarı (salt okuma): <c>Ok</c> (açık, W3C, sc-bytes var) | <c>BytesFieldMissing</c> (açık, W3C,
+    /// sc-bytes yok) | <c>LoggingUnavailable</c> (kapalı, W3C dışı ya da merkezî günlük) | <c>Unknown</c> (okunamadı).
+    /// </summary>
+    Task<string> GetTrafficLogStateAsync(string siteName, CancellationToken cancellationToken = default)
+        => Task.FromResult("Unknown");
+
+    /// <summary>
     /// VAR OLAN sitenin IIS günlüğüne <c>sc-bytes</c> alanını ekler (trafik kotası bu alanın toplamıdır).
     /// Yalnız yönetici onarım düğmesinden çağrılır; kendiliğinden çağrılmaz.
     /// </summary>

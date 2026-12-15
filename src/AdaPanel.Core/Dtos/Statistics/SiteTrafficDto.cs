@@ -27,6 +27,7 @@ public sealed class SiteTrafficDto
         public const string BytesFieldMissing = "bytes_field_missing";
         public const string HeaderMissing = "header_missing";
         public const string ScanLimit = "scan_limit";
+        public const string LoggingUnavailable = "logging_unavailable";
     }
 
     /// <summary>Eski (satır sınırlı) istatistikten türetilen ölçüm: sınıra dayanmışsa ölçülmüş SAYILMAZ.</summary>

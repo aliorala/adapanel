@@ -99,13 +99,56 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
         Assert.Equal(200, trafik.Bytes);
     }
 
-    [Fact]
-    public async Task MissingLogDirectory_IsAMeasuredZero()
+    [Theory]
+    [InlineData("Ok", true)]
+    [InlineData("BytesFieldMissing", true)]
+    [InlineData("LoggingUnavailable", false)]
+    [InlineData("Unknown", false)]
+    public async Task MissingLogDirectory_DependsOnTheSitesLoggingSetting(string state, bool measuredZero)
     {
-        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, Path.Combine(dir, "yok"));
+        var trafik = await WebStatisticsService.ReadTrafficAsync(
+            "site", 31, Path.Combine(dir, "yok"), CancellationToken.None, _ => Task.FromResult(state));
+
+        Assert.Equal(measuredZero, trafik.Measured);
+        Assert.Equal(0, trafik.Bytes);
+        if (!measuredZero) Assert.Contains(SiteTrafficDto.ReasonCodes.LoggingUnavailable, trafik.Reasons);
+    }
+
+    [Fact]
+    public async Task MissingLogDirectory_WithUnreadableSetting_IsUnmeasured()
+    {
+        var trafik = await WebStatisticsService.ReadTrafficAsync(
+            "site", 31, Path.Combine(dir, "yok"), CancellationToken.None, _ => throw new IOException("IIS okunamadı"));
+        Assert.False(trafik.Measured);
+
+        // Ayar okuyucusu hiç verilmediyse de "ölçülmüş sıfır" DENMEZ.
+        Assert.False((await WebStatisticsService.ReadTrafficAsync("site", 31, Path.Combine(dir, "yok"))).Measured);
+    }
+
+    [Fact]
+    public async Task SameDayCopies_AreCountedOnce_AndOnlyLogExtensionsCount()
+    {
+        Write("u_ex1.log", WithBytes(3, 100, Today));
+        Write("u_ex1.log.gz", "sahte");   // aynı günün sıkıştırılmış kopyası: ikinci kez okunmaz
+        Write("u_ex1.log.bak", WithBytes(3, 100, Today));
+        Write("u_ex1.log.tmp", WithBytes(3, 100, Today));
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
 
         Assert.True(trafik.Measured);
-        Assert.Equal(0, trafik.Bytes);
+        Assert.Equal(300, trafik.Bytes);
+    }
+
+    [Fact]
+    public async Task OldRowsWithoutTheField_DoNotMakeTheMeasurementUnmeasured()
+    {
+        Write("u_ex1.log",
+            "#Fields: date time c-ip cs-uri-stem sc-status",
+            "2001-01-01 10:00:00 1.2.3.4 /eski 200");
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+
+        Assert.True(trafik.Measured);
     }
 
     [Fact]
@@ -129,6 +172,7 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
     {
         public bool Enabled { get; set; } = true;
         public string LogFormat { get; set; } = "W3C";
+        public string CentralLogFileMode { get; set; } = "Site";
         public SahteBayraklar LogExtFileFlags { get; set; } = SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.UriStem;
     }
 
@@ -162,6 +206,14 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
         Assert.False(SiteLogFields.EnsureBytesSent(site));
 
         Assert.Equal(before, site.LogFile.LogExtFileFlags);
+        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site));
+    }
+
+    [Fact]
+    public void CentralLogging_IsUnavailablePerSite()
+    {
+        var site = new SahteSite();
+        site.LogFile.CentralLogFileMode = "CentralW3C";
         Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site));
     }
 

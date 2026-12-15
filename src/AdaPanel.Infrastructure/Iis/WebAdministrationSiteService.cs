@@ -163,6 +163,13 @@ public sealed partial class WebAdministrationSiteService(
         return site;
     }
 
+    public Task<string> GetTrafficLogStateAsync(string siteName, CancellationToken cancellationToken = default)
+    {
+        return ExecuteReadAsync(
+            serverManager => SiteLogFields.Read(FindSite(GetSitesCollection(serverManager), siteName)).ToString(),
+            "sites.read_failed", cancellationToken);
+    }
+
     /// <summary>
     /// YENİ sitede günlüğe <c>sc-bytes</c> eklenir; yoksa trafik kotası bu siteyi hiç ölçemez. Sitenin
     /// OLUŞMASINI engellemez (alan sonradan açılabilir) ama başarısızlık günlüğe yazılır ve ölçüm

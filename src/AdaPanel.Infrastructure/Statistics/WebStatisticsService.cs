@@ -29,7 +29,8 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
     {
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
-        return await ReadTrafficAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), cancellationToken);
+        return await ReadTrafficAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), cancellationToken,
+            token => iisSiteService.GetTrafficLogStateAsync(siteName, token));
     }
 
     /// <summary>
@@ -44,8 +45,10 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
     /// ikisi bu katmandan ayırt edilemez, günlük ayarı ayrıca Danışman'da denetlenir.
     /// </summary>
     internal static async Task<SiteTrafficDto> ReadTrafficAsync(
-        string siteName, int days, string logsDirectory, CancellationToken cancellationToken = default)
+        string siteName, int days, string logsDirectory, CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task<string>>? logState = null)
     {
+        // Kesim tarihi TUR BAŞINDA bir kez hesaplanır; dosya ve satır süzgeçleri aynı değeri kullanır.
         var periodDays = Math.Clamp(days, 1, 365);
         var cutoff = DateTime.UtcNow.Date.AddDays(-(periodDays - 1));
         var cutoffText = cutoff.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
@@ -54,18 +57,36 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         FileInfo[] files;
         try
         {
-            files = new DirectoryInfo(logsDirectory).GetFiles("*.log*", SearchOption.TopDirectoryOnly)
-                .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
-                .ToArray();
+            files = SelectLogFiles(new DirectoryInfo(logsDirectory).GetFiles("*.log*", SearchOption.TopDirectoryOnly), cutoff);
         }
         catch (DirectoryNotFoundException)
         {
-            return result;
+            files = [];
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             result.Measured = false;
             result.Reasons = [SiteTrafficDto.ReasonCodes.FileUnreadable];
+            return result;
+        }
+
+        if (files.Length == 0)
+        {
+            // Dizin/dosya YOK: ya site hiç istek almadı (ölçülmüş sıfır) ya da günlük yazılmıyor (ölçülemedi).
+            // Ayrımı sitenin GÜNLÜK AYARI yapar: açık + W3C + site başına ise sıfır, kapalı/merkezî/okunamıyorsa ölçülemedi.
+            var state = "Unknown";
+            if (logState is not null)
+            {
+                try { state = await logState(cancellationToken); }
+                catch (Exception exception) when (exception is not OperationCanceledException) { state = "Unknown"; }
+            }
+
+            if (state is not ("Ok" or "BytesFieldMissing"))
+            {
+                result.Measured = false;
+                result.Reasons = [SiteTrafficDto.ReasonCodes.LoggingUnavailable];
+            }
+
             return result;
         }
 
@@ -92,6 +113,32 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         result.Measured = reasons.Count == 0;
         result.Reasons = reasons.OrderBy(reason => reason, StringComparer.Ordinal).ToArray();
         return result;
+    }
+
+    /// <summary>
+    /// Kesimden yeni günlük dosyaları, GÜN BAŞINA TEK dosya. Yalnız <c>.log</c>, <c>.log.zst</c>, <c>.log.gz</c> sayılır;
+    /// <c>.tmp</c>/<c>.bak</c> kopyaları ve aynı günün hem açık hem sıkıştırılmış hâli iki kez toplanmaz
+    /// (aynı gövdeli adlarda açık <c>.log</c> tercih edilir).
+    /// </summary>
+    internal static FileInfo[] SelectLogFiles(IEnumerable<FileInfo> candidates, DateTime cutoff)
+    {
+        static string? Stem(string name)
+        {
+            foreach (var suffix in new[] { ".log.zst", ".log.gz", ".log" })
+            {
+                if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return name[..^suffix.Length];
+            }
+
+            return null;
+        }
+
+        return candidates
+            .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
+            .Select(file => (File: file, Stem: Stem(file.Name)))
+            .Where(item => item.Stem is not null)
+            .GroupBy(item => item.Stem!, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.OrderBy(item => item.File.Name.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ? 0 : 1).First().File)
+            .ToArray();
     }
 
     private static async Task<long> SumFileBytesAsync(
@@ -124,16 +171,17 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
                 continue;
             }
 
-            if (!fields.Has("sc-bytes"))
-            {
-                reasons.Add(SiteTrafficDto.ReasonCodes.BytesFieldMissing);
-                continue;
-            }
-
+            // Önce TARİH süzgeci, sonra alan denetimi: kesimden ESKİ satırlar sonucu etkilemez, alanı olmasa da ölçüm bozulmaz.
             var columns = line.Split(' ');
             var date = fields.Get(columns, "date");
             if (date.Length > 0 && string.CompareOrdinal(date, cutoffText) < 0)
             {
+                continue;
+            }
+
+            if (!fields.Has("sc-bytes"))
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.BytesFieldMissing);
                 continue;
             }
 
@@ -183,8 +231,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         // Dosya biciminin nasil acilacagina UZANTIYA gore degil ICERIGE gore karar veriliyor
         // (SeoLogFileSet.OpenText -> BackupDumpCompression.DetectFormat), boylece elle ".gz"
         // yapilmis bir gunluk de okunur.
-        var files = candidates
-            .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
+        var files = SelectLogFiles(candidates, cutoff)
             .OrderByDescending(file => file.LastWriteTimeUtc)
             .ToArray();
 
