@@ -126,6 +126,22 @@
                   <span>{{ t("panel.mail.diag.expected") }}: <code>{{ item.expected || "—" }}</code></span>
                   <span v-if="item.found"> · {{ t("panel.mail.diag.found") }}: <code>{{ item.found }}</code></span>
                 </small>
+                <!-- postmaster@ yok: seçilen kutuya TEK TIKLA yönlendirme önerilir (kendiliğinden hiçbir şey değişmez). -->
+                <div v-if="item.key === 'postmaster' && item.status === 'fail'" class="diag-detail" data-testid="postmaster-fix">
+                  <p class="meta">{{ t("panel.mail.diag.postmaster.hint") }}</p>
+                  <p v-if="!mailAccounts.length" class="meta">{{ t("panel.mail.diag.postmaster.noMailbox") }}</p>
+                  <div v-else class="row-actions">
+                    <label class="stacked-field">
+                      <span class="field-label">{{ t("panel.mail.diag.postmaster.target") }}</span>
+                      <select v-model="postmasterTarget">
+                        <option v-for="account in mailAccounts" :key="account.address" :value="account.address">{{ account.address }}</option>
+                      </select>
+                    </label>
+                    <button class="compact" :disabled="busy || !postmasterTarget" @click="createPostmasterAlias">
+                      {{ t("panel.mail.diag.postmaster.create") }}
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1919,7 +1935,31 @@ async function addAccount() {
     accountForm.localPart = "";
     accountForm.password = "";
     showAccountForm.value = false;
-    showNotice(t("panel.mail.mailboxCreated"), false);
+    // Yan adım (postmaster@ yönlendirmesi) tamamlanamadıysa "oluşturuldu" tek başına doğru değildir.
+    const sideWarnings = workspace.value?.warnings ?? [];
+    if (sideWarnings.length) showNotice(mailWarningText("mail.account.created_with_warnings", sideWarnings), true);
+    else showNotice(t("panel.mail.mailboxCreated"), false);
+  }, targetCurrent);
+}
+
+// postmaster@ yönlendirmesini seçilen kutuya açar (teşhisteki tek tık önerisi).
+const postmasterTarget = ref("");
+watch(mailAccounts, (accounts) => {
+  if (!accounts.some((account) => account.address === postmasterTarget.value)) {
+    postmasterTarget.value = accounts[0]?.address ?? "";
+  }
+}, { immediate: true });
+
+async function createPostmasterAlias() {
+  const domain = selectedDomain.value;
+  const target = postmasterTarget.value;
+  if (!domain || !target) return;
+  const targetCurrent = domainTargetContext();
+  if (!targetCurrent()) return;
+  await run(async (isCurrent) => {
+    await applyWorkspace(createMailAlias(domain, "postmaster", target), isCurrent);
+    showNotice(t("panel.mail.diag.postmaster.created"), false);
+    await runDiagnostics();
   }, targetCurrent);
 }
 
