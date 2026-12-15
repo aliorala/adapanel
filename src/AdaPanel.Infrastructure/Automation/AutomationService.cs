@@ -1712,7 +1712,8 @@ public sealed class AutomationService(
                 catch (AppException exception) when (exception.MessageKey == "sites.owner_ambiguous")
                 {
                     // Sahip belirsiz = sahipli say: yönetici sitesi gibi davranıp bağlı veritabanını
-                    // yedeğe EKLEMEK, kiracı yalıtımını gevşetirdi. Atlanır.
+                    // yedeğe EKLEMEK, kiracı yalıtımını gevşetirdi. Atlanır — ve SESSİZ değil.
+                    logger.LogWarning(exception, "Site sahibi belirsiz, bağlı veritabanı yedeğe eklenmedi: {Site}", siteName);
                     owner = Guid.Empty;
                 }
 
