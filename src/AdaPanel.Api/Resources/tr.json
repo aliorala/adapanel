@@ -243,6 +243,8 @@
   "firewall.invalid_port": "Geçerli bir port numarasi girin.",
   "firewall.invalid_protocol": "Firewall için yalnızca TCP veya UDP desteklenir.",
   "firewall.rule_saved": "Firewall kuralı kaydedildi.",
+  "firewall.rule_saved_still_blocked": "Port için izin kuralı yazıldı, ama panelin yazmadığı bir engelleme (Block) kuralı portu hâlâ kapatıyor. Panel bu kuralı silmez; Windows Güvenlik Duvarı'ndan inceleyin.",
+  "firewall.block_rule_not_removed": "İzin kuralı yazıldı ama panelin eski engelleme kuralı kaldırılamadı; port hâlâ engelli. Kuralı Kurallar listesinden silip tekrar deneyin.",
   "notifications.smtp_not_configured": "SMTP ayarları tamamlanmadi.",
   "notifications.webhook_not_configured": "Webhook adresi tanımlı değil.",
   "notifications.webhook_failed": "Webhook cagrisi başarısız oldu.",

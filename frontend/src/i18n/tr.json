@@ -2572,6 +2572,8 @@
   "panel.firewall.ports.optional": "Opsiyonel",
   "panel.firewall.ports.allowed": "İzinli",
   "panel.firewall.ports.missing": "Kural yok",
+  "panel.firewall.ports.blocked": "Engelli",
+  "panel.firewall.ports.stillBlocked": "İzin kuralı yazıldı ama panelin yazmadığı bir engelleme (Block) kuralı portu hâlâ kapatıyor. Panel bu kuralı silmez; Windows Güvenlik Duvarı'ndan inceleyin.",
   "panel.firewall.ports.open": "Aç",
   "panel.firewall.ports.opened": "Port güvenlik duvarında açıldı.",
   "panel.firewall.ports.empty": "Port durumu okunamadı.",
@@ -7344,5 +7346,7 @@
   "apitoken.ip_not_allowed": "Bu API anahtarı bu IP adresinden kullanılamaz.",
   "apitoken.read_only_scope": "Bu API anahtarı salt okunurdur; yalnız GET istekleri yapabilir.",
   "apitoken.not_while_impersonating": "Başka bir kullanıcı adına oturum açıkken API anahtarı oluşturulamaz.",
-  "security.bruteforce.ban_not_found": "Bu adres için kaldırılacak bir yasak bulunamadı."
+  "security.bruteforce.ban_not_found": "Bu adres için kaldırılacak bir yasak bulunamadı.",
+  "firewall.rule_saved_still_blocked": "Port için izin kuralı yazıldı, ama panelin yazmadığı bir engelleme (Block) kuralı portu hâlâ kapatıyor. Panel bu kuralı silmez; Windows Güvenlik Duvarı'ndan inceleyin.",
+  "firewall.block_rule_not_removed": "İzin kuralı yazıldı ama panelin eski engelleme kuralı kaldırılamadı; port hâlâ engelli. Kuralı Kurallar listesinden silip tekrar deneyin."
 }

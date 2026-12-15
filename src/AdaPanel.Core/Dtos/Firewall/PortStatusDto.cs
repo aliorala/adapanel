@@ -35,4 +35,14 @@ public sealed class PortStatusDto
     public bool FirewallAllowed { get; set; }
 
     public bool FirewallMeasured { get; set; } = true;
+
+    /// <summary>
+    /// Etkin bir inbound "Block" kuralı (panelin ya da BAŞKASININ) bu portu kapsıyor mu. Windows'ta Block, Allow'u
+    /// ezer: <see cref="FirewallAllowed"/> true iken bile port bu yüzden kapalı olabilir. Yalnız
+    /// <see cref="FirewallBlockMeasured"/> true iken anlamlıdır.
+    /// </summary>
+    public bool FirewallBlocked { get; set; }
+
+    /// <summary>Block kuralları okunabildi mi. false = "engel yok" DEMEK DEĞİL, "bakamadık".</summary>
+    public bool FirewallBlockMeasured { get; set; } = true;
 }

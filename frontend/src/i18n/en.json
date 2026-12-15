@@ -2572,6 +2572,8 @@
   "panel.firewall.ports.optional": "Optional",
   "panel.firewall.ports.allowed": "Allowed",
   "panel.firewall.ports.missing": "No rule",
+  "panel.firewall.ports.blocked": "Blocked",
+  "panel.firewall.ports.stillBlocked": "The allow rule was written but a block rule the panel did not create still blocks the port. The panel does not delete it; review it in Windows Firewall.",
   "panel.firewall.ports.open": "Open",
   "panel.firewall.ports.opened": "Port opened in the firewall.",
   "panel.firewall.ports.empty": "Port status could not be read.",
@@ -7344,5 +7346,7 @@
   "apitoken.ip_not_allowed": "This API key cannot be used from this IP address.",
   "apitoken.read_only_scope": "This API key is read-only; it can only make GET requests.",
   "apitoken.not_while_impersonating": "API keys cannot be created while signed in on behalf of another user.",
-  "security.bruteforce.ban_not_found": "No ban was found for this address."
+  "security.bruteforce.ban_not_found": "No ban was found for this address.",
+  "firewall.rule_saved_still_blocked": "The allow rule was written, but a block rule that the panel did not create still blocks the port. The panel does not delete it; review it in Windows Firewall.",
+  "firewall.block_rule_not_removed": "The allow rule was written but the panel's old block rule could not be removed; the port is still blocked. Remove it from the rules list and try again."
 }

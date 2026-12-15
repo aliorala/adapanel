@@ -131,6 +131,10 @@ public sealed class FirewallService(ILogger<FirewallService> logger) : IFirewall
         // 2) Firewall kapsamı: etkin inbound Allow (TCP/Any) kurallarının kapsadığı portlar.
         var (coversAllTcp, ranges) = await ReadAllowCoverageAsync(cancellationToken);
 
+        // 2b) Block kuralları: Windows'ta Block, Allow'u ezer. Yabancı bir Block kuralı panelin izin kuralını
+        // etkisiz bırakır; bu durum "İzinli" diye gösterilmemeli. Okunamazsa "engel yok" denmez (BlockMeasured=false).
+        var (blockCoversAll, blockRanges) = await ReadBlockCoverageAsync(cancellationToken);
+
         var result = new List<PortStatusDto>(catalog.Count);
         foreach (var (port, rangeEnd, key, category, required) in catalog)
         {
@@ -155,7 +159,9 @@ public sealed class FirewallService(ILogger<FirewallService> logger) : IFirewall
                 ListeningMeasured = listeningMeasured,
                 ListenScope = scope,
                 FirewallMeasured = ranges is not null,
-                FirewallAllowed = IsPortCovered(port, coversAllTcp, ranges)
+                FirewallAllowed = IsPortCovered(port, coversAllTcp, ranges),
+                FirewallBlockMeasured = blockRanges is not null,
+                FirewallBlocked = blockRanges is not null && IsPortBlocked(port, rangeEnd, blockCoversAll, blockRanges)
             });
         }
 
@@ -276,6 +282,32 @@ public sealed class FirewallService(ILogger<FirewallService> logger) : IFirewall
         }
     }
 
+    private async Task<(bool CoversAllTcp, List<(int Lo, int Hi)>? Ranges)> ReadBlockCoverageAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await WindowsFirewallInspection.ReadBlockCoverageAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // Block kuralları okunamadı: "engel yok" DENMEZ; çağıran BlockMeasured=false yazar.
+            logger.LogWarning(exception, "Guvenlik duvari Block kurallari okunamadi; port engel durumu 'olculemedi' olarak donecek.");
+            return (false, null);
+        }
+    }
+
+    /// <summary>Aralıktaki (FTP pasif) ya da tek portun herhangi bir noktası etkin bir Block kuralına düşüyor mu.</summary>
+    internal static bool IsPortBlocked(int port, int rangeEnd, bool coversAllTcp, IReadOnlyList<(int Lo, int Hi)> ranges)
+    {
+        if (coversAllTcp)
+        {
+            return true;
+        }
+
+        var hi = rangeEnd > port ? rangeEnd : port;
+        return ranges.Any(range => port <= range.Hi && hi >= range.Lo);
+    }
+
     // Okuma damgası JSON değildir. Damga ayrı doğrulanır; yalnız takip eden veri ayrıştırılır.
     internal static (bool CoversAllTcp, List<(int Lo, int Hi)>? Ranges) ParseAllowCoverageOutput(string output)
     {
@@ -369,10 +401,70 @@ public sealed class FirewallService(ILogger<FirewallService> logger) : IFirewall
         public string? LocalPort { get; set; }
     }
 
-    public Task<FirewallRuleDto> AllowPortAsync(UpdateFirewallRuleRequest request, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Portu AÇAR. Windows'ta Block, Allow'u ezer; bu yüzden aynı port ve protokol için PANELİN yazdığı
+    /// Block kuralları da kaldırılır (madde 55: eskiden Block yerinde kalıyor, ekran "izinli" diyordu).
+    /// YABANCI Block kuralı (yönetici, GPO) silinmez; port hâlâ engelliyse <see cref="FirewallRuleDto.StillBlocked"/> söyler.
+    /// </summary>
+    public async Task<FirewallRuleDto> AllowPortAsync(UpdateFirewallRuleRequest request, CancellationToken cancellationToken = default)
     {
-        return UpsertRuleAsync(request, "Allow", cancellationToken);
+        var allowed = await UpsertRuleAsync(request, "Allow", cancellationToken);
+        var protocol = request.Protocol.ToUpperInvariant();
+
+        var (measured, rules) = await ReadManagedRulesAsync(cancellationToken);
+        if (!measured)
+        {
+            // Block kurallarına BAKILAMADI: başarı gibi dönülmez, durum "doğrulanamadı" olur.
+            allowed.Verified = false;
+            return allowed;
+        }
+
+        var panelBlocks = SelectPanelBlockRules(rules, protocol, request.Port);
+        foreach (var name in panelBlocks)
+        {
+            await RemoveRuleAsync(name, cancellationToken);
+        }
+
+        if (panelBlocks.Count > 0)
+        {
+            // GERİ OKU: silme çağrısının çıkış kodu değil, kuralın sunucudaki hâli ölçülür.
+            var (afterMeasured, after) = await ReadManagedRulesAsync(cancellationToken);
+            var left = !afterMeasured
+                ? panelBlocks
+                : panelBlocks.Where(name => after.Any(rule => string.Equals(rule.DisplayName, name, StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (left.Count > 0)
+            {
+                throw new AppException("firewall.block_rule_not_removed", 500, 500, string.Join(", ", left));
+            }
+        }
+
+        allowed.RemovedBlockRules = [.. panelBlocks];
+
+        // Yabancı Block kuralı hâlâ kapsıyor mu? Yalnız TCP ölçülür (kapsam okuyucusu TCP/Any'dir).
+        if (string.Equals(protocol, "TCP", StringComparison.OrdinalIgnoreCase))
+        {
+            var (blockCoversAll, blockRanges) = await ReadBlockCoverageAsync(cancellationToken);
+            allowed.StillBlocked = blockRanges is null ? null : IsPortBlocked(request.Port, 0, blockCoversAll, blockRanges);
+        }
+
+        return allowed;
     }
+
+    /// <summary>
+    /// Aynı protokol ve TEK port için PANELİN yazdığı etkin/etkisiz inbound Block kuralları. Ölçüt ad önekidir
+    /// ("AdaPanel "): <see cref="RemoveRuleAsync"/> da yalnız bunları siler; yabancı kural bu listeye GİRMEZ.
+    /// </summary>
+    internal static IReadOnlyList<string> SelectPanelBlockRules(IEnumerable<FirewallRuleDto> rules, string protocol, int port) =>
+        rules
+            .Where(rule =>
+                (rule.DisplayName ?? string.Empty).StartsWith("AdaPanel ", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(rule.Direction, "Inbound", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(rule.Action, "Block", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(rule.Protocol, protocol, StringComparison.OrdinalIgnoreCase)
+                && string.Equals((rule.LocalPort ?? string.Empty).Trim(), port.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+            .Select(rule => rule.DisplayName!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
     /// <summary>Uzak masaüstü — engellenirse sunucuya uzaktan girişin son yolu da kapanır.</summary>
     private const int RemoteDesktopPort = 3389;

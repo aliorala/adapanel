@@ -243,6 +243,8 @@
   "firewall.invalid_port": "Enter a valid port number.",
   "firewall.invalid_protocol": "Only TCP or UDP are supported for firewall rules.",
   "firewall.rule_saved": "The firewall rule was saved.",
+  "firewall.rule_saved_still_blocked": "The allow rule was written, but a block rule that the panel did not create still blocks the port. The panel does not delete it; review it in Windows Firewall.",
+  "firewall.block_rule_not_removed": "The allow rule was written but the panel's old block rule could not be removed; the port is still blocked. Remove it from the rules list and try again.",
   "notifications.smtp_not_configured": "The SMTP settings are incomplete.",
   "notifications.webhook_not_configured": "The webhook URL is not configured.",
   "notifications.webhook_failed": "The webhook request failed.",

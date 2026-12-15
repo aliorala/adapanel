@@ -97,9 +97,12 @@ public sealed class FirewallController(
             HttpContext,
             "firewall.rule.allowed",
             $"firewall:{rule.DisplayName}",
-            $"Port {request.Port}/{request.Protocol} allowed (rule '{rule.DisplayName}', direction {rule.Direction}, {DescribeRuleState(rule)}).");
+            $"Port {request.Port}/{request.Protocol} allowed (rule '{rule.DisplayName}', direction {rule.Direction}, {DescribeRuleState(rule)}). " +
+            $"Panel block rules removed: {(rule.RemovedBlockRules.Length == 0 ? "none" : string.Join(", ", rule.RemovedBlockRules))}. " +
+            $"Still blocked by another rule: {(rule.StillBlocked is null ? "unmeasured" : rule.StillBlocked.Value ? "YES (not removed: not created by the panel)" : "no")}.");
 
-        return Ok(ApiResponse<FirewallRuleDto>.Ok(rule, "firewall.rule_saved"));
+        // Yabancı bir Block kuralı portu hâlâ kapatıyorsa "kaydedildi" denmez: Block, Allow'u ezer.
+        return Ok(ApiResponse<FirewallRuleDto>.Ok(rule, rule.StillBlocked == true ? "firewall.rule_saved_still_blocked" : "firewall.rule_saved"));
     }
 
     [HttpPost("block")]
