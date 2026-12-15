@@ -9,6 +9,9 @@ using AdaPanel.Infrastructure.Options;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.IO.Compression;
 using System.Net;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using AdaPanel.Infrastructure.Support;
 using Xunit;
 
 namespace AdaPanel.Infrastructure.Tests;
@@ -37,7 +40,7 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     private static T Make<T>(Func<MethodInfo, object?[]?, object?> h) where T : class
     { var p = DispatchProxy.Create<T, Fake>(); ((Fake)(object)p).Handler = h; return p; }
 
-    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false, IHttpClientFactory? http = null, Func<string, CancellationToken, Task>? wordpress = null)
+    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false, IHttpClientFactory? http = null, Func<string, CancellationToken, Task>? wordpress = null, Func<string, long>? freeSpace = null)
     {
         var backups = new List<BackupSiteRequest>();
         // Panelin PHP sitesine yazdığı handler: "üstüne kur" sonunda .php ölçümü bunu arar.
@@ -55,7 +58,7 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         });
         var service = new AppStoreService(iis, http!, null!, null!, null!, null!,
             Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = kok }),
-            NullLogger<AppStoreService>.Instance, backup) { PrepareWordPressFiles = wordpress };
+            NullLogger<AppStoreService>.Instance, backup) { PrepareWordPressFiles = wordpress, FreeSpaceProvider = freeSpace };
         return (service, backups);
     }
 
@@ -379,5 +382,288 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         doc = System.Xml.Linq.XDocument.Load(Path.Combine(siteRoot, "web.config"));
         Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "AdaPanel.Php.8");
         Assert.Single(doc.Descendants("add"), e => (string?)e.Attribute("name") == "X-Musteri");
+    }
+
+    // ---------- H1 DÜZELT 3. tur ----------
+
+    private static readonly SecurityIdentifier[] Owners = [new(WellKnownSidType.LocalSystemSid, null), new(WellKnownSidType.BuiltinAdministratorsSid, null), WindowsIdentity.GetCurrent().User!];
+
+    private static void AssertClosedAcl(string directory)
+    {
+        var security = new DirectoryInfo(directory).GetAccessControl(AccessControlSections.Access);
+        Assert.True(security.AreAccessRulesProtected, $"{directory}: miras kapalı olmalı");
+        foreach (var rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>())
+        {
+            Assert.Contains(rule.IdentityReference, Owners);
+        }
+    }
+
+    [Fact]
+    public void Yeni_klasorler_hassas_listede()
+    {
+        foreach (var name in new[] { "app-install-previous", "app-install-backups", "app-install-journal" })
+        {
+            Assert.Contains(name, AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.SensitiveDirectories);
+        }
+    }
+
+    [Fact]
+    public async Task Yana_alma_ve_kayit_klasorleri_yazmadan_once_kapali_ACL_ile_olusur_ve_zip_klasoru_da()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        MusteriIcerigiKur();
+        var (service, _) = Kur();
+        var result = await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", SiteName = "s.test", CleanInstall = true });
+        AssertClosedAcl(Path.Combine(kok, "app-install-previous"));
+        AssertClosedAcl(result.PreservedFolder);
+        AssertClosedAcl(AppInstallJournal.Directory_(kok));
+
+        var target = Path.Combine(Path.GetTempPath(), "adapanel-h1-acl-" + Guid.NewGuid().ToString("N"), "site");
+        Directory.CreateDirectory(target);
+        try
+        {
+            File.WriteAllText(Path.Combine(target, "wp-config.php"), "SIR");
+            var zipped = await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", TargetPath = target, CleanInstall = true });
+            AssertClosedAcl(Path.GetDirectoryName(zipped.BackupPath)!);
+        }
+        finally { try { Directory.Delete(Path.GetDirectoryName(target)!, true); } catch { } }
+    }
+
+    private static string[] EffectiveRules(string path)
+    {
+        var security = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
+        return security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+            .Select(rule => $"{rule.IdentityReference.Value}|{(int)rule.FileSystemRights}|{rule.AccessControlType}|{rule.IsInherited}")
+            .OrderBy(x => x, StringComparer.Ordinal).ToArray();
+    }
+
+    private (string Site, string File, SecurityIdentifier Pool) AclSite()
+    {
+        var site = Path.Combine(kok, "aclsite");
+        Directory.CreateDirectory(site);
+        var pool = new SecurityIdentifier(WellKnownSidType.BuiltinGuestsSid, null); // havuz kimliğinin yerine
+        var dirSecurity = new DirectoryInfo(site).GetAccessControl();
+        dirSecurity.AddAccessRule(new FileSystemAccessRule(pool, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(site).SetAccessControl(dirSecurity);
+        var file = Path.Combine(site, "index.php");
+        File.WriteAllText(file, "x");
+        var fileSecurity = new FileInfo(file).GetAccessControl();
+        fileSecurity.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.Read, AccessControlType.Allow)); // açık (explicit) izin
+        new FileInfo(file).SetAccessControl(fileSecurity);
+        return (site, file, pool);
+    }
+
+    [Fact]
+    public void Tasi_sertlestir_geri_koy_ozgun_etkin_izne_doner_acik_izinler_korunur()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (site, file, pool) = AclSite();
+        var original = EffectiveRules(file);
+        Assert.Contains(original, rule => rule.StartsWith(pool.Value) && rule.EndsWith("True"));
+
+        var sideline = Path.Combine(kok, "app-install-previous", "aclsite_x");
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(Path.Combine(kok, "app-install-previous"));
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        var moved = ContentSideline.MoveAside(site, sideline);
+        // sertleştirme (miras yayılır): havuz izni taşınan dosyadan SİLİNİR
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        Assert.DoesNotContain(EffectiveRules(Path.Combine(sideline, "index.php")), rule => rule.StartsWith(pool.Value));
+
+        ContentSideline.MoveBack(site, moved);
+        Assert.Equal(original, EffectiveRules(file));
+    }
+
+    [Fact]
+    public void Surec_olumu_kurtarma_da_ayni_sekilde_mirasi_hedeften_yeniden_kurar()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (site, file, pool) = AclSite();
+        var original = EffectiveRules(file);
+        var sideline = Path.Combine(kok, "app-install-previous", "aclsite_y");
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(Path.Combine(kok, "app-install-previous"));
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        AppInstallJournal.Begin(kok, site, sideline, ["index.php"]);
+        ContentSideline.MoveAside(site, sideline);
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        var outcome = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.True(outcome.Restored);
+        Assert.Equal(original, EffectiveRules(file));
+    }
+
+    [Fact]
+    public void Yayimlandiktan_sonra_olum_bitti_sayilmaz_kayit_bildirilene_kadar_durur_attention_gorur()
+    {
+        MusteriIcerigiKur();
+        var sideline = Path.Combine(kok, "app-install-previous", "w_z");
+        var id = AppInstallJournal.Begin(kok, siteRoot, sideline, ["musteri.php"]);
+        Directory.CreateDirectory(sideline);
+        File.Move(Path.Combine(siteRoot, "musteri.php"), Path.Combine(sideline, "musteri.php"));
+        AppInstallJournal.MarkPublished(kok, id); // kopya bitti; PHP/DB/wp-cli adımında süreç öldü
+        var first = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.True(first.NeedsAdmin);
+        Assert.False(File.Exists(Path.Combine(siteRoot, "musteri.php")), "yayımlanmış kurulumun üstüne eski dosya karıştırılmaz");
+        Assert.Single(AppInstallJournal.AttentionEntries(kok));
+        // bildirilince bir sonraki açılışta kayıt kalkar
+        AppInstallJournal.MarkNotified(kok, first.Entry);
+        var second = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.False(second.NeedsAdmin);
+        Assert.Empty(Directory.GetFiles(AppInstallJournal.Directory_(kok), "*.json"));
+    }
+
+    [Fact]
+    public void Attention_yarim_kalan_kurulumu_gosterir()
+    {
+        var sideline = Path.Combine(kok, "app-install-previous", "att");
+        var id = AppInstallJournal.Begin(kok, siteRoot, sideline, ["a"]);
+        var entry = AppInstallJournal.RecoverAll(kok); // sideline yok -> kayıt silinir (uyarı yok)
+        Assert.Empty(AppInstallJournal.AttentionEntries(kok));
+        Directory.CreateDirectory(sideline);
+        File.WriteAllText(Path.Combine(sideline, "a"), "1");
+        AppInstallJournal.Begin(kok, siteRoot, sideline, ["a"]);
+        File.WriteAllText(Path.Combine(siteRoot, "a"), "yeni");
+        AppInstallJournal.RecoverAll(kok);
+        var attention = new AdaPanel.Infrastructure.Advisor.AttentionService(
+            Make<IAdvisorService>((m, a) => Task.FromResult(new AdaPanel.Core.Dtos.Advisor.AdvisorReportDto())), Make<IComponentBootstrapper>((m, a) => Task.FromResult(0)),
+            null!, null!, null!, null!, runtimeOptions: Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = kok }));
+        var summary = attention.GetSummaryAsync().GetAwaiter().GetResult();
+        Assert.Contains(summary.Items, item => item.Id == "app-install-interrupted" && item.Detail.Contains(sideline));
+    }
+
+    [Fact]
+    public void Geri_alma_basarisiz_girdileri_doner_ve_klasor_yolu_hatada_cikar()
+    {
+        var sideline = Path.Combine(kok, "yok");
+        var failed = AppStoreService.RestoreDeployment(new AppStoreService.DeploymentState(siteRoot, sideline, [],
+            [new SidelinedEntry("kayip.php", Path.Combine(sideline, "kayip.php"), false)]));
+        Assert.Equal(["kayip.php"], failed);
+        var error = Assert.Throws<AppException>(() => AppStoreService.ThrowIfNotRestored(failed, new AppStoreService.DestinationPreparation(sideline, [])));
+        Assert.Equal("store.restore_failed", error.MessageKey);
+        Assert.Contains(sideline, error.Details);
+    }
+
+    [Fact]
+    public async Task Bos_sayilan_sitede_bile_paketin_web_config_i_PHP_handlerini_ezmez()
+    {
+        // site yalnız panelin handler'lı web.config'ini taşıyor (existing.Count == 0); paket kökünde kendi web.config'i var
+        var (service, _) = Kur(wordpress: (stage, _) =>
+        {
+            File.WriteAllText(Path.Combine(stage, "web.config"), "<configuration><system.webServer><rewrite><rules><rule name=\"Paket\"><match url=\".\" /><action type=\"None\" /></rule></rules></rewrite></system.webServer></configuration>");
+            File.WriteAllText(Path.Combine(stage, "index.php"), "<?php");
+            return Task.CompletedTask;
+        });
+        await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "wordpress", SiteName = "s.test" });
+        Assert.True(AppStoreService.HasPhpHandler(siteRoot));
+        Assert.Contains("Paket", File.ReadAllText(Path.Combine(siteRoot, "web.config")));
+    }
+
+    [Fact]
+    public void Saklama_30_gunden_eskiyi_siler_en_yeniyi_ve_bekleyen_kayda_bagliyi_silmez()
+    {
+        var previous = Path.Combine(kok, "app-install-previous");
+        Directory.CreateDirectory(previous);
+        var now = DateTime.UtcNow;
+        string Make(string name, int ageDays) { var path = Path.Combine(previous, name); Directory.CreateDirectory(path); File.WriteAllText(Path.Combine(path, "f"), "x"); Directory.SetLastWriteTimeUtc(path, now.AddDays(-ageDays)); return path; }
+        var newest = Make("yeni", 1);
+        var old = Make("eski", 40);
+        var pending = Make("bekleyen", 60);
+        AppInstallJournal.Begin(kok, siteRoot, pending, ["f"]);
+        var removed = AppInstallJournal.CleanOld(kok, now);
+        Assert.Equal(1, removed);
+        Assert.True(Directory.Exists(newest));
+        Assert.False(Directory.Exists(old));
+        Assert.True(Directory.Exists(pending));
+        // yalnız eski kopyalar varsa en yenisi yine kalır
+        var only = AppInstallJournal.CleanOld(kok, now.AddDays(400));
+        Assert.True(Directory.Exists(newest));
+        Assert.True(Directory.Exists(pending));
+        Assert.Equal(0, only);
+    }
+
+    [Fact]
+    public async Task Bos_alan_yetmezse_yedek_yazilmaz_kurulum_baslamaz()
+    {
+        var target = Path.Combine(Path.GetTempPath(), "adapanel-h1-space-" + Guid.NewGuid().ToString("N"), "site");
+        Directory.CreateDirectory(target);
+        try
+        {
+            File.WriteAllText(Path.Combine(target, "musteri.php"), "ONEMLI");
+            var (service, _) = Kur(freeSpace: _ => 1024);
+            var error = await Assert.ThrowsAsync<AppException>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", TargetPath = target, CleanInstall = true }));
+            Assert.Equal("store.insufficient_space", error.MessageKey);
+            Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(target, "musteri.php")));
+            Assert.False(Directory.Exists(Path.Combine(kok, "app-install-previous")));
+        }
+        finally { try { Directory.Delete(Path.GetDirectoryName(target)!, true); } catch { } }
+    }
+
+    [Fact]
+    public void Cakisma_yuzunden_bekleyen_kayit_sonraki_acilista_kendiliginden_geri_koymaz_yalniz_uyarir()
+    {
+        var sideline = Path.Combine(kok, "app-install-previous", "b");
+        AppInstallJournal.Begin(kok, siteRoot, sideline, ["musteri.php"]);
+        Directory.CreateDirectory(sideline);
+        File.WriteAllText(Path.Combine(sideline, "musteri.php"), "ESKI");
+        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "YENI");
+        Assert.True(Assert.Single(AppInstallJournal.RecoverAll(kok)).NeedsAdmin);
+        File.Delete(Path.Combine(siteRoot, "musteri.php")); // çakışma ortadan kalktı
+        var again = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.False(again.Restored);
+        Assert.True(again.NeedsAdmin);
+        Assert.False(File.Exists(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Equal("ESKI", File.ReadAllText(Path.Combine(sideline, "musteri.php")));
+    }
+
+    [Fact]
+    public void Kayit_yalniz_her_sey_geri_dondsuyse_silinir()
+    {
+        var sideline = Path.Combine(kok, "app-install-previous", "c");
+        var id = AppInstallJournal.Begin(kok, siteRoot, sideline, ["a.php"]);
+        Directory.CreateDirectory(sideline);
+        File.WriteAllText(Path.Combine(sideline, "a.php"), "x");
+        AppInstallJournal.DeleteIfRestored(kok, id);
+        Assert.Single(Directory.GetFiles(AppInstallJournal.Directory_(kok), "*.json"));
+        File.Move(Path.Combine(sideline, "a.php"), Path.Combine(siteRoot, "a.php"));
+        AppInstallJournal.DeleteIfRestored(kok, id);
+        Assert.Empty(Directory.GetFiles(AppInstallJournal.Directory_(kok), "*.json"));
+    }
+
+    [Fact]
+    public async Task Site_adi_ve_hedef_klasor_birlikte_verilirse_yedek_hedef_klasorden_alinir()
+    {
+        var target = Path.Combine(Path.GetTempPath(), "adapanel-h1-both-" + Guid.NewGuid().ToString("N"), "site");
+        Directory.CreateDirectory(target);
+        try
+        {
+            File.WriteAllText(Path.Combine(target, "hedef.php"), "HEDEF");
+            var (service, backups) = Kur();
+            var result = await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", SiteName = "s.test", TargetPath = target, CleanInstall = true });
+            Assert.Empty(backups); // site kökünün servis yedeği DEĞİL
+            using var zip = ZipFile.OpenRead(result.BackupPath);
+            Assert.Contains(zip.Entries, entry => entry.FullName == "hedef.php");
+        }
+        finally { try { Directory.Delete(Path.GetDirectoryName(target)!, true); } catch { } }
+    }
+
+    [Fact]
+    public void Laravel_icin_musterinin_WAF_kurali_ve_basligi_korunur_PHP_handleri_tasinmaz_ve_taşınan_klasor_gosterilir()
+    {
+        var target = Path.Combine(siteRoot, "web.config");
+        File.WriteAllText(target, "<configuration><system.webServer><rewrite><rules><rule name=\"Laravel\" /></rules></rewrite></system.webServer></configuration>");
+        AppStoreService.PreservedConfigFiles.MergeXml(System.Text.Encoding.UTF8.GetBytes("""
+            <configuration><system.webServer>
+              <handlers><add name="AdaPanel.Php.8" path="*.php" /></handlers>
+              <rewrite><rules><rule name="Waf" /></rules></rewrite>
+              <httpProtocol><customHeaders><add name="X-Musteri" value="1" /></customHeaders></httpProtocol>
+            </system.webServer></configuration>
+            """), target, includeHandlers: false);
+        var text = File.ReadAllText(target);
+        Assert.Contains("name=\"Waf\"", text);
+        Assert.Contains("X-Musteri", text);
+        Assert.Contains("name=\"Laravel\"", text);
+        Assert.DoesNotContain("AdaPanel.Php.8", text);
+
+        var shown = AppStoreService.ResultWithBackup("laravel", null, new AppStoreService.DestinationPreparation("C:/x/prev", [new SidelinedEntry("a", "C:/x/prev/a", false)]));
+        Assert.Equal("C:/x/prev", shown.PreservedFolder);
+        Assert.Equal(1, shown.PreviousEntryCount);
     }
 }

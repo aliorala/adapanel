@@ -244,6 +244,7 @@
   "store.target_required": "A target site or target path is required to install a template.",
   "store.site_required": "An IIS site must be selected to install Laravel.",
   "store.site_has_content": "The selected site is not empty. Back up and clear its existing files before trying again.",
+  "store.insufficient_space": "There is not enough free disk space for the backup; the install was not started.",
   "store.restore_failed": "The installation failed and the previous files could NOT be put back. Your data was not deleted: it is in the backup folder (path in the error details). Move the files back manually.",
   "store.php_handler_missing": "The installation finished but the site has no configuration that runs .php files. Assign a PHP version to the site again.",
   "store.backup_failed": "The installation was not started: the site could not be backed up before installing over it. No files were changed. Check the backup settings and try again.",

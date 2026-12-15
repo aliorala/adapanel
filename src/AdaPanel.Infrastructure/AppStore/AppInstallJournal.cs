@@ -21,6 +21,10 @@ internal static class AppInstallJournal
         public string[] Names { get; set; } = [];
         public string State { get; set; } = Moved;
         public bool AdminNotified { get; set; }
+        /// <summary>Çakışma/geri koyma hatası yüzünden bekleyen kayıt: sonraki açılışlarda KENDİLİĞİNDEN geri koymaz, yalnız uyarır.</summary>
+        public bool Blocked { get; set; }
+        /// <summary>Yönetici dikkati gerekiyor (AttentionService bu kayıtları listeler).</summary>
+        public bool Attention { get; set; }
         public DateTime StartedUtc { get; set; } = DateTime.UtcNow;
     }
 
@@ -97,8 +101,25 @@ internal static class AppInstallJournal
 
         if (entry.State == Published)
         {
-            // Yeni kurulum yayımlanmış; eski dosyaları üstüne karıştırmak siteyi bozar. Silmeden bildir.
-            return Report(dataRoot, entry, $"The install had finished; previous content stays in '{entry.SidelineDirectory}'.", logger, needsAdmin: false, delete: true);
+            // Yeni kurulum yayımlandı ama bitiş işareti (kaydın silinmesi) gelmedi: PHP/veritabanı/wp-cli adımında süreç öldü.
+            // Eski dosyaları üstüne karıştırmak siteyi bozar; site YARIM olabilir. Yönetici bilgilendirilene kadar kayıt durur.
+            if (entry.AdminNotified)
+            {
+                Delete(dataRoot, entry.Id);
+                return new Outcome(entry, false, false, $"Already reported; previous content stays in '{entry.SidelineDirectory}'.");
+            }
+
+            return Report(dataRoot, entry,
+                $"Interrupted install: the new files were copied but the setup steps did not finish. The site may be incomplete. Previous content is in '{entry.SidelineDirectory}'.",
+                logger, blocked: false);
+        }
+
+        if (entry.Blocked)
+        {
+            // Daha önce çakışma/geri koyma hatası bildirildi: kendiliğinden geri koymayı TEKRAR denemeyiz, yalnız uyarırız.
+            return Report(dataRoot, entry,
+                $"Interrupted install is still waiting for the administrator: previous content is in '{entry.SidelineDirectory}', target '{entry.Destination}'.",
+                logger, blocked: true);
         }
 
         var conflicts = pending.Where(name => Exists(Path.Combine(entry.Destination, name))).ToArray();
@@ -106,7 +127,7 @@ internal static class AppInstallJournal
         {
             return Report(dataRoot, entry,
                 $"Interrupted install. Previous content could not be put back safely (same names exist in '{entry.Destination}': {string.Join(", ", conflicts.Take(5))}). Nothing was deleted; it is in '{entry.SidelineDirectory}'.",
-                logger, needsAdmin: true, delete: false);
+                logger, blocked: true);
         }
 
         try
@@ -117,13 +138,15 @@ internal static class AppInstallJournal
                 var from = Path.Combine(entry.SidelineDirectory, name);
                 var to = Path.Combine(entry.Destination, name);
                 if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to);
+                // Sertleşmiş yana alma klasöründen gelen miras ACE'leri hedefe göre yeniden kurulur.
+                Support.ContentSideline.RestoreInheritance(to);
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             return Report(dataRoot, entry,
                 $"Interrupted install. Restore failed ({exception.Message}). Nothing was deleted; previous content is in '{entry.SidelineDirectory}'.",
-                logger, needsAdmin: true, delete: false);
+                logger, blocked: true);
         }
 
         Delete(dataRoot, entry.Id);
@@ -133,11 +156,63 @@ internal static class AppInstallJournal
         return new Outcome(entry, true, false, "Previous content was put back.");
     }
 
-    private static Outcome Report(string dataRoot, Entry entry, string message, ILogger? logger, bool needsAdmin, bool delete)
+    /// <summary>Yönetici dikkati gereken kayıt: günlüğe yazılır, kayıt "Attention" olarak saklanır (silinmez).</summary>
+    private static Outcome Report(string dataRoot, Entry entry, string message, ILogger? logger, bool blocked)
     {
         logger?.LogError("{Message}", message);
-        if (delete) Delete(dataRoot, entry.Id);
-        return new Outcome(entry, false, needsAdmin, message);
+        entry.Attention = true;
+        entry.Blocked |= blocked;
+        Save(dataRoot, entry);
+        return new Outcome(entry, false, true, message);
+    }
+
+    /// <summary>AttentionService için: yönetici dikkati bekleyen kayıtlar (yarım kalmış kurulumlar).</summary>
+    public static IReadOnlyList<Entry> AttentionEntries(string dataRoot)
+    {
+        var directory = Directory_(dataRoot);
+        if (!Directory.Exists(directory)) return [];
+        return Directory.EnumerateFiles(directory, "*.json").Select(Load).Where(item => item is { Attention: true }).Select(item => item!).ToArray();
+    }
+
+    /// <summary>
+    /// Yana alma/yedek klasörlerinde saklama: <paramref name="days"/> günden eski kopyalar silinir, ama her klasörün en yeni kopyası
+    /// kalır ve taşıma kaydına (yönetici uyarısı bekleyen dahil) bağlı hiçbir şey silinmez.
+    /// </summary>
+    public static int CleanOld(string dataRoot, DateTime nowUtc, int days = 30, ILogger? logger = null)
+    {
+        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var journalDirectory = Directory_(dataRoot);
+        if (Directory.Exists(journalDirectory))
+        {
+            foreach (var entry in Directory.EnumerateFiles(journalDirectory, "*.json").Select(Load).Where(item => item is not null))
+            {
+                protectedPaths.Add(Path.GetFullPath(entry!.SidelineDirectory).TrimEnd(Path.DirectorySeparatorChar));
+            }
+        }
+
+        var removed = 0;
+        foreach (var name in new[] { "app-install-previous", "app-install-backups" })
+        {
+            var root = Path.Combine(dataRoot, name);
+            if (!Directory.Exists(root)) continue;
+            var items = new DirectoryInfo(root).EnumerateFileSystemInfos().OrderByDescending(item => item.LastWriteTimeUtc).ToArray();
+            foreach (var item in items.Skip(1))
+            {
+                if (nowUtc - item.LastWriteTimeUtc < TimeSpan.FromDays(days)) continue;
+                if (protectedPaths.Contains(item.FullName.TrimEnd(Path.DirectorySeparatorChar))) continue;
+                try
+                {
+                    if (item is DirectoryInfo directory) directory.Delete(recursive: true); else item.Delete();
+                    removed++;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    logger?.LogWarning(exception, "Old app-install copy could not be removed: {Path}", item.FullName);
+                }
+            }
+        }
+
+        return removed;
     }
 
     public static void MarkNotified(string dataRoot, Entry entry)
@@ -150,7 +225,8 @@ internal static class AppInstallJournal
 
     private static void Save(string dataRoot, Entry entry)
     {
-        Directory.CreateDirectory(Directory_(dataRoot));
+        // Kayıt klasörü içine yazmadan ÖNCE kapalı ACL ile yaratılır (yollar ve adlar kiracıya açılmasın).
+        Bootstrap.DataRootHardeningService.EnsureSecureDirectoryIfMissing(Directory_(dataRoot));
         var path = FileOf(dataRoot, entry.Id);
         var temp = path + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(entry, Json));

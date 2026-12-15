@@ -27,9 +27,8 @@ public sealed class AppInstallRecoveryWorker(
                     if (notifications is not null)
                     {
                         await notifications.SendEmailAsync("AdaPanel: interrupted app install", outcome.Message, cancellationToken);
+                        AppInstallJournal.MarkNotified(dataRoot, outcome.Entry);
                     }
-
-                    AppInstallJournal.MarkNotified(dataRoot, outcome.Entry);
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
@@ -40,6 +39,16 @@ public sealed class AppInstallRecoveryWorker(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger.LogError(exception, "Interrupted app install recovery failed.");
+        }
+
+        try
+        {
+            var root = Path.GetFullPath(Environment.ExpandEnvironmentVariables(options.Value.DataRoot));
+            AppInstallJournal.CleanOld(root, DateTime.UtcNow, 30, logger);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "App install copy retention failed.");
         }
     }
 

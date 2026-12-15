@@ -244,6 +244,7 @@
   "store.target_required": "Şablon kurulumu için hedef site veya hedef yol gerekli.",
   "store.site_required": "Laravel kurulumu için bir IIS sitesi secilmelidir.",
   "store.site_has_content": "Seçilen site boş değil. Mevcut dosyaları yedekleyip temizledikten sonra kurulumu yeniden deneyin.",
+  "store.insufficient_space": "Kurulum için diskte yeterli boş alan yok; yedek alınamadı, kurulum başlatılmadı.",
   "store.restore_failed": "Kurulum başarısız oldu ve eski dosyalar yerine KONAMADI. Veriniz silinmedi: yedek klasörde duruyor (klasör yolu hata ayrıntısında). Dosyaları elle geri taşıyın.",
   "store.php_handler_missing": "Kurulum tamamlandı ama sitede .php dosyalarını çalıştıran yapılandırma bulunamadı. Siteye PHP sürümünü yeniden atayın.",
   "store.backup_failed": "Kurulum başlatılmadı: siteyi üzerine kurmadan önce yedeği alınamadı. Hiçbir dosya değiştirilmedi. Yedek ayarlarını kontrol edip tekrar deneyin.",

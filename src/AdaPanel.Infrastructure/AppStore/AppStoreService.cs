@@ -244,8 +244,8 @@ public sealed class AppStoreService(
             {
                 // Aynı 409 + servis yedeği kapısı (genel yolla AYNI kural); taşıma EnsureLaravelDestinationReady'de.
                 var guarded = await GuardExistingSiteContentAsync(request, cancellationToken);
-                await InstallLaravelAsync(request, cancellationToken);
-                return ResultWithBackup(template.Id, guarded);
+                var moved = await InstallLaravelAsync(request, cancellationToken);
+                return ResultWithBackup(template.Id, guarded, moved);
             }
             finally
             {
@@ -256,8 +256,8 @@ public sealed class AppStoreService(
         if (template.Id == "roundcube")
         {
             var guarded = await GuardExistingSiteContentAsync(request, cancellationToken);
-            await InstallRoundcubeAsync(request, cancellationToken);
-            return ResultWithBackup(template.Id, guarded);
+            var moved = await InstallRoundcubeAsync(request, cancellationToken);
+            return ResultWithBackup(template.Id, guarded, moved);
         }
 
         var destination = await ResolveDestinationAsync(request, cancellationToken);
@@ -306,10 +306,11 @@ public sealed class AppStoreService(
 
             cancellationToken.ThrowIfCancellationRequested();
 
+            // web.config (PHP handler, WAF kuralları) ve .user.ini (PHP limitleri) YERİNDE KALIR; bayt kopyası HER ZAMAN alınır:
+            // paketin kökünde web.config varsa kopyalama onu ezer (site "boş" sayılsa bile panelin PHP handler'ı gider).
+            preserved = PreservedConfigFiles.Capture(destination);
             if (existing.Count > 0)
             {
-                // web.config (PHP handler, WAF kuralları) ve .user.ini (PHP limitleri) YERİNDE KALIR; bayt kopyası alınır.
-                preserved = PreservedConfigFiles.Capture(destination);
                 backupInfo = await BackUpExistingContentAsync(request, destination, existing, cancellationToken);
             }
 
@@ -356,13 +357,11 @@ public sealed class AppStoreService(
                 // web.config'ini (index.php'li) yazdığından korunur.
                 Iis.WebAppPublisher.EnsurePhpEntry(destination);
 
-                if (backupInfo is not null)
+                preserved?.MergeBack(destination);
+                if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase))
                 {
-                    preserved?.MergeBack(destination);
-                    if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await EnsurePhpHandlerAsync(request, destination, cancellationToken);
-                    }
+                    // Her PHP kurulumunun sonunda ".php çalışır mı" ÖLÇÜLÜR (yoksa PHP yeniden atanır).
+                    await EnsurePhpHandlerAsync(request, destination, cancellationToken);
                 }
             }
             catch (Exception installFailure) when (backupInfo is not null)
@@ -422,19 +421,26 @@ public sealed class AppStoreService(
         if (string.Equals(Path.GetPathRoot(root), Path.GetPathRoot(trimmed), StringComparison.OrdinalIgnoreCase)
             && !trimmed.StartsWith(Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
         {
-            return Path.Combine(root, $"{label}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}");
+            var path = Path.Combine(root, $"{label}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}");
+            // İçine yazmadan ÖNCE kapalı ACL (SYSTEM/Administrators): kopyada wp-config.php/.env gibi sırlar olabilir.
+            DataRootHardeningService.EnsureSecureDirectory(root);
+            DataRootHardeningService.EnsureSecureDirectory(path);
+            return path;
         }
 
-        return ContentSideline.BuildSiblingPath(destination, "yedek");
+        var sibling = ContentSideline.BuildSiblingPath(destination, "yedek");
+        DataRootHardeningService.EnsureSecureDirectory(sibling);
+        return sibling;
     }
 
-    private static AppInstallResultDto ResultWithBackup(string templateId, AppInstallBackupInfo? info) => new()
+    internal static AppInstallResultDto ResultWithBackup(string templateId, AppInstallBackupInfo? info, DestinationPreparation? moved = null) => new()
     {
         TemplateId = templateId,
-        PreviousEntryCount = info?.EntryCount ?? 0,
+        PreviousEntryCount = info?.EntryCount ?? moved?.Sidelined.Count ?? 0,
         BackupId = info?.BackupId ?? string.Empty,
         BackupPath = info?.BackupPath ?? string.Empty,
-        PreservedFolder = info?.PreservedFolder ?? string.Empty
+        // Müşterinin taşınan içeriğinin yeri başarı ekranında gösterilir.
+        PreservedFolder = info?.PreservedFolder ?? moved?.SidelineDirectory ?? string.Empty
     };
 
     /// <summary>Taşınmayıp yerinde bırakılan yapılandırma dosyalarının özgün baytları (web.config, .user.ini).</summary>
@@ -480,6 +486,13 @@ public sealed class AppStoreService(
                 return;
             }
 
+            MergeXml(original, path, includeHandlers: true);
+        }
+
+        /// <summary>Özgün web.config baytlarındaki handler/kural/başlık düğümlerini hedef dosyaya, hedefte olmayanları ekleyerek birleştirir.</summary>
+        public static void MergeXml(byte[] original, string path, bool includeHandlers)
+        {
+            {
             var before = XDocument.Parse(Encoding.UTF8.GetString(original).TrimStart('\uFEFF'));
             var after = XDocument.Load(path, LoadOptions.PreserveWhitespace);
             var oldServer = before.Root?.Element("system.webServer");
@@ -487,7 +500,7 @@ public sealed class AppStoreService(
             if (oldServer is null) return;
             var newServer = newRoot.Element("system.webServer");
             if (newServer is null) { newServer = new XElement("system.webServer"); newRoot.Add(newServer); }
-            foreach (var child in oldServer.Elements())
+            foreach (var child in oldServer.Elements().Where(item => includeHandlers || item.Name != "handlers"))
             {
                 var counterpart = newServer.Element(child.Name);
                 if (counterpart is null)
@@ -515,6 +528,7 @@ public sealed class AppStoreService(
             }
 
             after.Save(path);
+            }
         }
 
         public void Restore(string root)
@@ -568,7 +582,8 @@ public sealed class AppStoreService(
     /// <summary>PHP şablonu kurulumundan sonra .php'nin açılabildiği yapılandırmayı ÖLÇER; eksikse PHP yeniden atanır, yine yoksa hata verir.</summary>
     private async Task EnsurePhpHandlerAsync(InstallAppTemplateRequest request, string destination, CancellationToken cancellationToken)
     {
-        if (HasPhpHandler(destination) || string.IsNullOrWhiteSpace(request.SiteName))
+        // Hedef klasör verildiyse o klasör sitenin kökü DEĞİLDİR: sitenin handler'ı orada ölçülmez.
+        if (HasPhpHandler(destination) || string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath))
         {
             return;
         }
@@ -765,6 +780,40 @@ public sealed class AppStoreService(
         return (backupId, backupPath);
     }
 
+    /// <summary>Test dikişi: verilen yolun bulunduğu sürücünün boş baytı (varsayılan DriveInfo).</summary>
+    internal Func<string, long>? FreeSpaceProvider { get; init; }
+
+    /// <summary>Yedek yazılmadan ÖNCE: kaynak klasörün boyutu kadar (+%10, en az 64 MB) boş alan yoksa kurulum BAŞLAMAZ.</summary>
+    private void EnsureFreeSpace(string sourceFolder, string targetFolder)
+    {
+        long needed = 0;
+        try
+        {
+            needed = new DirectoryInfo(sourceFolder).EnumerateFiles("*", SearchOption.AllDirectories).Sum(file => file.Length);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(exception, "Yedek boyutu ölçülemedi: {Folder}", sourceFolder);
+        }
+
+        needed += Math.Max(64L * 1024 * 1024, needed / 10);
+        long free;
+        try
+        {
+            var probe = Path.GetFullPath(targetFolder);
+            free = FreeSpaceProvider is not null ? FreeSpaceProvider(probe) : new DriveInfo(Path.GetPathRoot(probe)!).AvailableFreeSpace;
+        }
+        catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            throw new AppException("store.insufficient_space", 507, 507, $"Cannot measure free space: {exception.Message}");
+        }
+
+        if (free < needed)
+        {
+            throw new AppException("store.insufficient_space", 507, 507, $"Needed={needed}\r\nFree={free}\r\nFolder={targetFolder}");
+        }
+    }
+
     private async Task<(string BackupId, string BackupPath)> ZipFolderBackupAsync(string destination, CancellationToken cancellationToken)
     {
         var directory = Path.Combine(dataRoot, "app-install-backups");
@@ -772,7 +821,8 @@ public sealed class AppStoreService(
         var path = Path.Combine(directory, name);
         try
         {
-            Directory.CreateDirectory(directory);
+            EnsureFreeSpace(destination, directory);
+            DataRootHardeningService.EnsureSecureDirectory(directory);
             await Task.Run(() => System.IO.Compression.ZipFile.CreateFromDirectory(destination, path), cancellationToken);
             return (name, path);
         }
@@ -790,10 +840,12 @@ public sealed class AppStoreService(
         IReadOnlyList<string> existing,
         CancellationToken cancellationToken)
     {
-        var (backupId, backupPath) = await TakeSiteBackupAsync(request, cancellationToken);
-        if (string.IsNullOrWhiteSpace(request.SiteName))
+        var (backupId, backupPath) = string.IsNullOrWhiteSpace(request.TargetPath)
+            ? await TakeSiteBackupAsync(request, cancellationToken)
+            : (string.Empty, string.Empty);
+        if (string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath))
         {
-            // Hedef klasörlü (site adı olmayan) kurulumda servis yedeği yoktur: klasörün zip'i panel veri kökünde
+            // Hedef klasörlü kurulumda (site adı verilmiş olsa bile) site yedeği YANLIŞ klasörü yedekler; servis yedeği atlanır: klasörün zip'i panel veri kökünde
             // (web'den erişilemez) alınır; alınamazsa kurulum BAŞLAMAZ.
             (backupId, backupPath) = await ZipFolderBackupAsync(destination, cancellationToken);
         }
@@ -810,8 +862,14 @@ public sealed class AppStoreService(
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            AppInstallJournal.Delete(dataRoot, journalId);
+            // Kayıt yalnız HER ŞEY geri döndüyse silinir (yarım taşımada kayıt kalır, açılışta kurtarma/uyarı çalışır).
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
             throw new AppException("store.preserve_failed", 500, 500, $"Destination={destination}\r\n{exception.Message}");
+        }
+        catch
+        {
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            throw;
         }
 
         return new AppInstallBackupInfo(existing.Count, backupId, backupPath, sideline, moved) { JournalId = journalId };
@@ -1148,7 +1206,7 @@ public sealed class AppStoreService(
         File.Copy(source, Path.Combine(destination, "index.php"), overwrite: true);
     }
 
-    private async Task InstallRoundcubeAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
+    private async Task<DestinationPreparation> InstallRoundcubeAsync(InstallAppTemplateRequest request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.SiteName))
         {
@@ -1183,6 +1241,7 @@ public sealed class AppStoreService(
             (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
             AppInstallJournal.MarkPublished(dataRoot, journalId);
+            MergeCustomerWebConfig(prepared, Path.Combine(ResolveRoundcubeDocumentRoot(applicationRoot), "web.config"));
             await InitRoundcubeSqliteAsync(php.PhpExecutable, applicationRoot, cancellationToken);
             await ApplyRoundcubeAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
             await phpService.SetSitePhpVersionAsync(
@@ -1201,24 +1260,28 @@ public sealed class AppStoreService(
 
             await VerifyRoundcubeIsServedAsync(site.Name, documentRoot, cancellationToken);
             AppInstallJournal.Delete(dataRoot, journalId);
+            return prepared;
         }
         catch (AppException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
         catch (OperationCanceledException)
         {
             // İptal de başarısızlıktır: taşınan içerik geri konur (iptal belirteciyle değil, yarım bırakmamak için).
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
         catch (Exception exception)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw new AppException("store.install_failed", 500, 500, BuildDiagnosticDetails(exception));
         }
         finally
@@ -1596,7 +1659,7 @@ public sealed class AppStoreService(
         return builder.ToString();
     }
 
-    private async Task InstallLaravelAsync(
+    private async Task<DestinationPreparation> InstallLaravelAsync(
         InstallAppTemplateRequest request,
         CancellationToken cancellationToken)
     {
@@ -1645,6 +1708,7 @@ public sealed class AppStoreService(
             (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
             AppInstallJournal.MarkPublished(dataRoot, journalId);
+            MergeCustomerWebConfig(prepared, Path.Combine(applicationRoot, "public", "web.config"));
             await ApplyLaravelAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
 
             await phpService.SetSitePhpVersionAsync(
@@ -1661,24 +1725,28 @@ public sealed class AppStoreService(
                 applicationRoot,
                 cancellationToken);
             AppInstallJournal.Delete(dataRoot, journalId);
+            return prepared;
         }
         catch (AppException)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
         catch (OperationCanceledException)
         {
             // İptal de başarısızlıktır: taşınan içerik geri konur (iptal belirteciyle değil, yarım bırakmamak için).
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, CancellationToken.None);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw;
         }
         catch (Exception exception)
         {
-            await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
+            var failedEntries = await RollbackLaravelDeploymentAsync(site, deployment, prepared, applicationRoot, cancellationToken);
             AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
+            ThrowIfNotRestored(failedEntries, prepared);
             throw new AppException("store.install_failed", 500, 500, BuildDiagnosticDetails(exception));
         }
         finally
@@ -1908,7 +1976,7 @@ public sealed class AppStoreService(
     /// siteyi BOŞ bırakırdı.
     /// </para>
     /// </summary>
-    private async Task RollbackLaravelDeploymentAsync(
+    private async Task<IReadOnlyList<string>> RollbackLaravelDeploymentAsync(
         SiteDto site,
         DeploymentState? deployment,
         DestinationPreparation? prepared,
@@ -1917,7 +1985,7 @@ public sealed class AppStoreService(
     {
         if (deployment is null && (prepared is null || prepared.Sidelined.Count == 0))
         {
-            return;
+            return [];
         }
 
         try
@@ -1933,13 +2001,43 @@ public sealed class AppStoreService(
         {
             // Yerleştirmeye gelindiyse DeploymentState hazırlığı ZATEN kapsar (birleşik liste);
             // gelinmediyse yalnız hazırlık aşamasında yana alınanlar geri konur.
-            RestoreDeployment(
+            return RestoreDeployment(
                 deployment ?? new DeploymentState(applicationRoot, prepared!.SidelineDirectory, [], prepared.Sidelined),
                 logger);
         }
         catch (Exception exception)
         {
             logger.LogError(exception, "Laravel rollback could not restore site files for {SiteName}.", site.Name);
+            return [$"(rollback) {exception.Message}"];
+        }
+    }
+
+    /// <summary>Geri alma bazı girdileri yerine koyamadıysa kullanıcıya KLASÖR YOLUYLA söylenir (veri silinmedi).</summary>
+    internal static void ThrowIfNotRestored(IReadOnlyList<string> failedEntries, DestinationPreparation prepared)
+    {
+        if (failedEntries.Count > 0)
+        {
+            throw new AppException("store.restore_failed", 500, 500,
+                $"Folder={prepared.SidelineDirectory}\r\nEntries: {string.Join(", ", failedEntries.Take(10))}");
+        }
+    }
+
+    /// <summary>Müşterinin eski web.config'indeki kurallar/başlıklar (WAF) yeni belge kökünün web.config'ine eklenir; PHP handler'ı eklenmez (PHP yeniden atanır).</summary>
+    private void MergeCustomerWebConfig(DestinationPreparation prepared, string targetWebConfig)
+    {
+        var entry = prepared.Sidelined.FirstOrDefault(item => !item.IsDirectory && item.Name.Equals("web.config", StringComparison.OrdinalIgnoreCase));
+        if (entry is null || !File.Exists(targetWebConfig) || !File.Exists(entry.SidelinePath))
+        {
+            return;
+        }
+
+        try
+        {
+            PreservedConfigFiles.MergeXml(File.ReadAllBytes(entry.SidelinePath), targetWebConfig, includeHandlers: false);
+        }
+        catch (System.Xml.XmlException exception)
+        {
+            logger.LogWarning(exception, "Müşterinin eski web.config'i okunamadı, kuralları taşınmadı; dosya burada duruyor: {Path}", entry.SidelinePath);
         }
     }
 
@@ -1947,34 +2045,49 @@ public sealed class AppStoreService(
     /// Kurulumu geri alır: BİZİM kopyaladığımız girdiler silinir, yana alınan müşteri içeriği
     /// (dosya VE klasör) yerine konur. Yerine konamayan bir girdi silinmez; nerede durduğu loglanır.
     /// </summary>
-    private static void RestoreDeployment(DeploymentState state, ILogger? logger = null)
+    internal static IReadOnlyList<string> RestoreDeployment(DeploymentState state, ILogger? logger = null)
     {
+        var failed = new List<string>();
         // Yalnızca bu kurulumun oluşturduğu girdiler silinir: çakışan her şey zaten yana alındığı
         // için burada müşterinin klasörü kalmış olamaz.
         foreach (var entryName in state.DeployedEntries)
         {
             var path = Path.Combine(state.Destination, entryName);
-            if (File.Exists(path))
+            try
             {
-                File.Delete(path);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                else if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, recursive: true);
+                }
             }
-            else if (Directory.Exists(path))
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                Directory.Delete(path, recursive: true);
+                failed.Add(entryName);
+                logger?.LogError(exception, "Kurulum dosyası silinemedi: {Path}", path);
             }
         }
 
         ContentSideline.MoveBack(
             state.Destination,
             state.Sidelined,
-            (entry, exception) => logger?.LogError(
-                exception,
-                "'{Entry}' geri konamadi. VERI KAYBOLMADI, surada duruyor: {Path}",
-                entry.Name,
-                entry.SidelinePath));
+            (entry, exception) =>
+            {
+                failed.Add(entry.Name);
+                logger?.LogError(
+                    exception,
+                    "'{Entry}' geri konamadi. VERI KAYBOLMADI, surada duruyor: {Path}",
+                    entry.Name,
+                    entry.SidelinePath);
+            },
+            (entry, exception) => logger?.LogWarning(exception, "'{Entry}' geri kondu ama miras izinleri yeniden kurulamadi.", entry.Name));
 
         // Her şey yerine konduysa kardeş klasörü ortalıkta bırakma; bir şey kaldıysa DOKUNMA.
         ContentSideline.RemoveIfEmpty(state.SidelineDirectory);
+        return failed;
     }
 
     private static async Task ApplyLaravelAclAsync(
@@ -2223,7 +2336,7 @@ public sealed class AppStoreService(
         }
         catch
         {
-            AppInstallJournal.Delete(dataRoot, journalId);
+            AppInstallJournal.DeleteIfRestored(dataRoot, journalId);
             throw;
         }
     }
