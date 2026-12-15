@@ -11,6 +11,10 @@ public sealed class WpCliSearchReplaceGuardTests
     [InlineData("search-replace a b")]
     [InlineData("wp search-replace a b --all-tables")]
     [InlineData("  SEARCH-REPLACE   a b")]
+    [InlineData("search-replace a b --no-dry-run")]
+    [InlineData("search-replace a b --dry-run --no-dry-run")]
+    [InlineData("search-replace a b --dry-run --dry-run")]
+    [InlineData("search-replace a b --dry-run=false")]
     public void Real_search_replace_is_refused_with_a_pointer_to_the_toolkit(string command)
     {
         var error = Assert.Throws<AppException>(() => SiteHostingSettingsController.EnsureSearchReplaceIsDryRun(command));

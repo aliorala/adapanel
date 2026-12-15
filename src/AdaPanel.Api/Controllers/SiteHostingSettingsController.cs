@@ -136,12 +136,18 @@ public sealed class SiteHostingSettingsController(
     /// Genel WP-CLI ucundan YEDEKSİZ <c>search-replace</c> çalıştırılamaz (tüm tabloları yeniden yazar): yedek alan ve onay
     /// isteyen <c>POST wordpress/{site}/search-replace</c> ucuna yönlendiren açık hata verilir. <c>--dry-run</c> serbesttir.
     /// </summary>
+    /// <summary>Tam olarak BİR <c>--dry-run</c>; <c>--no-dry-run</c>, <c>--dry-run=...</c> ya da yineleme/çelişki kabul edilmez.</summary>
+    private static bool IsSingleCleanDryRun(string[] tokens) =>
+        tokens.Count(token => token.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)) == 1
+        && !tokens.Any(token => token.StartsWith("--no-dry-run", StringComparison.OrdinalIgnoreCase)
+                             || token.StartsWith("--dry-run=", StringComparison.OrdinalIgnoreCase));
+
     internal static void EnsureSearchReplaceIsDryRun(string? command)
     {
         var tokens = (command ?? string.Empty).Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var first = tokens.Length > 0 && tokens[0].Equals("wp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         if (tokens.Length > first && tokens[first].Equals("search-replace", StringComparison.OrdinalIgnoreCase)
-            && !tokens.Any(token => token.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)))
+            && !IsSingleCleanDryRun(tokens))
         {
             throw new AppException("wpcli.search_replace_use_toolkit", 400, 400);
         }

@@ -127,7 +127,11 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
     {
         var userIdentifier = QuoteIdentifier(userName);
         var literal = EscapeLiteral(userName);
+        // TEK TRANSACTION: yeniden bağlama + sıfırlama + yeni yetki birlikte uygulanır ya da hiç. Yarıda kalırsa kullanıcı
+        // "bağlandı ama eski yetkileri duruyor" ya da "yetkisiz" ara durumunda KALMAZ (XACT_ABORT hata olunca geri alır).
         var sql = $"""
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
             IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'{literal}')
                 CREATE USER {userIdentifier} FOR LOGIN {userIdentifier};
             ELSE IF EXISTS (SELECT 1 FROM sys.database_principals dp
@@ -146,7 +150,7 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
                 SELECT @adaReset += ISNULL(N'REVOKE ' + p.permission_name
                     + CASE p.class WHEN 1 THEN N' ON OBJECT::' + QUOTENAME(OBJECT_SCHEMA_NAME(p.major_id)) + N'.' + QUOTENAME(OBJECT_NAME(p.major_id))
                                    WHEN 3 THEN N' ON SCHEMA::' + QUOTENAME(SCHEMA_NAME(p.major_id)) ELSE N'' END
-                    + N' FROM ' + QUOTENAME(N'{literal}') + N';', N'')
+                    + N' FROM ' + QUOTENAME(N'{literal}') + N' CASCADE;', N'')
                 FROM sys.database_permissions p
                 WHERE p.grantee_principal_id = USER_ID(N'{literal}') AND p.class IN (0, 1, 3) AND p.minor_id = 0
                   AND NOT (p.class = 0 AND p.permission_name = N'CONNECT');
@@ -165,7 +169,7 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
                 privileges.Select(privilege => BuildGrant(privilege, userIdentifier)));
         }
 
-        return sql;
+        return sql + "\nCOMMIT TRANSACTION;";
     }
 
     private static async Task<SqlConnection> OpenConnectionAsync(

@@ -41,6 +41,18 @@ public sealed class MsSqlOrphanUserGrantTests
     }
 
     [Fact]
+    public void Remap_reset_and_grant_run_in_one_transaction_and_revoke_cascades_grant_option_permissions()
+    {
+        var sql = MsSqlDatabaseProvider.BuildGrantAccessSql("site_user", ["SELECT"]);
+
+        Assert.StartsWith("SET XACT_ABORT ON;", sql.TrimStart());
+        Assert.True(sql.IndexOf("BEGIN TRANSACTION", StringComparison.Ordinal) < sql.IndexOf("WITH LOGIN", StringComparison.Ordinal));
+        Assert.True(sql.IndexOf("GRANT SELECT", StringComparison.Ordinal) < sql.IndexOf("COMMIT TRANSACTION", StringComparison.Ordinal));
+        Assert.EndsWith("COMMIT TRANSACTION;", sql.TrimEnd());
+        Assert.Contains("CASCADE;", sql);
+    }
+
+    [Fact]
     public void User_name_is_escaped_in_both_the_literal_and_the_identifier()
     {
         var sql = MsSqlDatabaseProvider.BuildGrantAccessSql("a'b]c", []);

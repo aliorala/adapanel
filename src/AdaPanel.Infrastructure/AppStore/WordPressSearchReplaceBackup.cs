@@ -62,6 +62,23 @@ internal static class WordPressSearchReplaceBackup
         }
     }
 
+    /// <summary>Yarım kalmış (yedek alınamayan/bozuk) KENDİ klasörümüz hemen silinir; müşteri verisi diskte artık kalmasın.</summary>
+    public static void DiscardIncomplete(string backupDir, ILogger? logger)
+    {
+        try
+        {
+            var info = new DirectoryInfo(backupDir);
+            if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                info.Delete(recursive: true);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            logger?.LogWarning(exception, "Yarim kalan ara-degistir yedek klasoru silinemedi: {Klasor}", backupDir);
+        }
+    }
+
     /// <summary>
     /// Bu sitenin yedek klasörlerinden en yeni <paramref name="keep"/> tanesi kalır (şimdiki dahil). YALNIZ ad kalıbına tam uyan,
     /// üst klasörün doğrudan çocuğu olan, bağlantı (junction/symlink) OLMAYAN klasörler silinir.
@@ -75,7 +92,10 @@ internal static class WordPressSearchReplaceBackup
                 .Where(dir => Suffix.IsMatch(dir.Name[prefix.Length..]) && !dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 .OrderByDescending(dir => dir.Name, StringComparer.Ordinal)
                 .ToList();
-            foreach (var old in candidates.Skip(keep).Where(dir => !string.Equals(dir.FullName.TrimEnd('\\'), current.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
+            // "Son N" yalnız SAĞLAM yedekleri sayar; sağlam olmayan (yarım kalmış) eski klasörler sayıya girmez ve silinir.
+            var sound = candidates.Where(dir => IsDumpComplete(Path.Combine(dir.FullName, "db.sql"))).ToList();
+            var unsound = candidates.Except(sound);
+            foreach (var old in sound.Skip(keep).Concat(unsound).Where(dir => !string.Equals(dir.FullName.TrimEnd('\\'), current.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
             {
                 old.Delete(recursive: true);
             }

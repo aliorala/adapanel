@@ -21,7 +21,7 @@ public sealed class WordPressSearchReplaceTests : IDisposable
     public WordPressSearchReplaceTests()
     {
         Directory.CreateDirectory(root);
-        WriteConfig(null);
+        WriteConfig("localhost");
     }
 
     private void WriteConfig(string? dbHost) =>
@@ -72,8 +72,12 @@ public sealed class WordPressSearchReplaceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(null, "mariadb")]
     [InlineData("localhost", "mariadb")]
+    [InlineData("localhost:", "mariadb")]
+    [InlineData("p:localhost", "mariadb")]
+    [InlineData("::1", "mariadb")]
+    [InlineData("[::1]:3306", "mariadb")]
+    [InlineData("[::1]:3307", "mysql")]
     [InlineData("127.0.0.1:3306", "mariadb")]
     [InlineData("localhost:3307", "mysql")]
     public async Task Backup_is_taken_from_the_engine_that_serves_the_wp_config_host_and_port(string? host, string expectedEngine)
@@ -88,6 +92,8 @@ public sealed class WordPressSearchReplaceTests : IDisposable
     [InlineData("localhost:3999")]
     [InlineData("localhost:abc")]
     [InlineData(":/tmp/mysql.sock")]
+    [InlineData("")]
+    [InlineData("p:db.example.com")]
     public async Task Unknown_remote_socket_or_unmapped_port_stops_before_any_backup_or_change(string host)
     {
         WriteConfig(host);
@@ -95,6 +101,37 @@ public sealed class WordPressSearchReplaceTests : IDisposable
             Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
         Assert.Equal("wp.db_engine_unresolved", error.MessageKey);
         Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task The_machine_name_counts_as_local()
+    {
+        WriteConfig(Environment.MachineName + ":3307");
+        await Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" });
+        Assert.Equal(["mysql"], engines);
+    }
+
+    [Fact]
+    public async Task An_unreadable_or_missing_db_host_stops_instead_of_assuming_localhost_3306()
+    {
+        foreach (var config in new[] { "<?php\ndefine( 'DB_NAME', 'wpdb' );\n", "<?php\ndefine( 'DB_NAME', 'wpdb' );\ndefine( 'DB_HOST', getenv('DB_HOST') );\n" })
+        {
+            File.WriteAllText(Path.Combine(root, "wp-config.php"), config);
+            var error = await Assert.ThrowsAsync<AppException>(() =>
+                Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
+            Assert.Equal("wp.db_engine_unresolved", error.MessageKey);
+        }
+
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task A_failed_backup_leaves_no_half_written_folder_behind()
+    {
+        truncatedDump = true;
+        await Assert.ThrowsAsync<AppException>(() =>
+            Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
+        Assert.DoesNotContain(Directory.GetDirectories(Path.GetDirectoryName(root)!), dir => dir.Contains("_aradegistir_yedek_"));
     }
 
     [Fact]
@@ -124,8 +161,16 @@ public sealed class WordPressSearchReplaceTests : IDisposable
     public void Only_the_newest_three_backups_of_this_site_are_kept_and_unrelated_folders_are_untouched()
     {
         var parent = Path.GetDirectoryName(root)!;
+        const string good = "CREATE TABLE t (id int);\n-- Dump completed on 2026-12-01\n";
         foreach (var stamp in new[] { "20261201_010101", "20261202_010101", "20261203_010101", "20261204_010101", "20261205_010101" })
-            Directory.CreateDirectory(Path.Combine(parent, $"site_aradegistir_yedek_{stamp}_abcdef"));
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(parent, $"site_aradegistir_yedek_{stamp}_abcdef")).FullName;
+            File.WriteAllText(Path.Combine(dir, "db.sql"), good);
+        }
+
+        // Yarım kalmış (kapanışsız) YENİ görünen klasör sağlam sayısına girmez ve silinir.
+        var broken = Directory.CreateDirectory(Path.Combine(parent, "site_aradegistir_yedek_20261206_010101_abcdef")).FullName;
+        File.WriteAllText(Path.Combine(broken, "db.sql"), "CREATE TABLE t (id int);\n");
         Directory.CreateDirectory(Path.Combine(parent, "site_aradegistir_yedek_notes"));
         Directory.CreateDirectory(Path.Combine(parent, "other_aradegistir_yedek_20261201_010101_abcdef"));
 

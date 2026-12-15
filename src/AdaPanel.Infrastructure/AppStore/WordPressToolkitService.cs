@@ -276,7 +276,8 @@ add_action('init', function () {
         var (srcDbHost, srcDbPort) = SplitHostPort(ReadDefine(sourceConfig, "DB_HOST"));
         // Motor, kaynağın wp-config'indeki DB_HOST/port'tan KESİN eşlenir (dosya kopyalanmadan ÖNCE): MariaDB ve MySQL yan
         // yana çalışıyorsa "MariaDB varsa hep o" yanlış sunucudan okurdu. Eşlenemezse klon başlamaz.
-        var cloneEngine = await ResolveEngineForHostAsync(ReadDefine(sourceConfig, "DB_HOST"), cancellationToken);
+        var cloneHostRaw = ReadDefine(sourceConfig, "DB_HOST");
+        var cloneEngine = await ResolveEngineForHostAsync(cloneHostRaw.Length == 0 ? "localhost" : cloneHostRaw, cancellationToken);
         var sourceUrl = BuildHttpBase(source.Bindings);
         var targetUrl = $"http://{targetHost}";
 
@@ -373,7 +374,7 @@ add_action('init', function () {
             {
                 var targetConfig = await File.ReadAllTextAsync(targetConfigPath, cancellationToken);
                 var expected = new[] { ("DB_NAME", transfer.TargetDatabase), ("DB_USER", transfer.UserName),
-                    ("DB_PASSWORD", transfer.Password), ("DB_HOST", "127.0.0.1") };
+                    ("DB_PASSWORD", transfer.Password), ("DB_HOST", srcDbPort == 3306 ? "127.0.0.1" : $"127.0.0.1:{srcDbPort}") };
                 var writable = true;
                 foreach (var (key, value) in expected)
                 {
@@ -552,6 +553,7 @@ add_action('init', function () {
             }
             catch (Exception exception) when (exception is not OperationCanceledException and not AppException { MessageKey: "wp.db_engine_unresolved" })
             {
+                WordPressSearchReplaceBackup.DiscardIncomplete(backupDir, logger);
                 logger?.LogError(exception, "WordPress ara-degistir DURDURULDU: veritabani yedegi alinamadi ya da saglam degil ({Site}). Hicbir sey degistirilmedi.", siteName);
                 throw new AppException("wp.search_replace_backup_failed", 500, 500);
             }
@@ -687,9 +689,11 @@ add_action('init', function () {
 
         // Kaynak ve hedef DB'si AYNI motorda olmalı ve motor DB_HOST/port'tan kesin eşlenmeli; yoksa dump bir sunucudan,
         // aktarım başka sunucuya giderdi. Yıkıcı adımlardan ÖNCE denetlenir.
-        var engine = await ResolveEngineForHostAsync(targetDbHost, cancellationToken);
+        // Motor YALNIZ veritabanı da kopyalanıyorsa çözülür: yalnız dosya kopyalanırken uzak DB_HOST engel olmamalı.
+        var engine = string.Empty;
         if (request.Database)
         {
+            engine = await ResolveEngineForHostAsync(targetDbHost, cancellationToken);
             var sourceHostRaw = ReadDefine(await File.ReadAllTextAsync(Path.Combine(sourceRoot, "wp-config.php"), cancellationToken), "DB_HOST");
             if (!string.Equals(await ResolveEngineForHostAsync(sourceHostRaw, cancellationToken), engine, StringComparison.OrdinalIgnoreCase))
             {
@@ -905,25 +909,63 @@ add_action('init', function () {
     internal async Task<string> ResolveEngineForHostAsync(string rawDbHost, CancellationToken cancellationToken)
     {
         var raw = (rawDbHost ?? string.Empty).Trim();
-        var host = "localhost";
-        var port = 3306;
-        if (raw.Length > 0)
+        // Boş / okunamayan (getenv gibi düz metin olmayan) DB_HOST "localhost:3306" SAYILMAZ: hangi sunucu olduğu bilinmiyor.
+        if (raw.Length == 0)
         {
-            var colon = raw.LastIndexOf(':');
-            if (raw.StartsWith('[') ) { host = raw; }
-            else if (colon < 0) { host = raw; }
-            else
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        if (raw.StartsWith("p:", StringComparison.OrdinalIgnoreCase))
+        {
+            raw = raw[2..]; // kalıcı bağlantı öneki
+        }
+
+        string host;
+        var port = 3306;
+        string portText = string.Empty;
+        if (raw.StartsWith('['))
+        {
+            var close = raw.IndexOf(']');
+            if (close < 0)
             {
-                host = raw[..colon];
-                if (!int.TryParse(raw[(colon + 1)..], out port) || port is < 1 or > 65535)
+                throw new AppException("wp.db_engine_unresolved", 409, 409);
+            }
+
+            host = raw[1..close];
+            var rest = raw[(close + 1)..];
+            if (rest.Length > 0)
+            {
+                if (rest[0] != ':')
                 {
                     throw new AppException("wp.db_engine_unresolved", 409, 409);
                 }
+
+                portText = rest[1..];
             }
         }
+        else if (raw.Count(character => character == ':') > 1)
+        {
+            host = raw; // köşeli parantezsiz IPv6 (ör. ::1): port yok
+        }
+        else
+        {
+            var colon = raw.IndexOf(':');
+            host = colon < 0 ? raw : raw[..colon];
+            portText = colon < 0 ? string.Empty : raw[(colon + 1)..];
+        }
 
-        host = host.Trim('[', ']');
-        var localHosts = new[] { "localhost", "127.0.0.1", "::1", "." };
+        if (portText.Length > 0 && (!int.TryParse(portText, out port) || port is < 1 or > 65535))
+        {
+            throw new AppException("wp.db_engine_unresolved", 409, 409); // soket / boru adı ya da geçersiz port
+        }
+
+        host = host.Trim();
+        if (host.Length == 0)
+        {
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        var localHosts = new[] { "localhost", "127.0.0.1", "::1", ".", Environment.MachineName };
         IReadOnlyCollection<DatabaseEngineStatusDto> engines;
         try
         {
