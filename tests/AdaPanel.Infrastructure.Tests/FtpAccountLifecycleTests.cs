@@ -257,6 +257,7 @@ public sealed class FtpAccountLifecycleTests
         f.AfterCredentialSetting = () => f.ChangeActor("logout");
         var error = await Record.ExceptionAsync(() => f.Run());
         Assert.Equal(401, Assert.IsType<AppException>(error).HttpStatusCode);
+        // Parola değişimi EN SON adım: yetki bu arada iptal edildiyse eski parola yerinde kalır.
         Assert.Equal("FTP credential setting", Assert.Single(f.Effects));
         Assert.True(f.WindowsAccountExists);
         Assert.Equal(before, await f.StateBytes());

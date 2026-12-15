@@ -70,11 +70,11 @@ public sealed class MailRelaySecretTests
     }
 
     /// <summary>
-    /// Parola boş gönderilirse saklı parola KORUNUR: yönetici yalnız portu değiştirmek için
-    /// parolayı yeniden yazmak zorunda kalmamalı (ve bir yere not etmek zorunda kalmamalı).
+    /// Parola boş gönderilirse, AYNI hedefte (host + port + kullanıcı) saklı parola KORUNUR: yönetici yalnız TLS
+    /// seçeneğini değiştirmek için parolayı yeniden yazmak zorunda kalmamalı.
     /// </summary>
     [Fact]
-    public void Parola_bos_gonderilirse_saklanan_parola_korunur()
+    public void Parola_bos_gonderilirse_ayni_hedefte_saklanan_parola_korunur()
     {
         var koruyucu = new SahteKoruyucu();
         var ilk = MailService.MergeRelayStore(null, Istek(), koruyucu);
@@ -82,14 +82,76 @@ public sealed class MailRelaySecretTests
         var guncel = MailService.MergeRelayStore(ilk, new SetMailRelayRequest
         {
             Enabled = true,
-            Host = "smtp.saglayici.com",
-            Port = 2525,
+            Host = "SMTP.saglayici.com ",
+            Port = 587,
             Username = "apikey",
+            ImplicitTls = true,
             Password = null
         }, koruyucu);
 
-        Assert.Equal(2525, guncel.Port);
+        Assert.True(guncel.ImplicitTls);
         Assert.Equal(Parola, MailService.ResolveRelayPassword(guncel, koruyucu));
+    }
+
+    /// <summary>
+    /// Madde 31: host, port ya da kullanıcı değişince saklı parola YENİ hedefe taşınmaz; parola yeniden istenir.
+    /// </summary>
+    [Theory]
+    [InlineData("baska.saglayici.com", 587, "apikey")]
+    [InlineData("smtp.saglayici.com", 2525, "apikey")]
+    [InlineData("smtp.saglayici.com", 587, "baska-kullanici")]
+    [InlineData("smtp.saglayici.com", 587, "")]
+    public void Hedef_degisince_eski_parola_yeni_hedefe_tasinmaz(string host, int port, string kullanici)
+    {
+        var koruyucu = new SahteKoruyucu();
+        var ilk = MailService.MergeRelayStore(null, Istek(), koruyucu);
+
+        var guncel = MailService.MergeRelayStore(ilk, new SetMailRelayRequest
+        {
+            Enabled = true, Host = host, Port = port, Username = kullanici, Password = null
+        }, koruyucu);
+
+        Assert.Equal(string.Empty, guncel.PasswordProtected);
+        Assert.Null(MailService.ResolveRelayPassword(guncel, koruyucu));
+    }
+
+    /// <summary>Madde 31 (tur 2): aynı hedefte TLS'i zayıflatmak (doğrudan TLS'i kapatmak, geçersiz sertifikaya izin vermek) parolayı yeniden ister; güçlendirmek istemez.</summary>
+    [Theory]
+    [InlineData(true, false, false, false, false)]   // doğrudan TLS kapatıldı -> parola gider
+    [InlineData(false, false, false, true, false)]   // geçersiz sertifikaya izin -> parola gider
+    [InlineData(false, false, true, false, true)]    // doğrudan TLS açıldı -> parola kalır
+    [InlineData(false, true, false, false, true)]    // geçersiz sertifika izni kaldırıldı -> kalır
+    public void Ayni_hedefte_TLS_zayiflatma_parolayi_dusurur(bool eskiTls, bool eskiGecersiz, bool yeniTls, bool yeniGecersiz, bool parolaKalir)
+    {
+        var koruyucu = new SahteKoruyucu();
+        var ilk = MailService.MergeRelayStore(null, new SetMailRelayRequest
+        {
+            Enabled = true, Host = "smtp.saglayici.com", Port = 587, Username = "apikey", Password = Parola,
+            ImplicitTls = eskiTls, AllowInvalidCerts = eskiGecersiz
+        }, koruyucu);
+
+        var guncel = MailService.MergeRelayStore(ilk, new SetMailRelayRequest
+        {
+            Enabled = true, Host = "smtp.saglayici.com", Port = 587, Username = "apikey", Password = null,
+            ImplicitTls = yeniTls, AllowInvalidCerts = yeniGecersiz
+        }, koruyucu);
+
+        Assert.Equal(parolaKalir, MailService.ResolveRelayPassword(guncel, koruyucu) == Parola);
+    }
+
+    /// <summary>Hedef değişse bile YENİ parola verildiyse o saklanır.</summary>
+    [Fact]
+    public void Hedef_degisince_yeni_parola_verilirse_o_saklanir()
+    {
+        var koruyucu = new SahteKoruyucu();
+        var ilk = MailService.MergeRelayStore(null, Istek(), koruyucu);
+
+        var guncel = MailService.MergeRelayStore(ilk, new SetMailRelayRequest
+        {
+            Enabled = true, Host = "baska.com", Port = 587, Username = "u", Password = "yeni-parola"
+        }, koruyucu);
+
+        Assert.Equal("yeni-parola", MailService.ResolveRelayPassword(guncel, koruyucu));
     }
 
     /// <summary>Röle kapatılınca saklı parola SİLİNİR: kullanılmayan sır tutulmaz.</summary>

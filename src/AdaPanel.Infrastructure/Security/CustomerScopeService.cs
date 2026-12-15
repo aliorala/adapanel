@@ -246,6 +246,15 @@ public sealed class CustomerScopeService(
         }, cancellationToken);
     }
 
+    private static string ToAscii(string host) => DomainNames.ToAscii(host);
+
+    /// <summary>Alanı hem punycode hem Unicode biçimiyle ekler (ortak dönüşüm: <see cref="DomainNames.BothForms"/>).</summary>
+    private static void AddBothForms(ISet<string> domains, string host)
+    {
+        domains.Add(host);
+        foreach (var form in DomainNames.BothForms(host)) domains.Add(form);
+    }
+
     public async Task<IReadOnlyCollection<string>> GetAllowedMailDomainsAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var assigned = await GetAssignedSitesAsync(userId, cancellationToken);
@@ -272,10 +281,18 @@ public sealed class CustomerScopeService(
             // Ayrıca EnsureDomainClaimAsync de BAŞKA sitelerin ADINI bir sahiplik kaynağı sayıyor;
             // buradan çıkarmak, kontrol ile koruduğu şeyi farklı kurallara bağlamak olurdu — bu
             // dosyada ve DomainClaimTests'te tam olarak bundan kaçınılıyor.
-            domains.Add(siteName.ToLowerInvariant());
+            // SİTE ADI ARTIK YALNIZ GERÇEK ALAN ADI KAYDINA UYUYORSA sayılır (madde 32): IIS adı "web-adapanel.host",
+            // bağlaması "adapanel.host" ise posta alanı "adapanel.host"tur; "web-adapanel.host" değil. Kural
+            // SiteDomainSelection.WebDomain ile aynıdır (ikinci bir kural yok): ad, bağlamasız (IP tabanlı) sitede ya da
+            // bağlamalardan biriyle (tam/www.) örtüşüyorsa alan adıdır. Bağlamalar OKUNAMADIYSA ad korunur: "ölçülemedi"
+            // "alan adı değil" demek değildir, müşteri erişimini kaybetmesin.
+            var name = ToAscii(siteName.Trim().TrimEnd('.').ToLowerInvariant());
+            var measured = false;
+            var realHosts = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+                measured = true;
                 foreach (var binding in site.Bindings)
                 {
                     var host = (binding.HostName ?? string.Empty).Trim().ToLowerInvariant();
@@ -284,16 +301,27 @@ public sealed class CustomerScopeService(
                         continue;
                     }
 
-                    domains.Add(host);
+                    AddBothForms(domains, host);
+                    var ascii = ToAscii(host.TrimEnd('.'));
+                    if (SiteDomainSelection.IsRealDomain(ascii)) realHosts.Add(ascii);
                     if (host.StartsWith("www.", StringComparison.Ordinal))
                     {
-                        domains.Add(host[4..]);
+                        AddBothForms(domains, host[4..]);
                     }
                 }
             }
             catch
             {
                 // Site IIS'te bulunamadıysa yalnızca adıyla devam edilir.
+            }
+
+            // Ad korunur: bağlamasız/okunamayan site, adı bağlamayla (tam/www.) örtüşen site VE bağlamalarının TAMAMI adın
+            // alt alanı olan site (alan.com adlı site yalnız mail.alan.com/blog.alan.com'a bağlı: o alanda posta kutusu olan
+            // müşteri erişimini yitirmesin; ad zaten oluşturmada EnsureDomainClaim'den geçti, başka kiracı iddiası yoktur).
+            if (!measured || realHosts.Count == 0 || realHosts.Contains(name) || realHosts.Contains("www." + name)
+                || realHosts.All(host => host.EndsWith("." + name, StringComparison.Ordinal)))
+            {
+                AddBothForms(domains, siteName.ToLowerInvariant());
             }
         }
 

@@ -403,6 +403,64 @@ public sealed class DnsLiveAuthorityTests
         Assert.Contains("verification=keep", await File.ReadAllTextAsync(backup));
     }
 
+    [Fact]
+    public async Task Defaults_reset_keeps_DKIM_and_the_users_own_mail_records_item_37()
+    {
+        using var f = new Fixture();
+        await f.SeedCache();
+        const string dkim = "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA";
+        await f.SetNative(new Record("A", "@", "198.51.100.8"),
+            new Record("TXT", "selector._domainkey", dkim),
+            new Record("MX", "@", "aspmx.l.google.com", 3600, 1),
+            new Record("TXT", "_mta-sts", "v=STSv1; id=1"),
+            new Record("TXT", "verification", "keep-me-not"));
+        var zone = await f.Service().ResetDefaultsAsync("example.test");
+        Assert.Equal(dkim, Assert.Single(zone.Records, r => r.Host == "selector._domainkey").Value);
+        Assert.Equal("aspmx.l.google.com", Assert.Single(zone.Records, r => r.Type == "MX" && r.Host == "@").Value);   // özel MX varsayılanla ezilmez
+        Assert.Single(zone.Records, r => r.Host == "_mta-sts");
+        Assert.DoesNotContain(zone.Records, r => r.Host == "verification");   // posta olmayan özel kayıt yine sıfırlanır
+        Assert.Single(zone.Records, r => r.Type == "TXT" && r.Host == "_dmarc");   // eksik varsayılan posta kaydı kuruldu
+    }
+
+    [Fact]
+    public async Task Defaults_reset_keeps_mx_targets_cname_dkim_and_custom_client_hosts_and_replaces_the_panels_old_spf()
+    {
+        using var f = new Fixture();
+        await f.SeedCache();
+        await f.SetNative(new Record("A", "@", "198.51.100.8"),
+            new Record("MX", "@", "mx1.example.test", 3600, 5),
+            new Record("A", "mx1", "203.0.113.77"),
+            new Record("CNAME", "s2._domainkey", "s2.dkim.provider.test"),
+            new Record("CNAME", "mail", "hosted.provider.test"),
+            new Record("A", "autodiscover", "203.0.113.78"),
+            new Record("TXT", "@", "v=spf1 mx a ip4:192.168.1.80 ~all"),
+            new Record("A", "unrelated", "203.0.113.79"));
+        var zone = await f.Service().ResetDefaultsAsync("example.test");
+        Assert.Equal("203.0.113.77", Assert.Single(zone.Records, r => r.Host == "mx1").Value);          // MX hedefi korunur
+        Assert.Equal("s2.dkim.provider.test", Assert.Single(zone.Records, r => r.Host == "s2._domainkey").Value);   // CNAME DKIM
+        Assert.Equal("hosted.provider.test", Assert.Single(zone.Records, r => r.Host == "mail").Value);   // özel mail; çakışan varsayılan A eklenmedi
+        Assert.DoesNotContain(zone.Records, r => r.Host == "mail" && r.Type == "A");
+        Assert.Equal("203.0.113.78", Assert.Single(zone.Records, r => r.Host == "autodiscover" && r.Type == "A").Value);
+        Assert.DoesNotContain(zone.Records, r => r.Value.Contains("192.168.1.80"));                     // panelin eski IP'li SPF'i yenilendi
+        Assert.Single(zone.Records, r => r.Value.StartsWith("v=spf1"));
+        Assert.DoesNotContain(zone.Records, r => r.Host == "unrelated");                                // posta olmayan özel kayıt sıfırlanır
+    }
+
+    [Fact]
+    public async Task Defaults_reset_keeps_the_in_zone_target_of_a_preserved_SRV_record()
+    {
+        using var f = new Fixture();
+        await f.SeedCache();
+        await f.SetNative(new Record("A", "@", "198.51.100.8"),
+            new Record("SRV", "_autodiscover._tcp", "0 443 srv1.example.test", 3600, 5),
+            new Record("A", "srv1", "203.0.113.90"),
+            new Record("A", "unrelated", "203.0.113.79"));
+        var zone = await f.Service().ResetDefaultsAsync("example.test");
+        Assert.Contains(zone.Records, r => r.Type == "SRV" && r.Host == "_autodiscover._tcp" && r.Value.EndsWith("srv1.example.test"));
+        Assert.Equal("203.0.113.90", Assert.Single(zone.Records, r => r.Host == "srv1").Value);   // SRV hedefi (3 parçalı değer) korunur
+        Assert.DoesNotContain(zone.Records, r => r.Host == "unrelated");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

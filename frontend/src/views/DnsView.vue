@@ -1094,6 +1094,8 @@ async function mutateZone(action: (site: string) => Promise<DnsZone>, successKey
     applyZone(result, draft);
     onSuccess?.();
     if (hasConfigurationConflict.value) showNotice(t("dns.shared_configuration_conflict"), true);
+    // Yetkisiz alan değişikliği sunucuca yok sayıldıysa "kaydedildi" denmez: ekran gerçek (korunan) değerleri gösterir ve uyarır.
+    else if (result.restrictedIgnored) showNotice(t("dns.zone_saved_restricted_ignored"), true);
     else showNotice(t(messageKey), false);
   } catch (error) {
     if (context.current()) {

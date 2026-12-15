@@ -231,7 +231,7 @@ public sealed class MailController(
         {
             try
             {
-                await RemoveDnsRecordsAsync(domainName, mailDns, dnsService, cancellationToken);
+                leftovers.AddRange(await RemoveDnsRecordsAsync(domainName, mailDns, dnsService, cancellationToken));
             }
             catch (Exception exception)
             {
@@ -283,11 +283,23 @@ public sealed class MailController(
         => exception is AdaPanel.Core.Common.AppException { MessageKey: "mail.dns_zone_missing" }
             or AdaPanel.Core.Common.AppException { MessageKey: "mail.invalid_domain", HttpStatusCode: 400 };
 
-    private async Task RemoveDnsRecordsAsync(string domain, Core.Dtos.Mail.MailDnsDto mailDns, IDnsService dnsService, CancellationToken cancellationToken)
+    /// <summary>Panel bölgesinden posta kayıtlarını siler; sahte alan kalıntıları için <c>dns_fake_domain_remnants:..</c> kodları döner.</summary>
+    private async Task<List<string>> RemoveDnsRecordsAsync(string domain, Core.Dtos.Mail.MailDnsDto mailDns, IDnsService dnsService, CancellationToken cancellationToken)
     {
-        var site = MailService.ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
+        var site = MailService.ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), domain);
         var zone = await dnsService.GetZoneAsync(site.Name, cancellationToken);
-        MailDnsPublication.EnsureDomainZone(zone, domain);
+        var remnants = new List<string>();
+        if (!string.Equals(zone.ZoneName.Trim().TrimEnd('.'), domain.Trim().TrimEnd('.'), StringComparison.OrdinalIgnoreCase))
+        {
+            // Alan adı bölgenin adı DEĞİL (sahte "www.alan" / site adından türemiş alan): sessizce "dış DNS" sayılmaz.
+            var (fakeOnly, shared) = MailDnsPublication.SplitFakeDomainRecords(mailDns, domain, zone);
+            foreach (var record in fakeOnly.Where(r => !string.IsNullOrWhiteSpace(r.Id)))
+                await dnsService.DeleteRecordAsync(site.Name, record.Id, cancellationToken);
+            if (shared.Count > 0)
+                remnants.Add("dns_fake_domain_remnants:" + zone.ZoneName + " -> " + string.Join("; ", shared));
+            return remnants;
+        }
+
         foreach (var record in zone.Records)
         {
             var matchesMailRecord = mailDns.Records.Any(mail => MailDnsPublication.MatchesRecord(mail, record));
@@ -297,6 +309,8 @@ public sealed class MailController(
                 await dnsService.DeleteRecordAsync(site.Name, record.Id, cancellationToken);
             }
         }
+
+        return remnants;
     }
 
     [HttpPost("accounts")]
@@ -967,7 +981,7 @@ public sealed class MailController(
         Core.Dtos.Sites.SiteDnsZoneDto? zone = null;
         if (requests.Count > 0)
         {
-            var site = MailService.ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
+            var site = MailService.ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
             MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), dns.Domain);
             zone = await dnsService.UpsertRecordsAsync(site.Name, requests, cancellationToken);
         }

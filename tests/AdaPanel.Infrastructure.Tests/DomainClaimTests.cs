@@ -123,6 +123,40 @@ public sealed class DomainClaimTests
         await Calistir("kurban.com", kurbaninBaglamasi: "blog.kurban.com");
     }
 
+    [Theory]
+    [InlineData("xn--trke-2oa7j.com", "türkçe.com")]            // sahip punycode, saldıran Unicode
+    [InlineData("xn--trke-2oa7j.com", "TÜRKÇE.com")]            // + büyük harf
+    [InlineData("xn--trke-2oa7j.com", "www.türkçe.com")]
+    [InlineData("xn--trke-2oa7j.com", "blog.türkçe.com")]       // alt alan
+    [InlineData("türkçe.com", "xn--trke-2oa7j.com")]            // ters yön
+    [InlineData("türkçe.com", "WWW.XN--TRKE-2OA7J.COM")]
+    [InlineData("türkçe.com", "blog.xn--trke-2oa7j.com")]
+    public async Task Punycode_ve_Unicode_yazim_AYNI_alandir(string kurbaninBaglamasi, string iddia)
+    {
+        var hata = await Assert.ThrowsAsync<AppException>(() => Calistir(iddia, kurbaninBaglamasi: kurbaninBaglamasi));
+        Assert.Equal("sites.host_name_taken", hata.MessageKey);
+    }
+
+    [Theory]
+    [InlineData("kurban.com\u3002")]       // sonda ideografik nokta
+    [InlineData("kurban.com\uFF0E")]       // sonda tam genişlik nokta
+    [InlineData("kurban.com\uFF61")]       // sonda yarım genişlik ideografik nokta
+    [InlineData("blog\u3002kurban.com")]   // ortada
+    [InlineData("blog\uFF0Ekurban.com")]
+    [InlineData("blog\uFF61kurban.com")]
+    [InlineData("www\u3002kurban\u3002com\uFF61")]
+    public async Task Uzak_Dogu_noktalari_denetimi_atlatamaz(string iddia)
+    {
+        var hata = await Assert.ThrowsAsync<AppException>(() => Calistir(iddia));
+        Assert.Equal("sites.host_name_taken", hata.MessageKey);
+    }
+
+    [Fact]
+    public async Task Punycode_esdegeri_farkli_alana_dokunmaz()
+    {
+        await Calistir("başka.com", kurbaninBaglamasi: "xn--trke-2oa7j.com");
+    }
+
     // --- düzenek ---
 
     private static Task Calistir(

@@ -531,7 +531,7 @@ public sealed partial class FtpService(
         Func<SiteDto, CancellationToken, Task>? beforeMutation, CancellationToken cancellationToken)
     {
         request = new CreateFtpUserRequest { UserName = request.UserName, Password = request.Password,
-            SiteName = request.SiteName, HomePath = request.HomePath };
+            SiteName = request.SiteName, HomePath = request.HomePath, KeepExistingPassword = request.KeepExistingPassword };
         var userName = NormalizeUserName(request.UserName);
         if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Trim().Length < 8)
         {
@@ -615,6 +615,7 @@ public sealed partial class FtpService(
 
             hesabiBuCagriActi = true;
         }
+        var parolaSonradanUygulanacak = !hesabiBuCagriActi && !request.KeepExistingPassword;
 
         // Hesap AÇILDIĞI ANDA parola süresi kapatılır: aksi hâlde makinenin MaxPasswordAge'i
         // (varsayılan 42 gün) hesaba işler ve FTP kırk iki gün sonra sessizce ölür.
@@ -660,6 +661,16 @@ public sealed partial class FtpService(
             await Approve(cancellationToken);
             homeConfigurationMayHaveChanged = true;
             await ConfigureUserHomeAsync(userName, homePath, cancellationToken);
+
+            // VAR OLAN HESABIN YENİ PAROLASI EN SON YEREL İŞLEMDİR (madde 38/39): izin ve ana dizin adımlarından biri
+            // başarısız olursa eski parola yerinde kalır. Yedekten geri yükleme (KeepExistingPassword) parolaya dokunmaz.
+            if (parolaSonradanUygulanacak)
+            {
+                await Approve(cancellationToken);
+                var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
+                if (!passwordResult.Success)
+                    throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
+            }
 
             var record = new FtpUserState
             {
@@ -857,13 +868,17 @@ public sealed partial class FtpService(
                 paths = [homePath];
                 var walk = SafeDirectoryWalk.Yuru(homePath, new SafeDirectoryWalkBudget(HomeAclEntryLimit, 5_000),
                     entry => paths.Add(entry.FullName), null, token);
+                // SINIR KALDIRILMAZ (madde 39): izinler ağacın TAMAMINA uygulanmalı; eksik uygulanmış hesap "tamam"
+                // görünmemeli. Ama neden belli olsun: kullanıcıya sınırın ve çıkış yolunun (daha küçük ana dizin) söylendiği
+                // ayrı bir hata anahtarı döner. İzin değişikliği HENÜZ başlamadı (yollar önce planlanır).
                 if (walk.Truncated)
-                    throw new AppException("ftp.acl_failed", 500, 500, "FTP permission tree could not be fully inspected.");
+                    throw new AppException("ftp.acl_tree_too_large", 422, 422,
+                        $"limit={HomeAclEntryLimit} entries or the inspection time budget; no permission was changed.");
             }
             else
             {
                 if (permissionPaths.Count > (long)HomeAclEntryLimit + 1)
-                    throw new AppException("ftp.acl_failed", 500, 500, "FTP permission recovery exceeds its entry limit.");
+                    throw new AppException("ftp.acl_tree_too_large", 422, 422, "FTP permission recovery exceeds its entry limit.");
                 paths = permissionPaths.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             }
             if (paths.Any(path => !PathContainment.IsRootOrInside(homePath, path)))

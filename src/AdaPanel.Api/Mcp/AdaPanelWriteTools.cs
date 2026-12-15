@@ -116,7 +116,7 @@ public sealed class AdaPanelWriteTools(
         SiteDnsZoneDto? zone = null;
         if (requests.Count > 0)
         {
-            var site = AdaPanel.Infrastructure.Mail.MailService.ResolveManagedIdentitySite(await siteService.GetSitesAsync(cancellationToken), dns.Domain);
+            var site = AdaPanel.Infrastructure.Mail.MailService.ResolveManagedMailZoneSite(await siteService.GetSitesAsync(cancellationToken), dns.Domain);
             // Çözülen site de çağıranın kapsamında olmalı (kiracı başka bir sitenin bölgesine yazamaz).
             await CustomerAccess.EnsureSiteAsync(customerScopes, user, site.Name, cancellationToken);
             AdaPanel.Infrastructure.Mail.MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), dns.Domain);

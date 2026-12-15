@@ -372,10 +372,14 @@ public static class CustomerAccess
             return formlar;
         }
 
-        formlar.Add(ad);
-        if (ad.StartsWith("www.", StringComparison.Ordinal))
+        // Punycode ve Unicode yazım AYNI alandır (türkçe.com == xn--trke-2oa7j.com); ikisi de, www'siz hâlleriyle birlikte eklenir.
+        foreach (var form in DomainNames.BothForms(ad))
         {
-            formlar.Add(ad[4..]);
+            formlar.Add(form);
+            if (form.StartsWith("www.", StringComparison.Ordinal))
+            {
+                formlar.Add(form[4..]);
+            }
         }
 
         return formlar;

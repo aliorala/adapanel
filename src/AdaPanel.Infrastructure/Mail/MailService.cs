@@ -530,7 +530,7 @@ public sealed partial class MailService(
             {
                 // DNS operations accept the technical IIS name, which can differ from the
                 // mail domain for imported sites. Resolve the owner before publishing.
-                var site = ResolveManagedIdentitySite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
+                var site = ResolveManagedMailZoneSite(await iisSiteService.GetSitesAsync(cancellationToken), dns.Domain);
                 MailDnsPublication.EnsureDomainZone(await dnsService.GetZoneAsync(site.Name, cancellationToken), dns.Domain);
                 bolge = await dnsService.UpsertRecordsAsync(site.Name, yazilacak, cancellationToken);
             }
@@ -748,10 +748,18 @@ public sealed partial class MailService(
         // sessizce yutmak, yöneticinin "512 MB kota koydum" sanıp kutunun sınırsız kalmasına yol
         // açıyordu — canlı testte tam olarak bu yaşandı (yanlış alan adı yüzünden her çağrı
         // "unknown field: quota" ile düşüyor, panel yine de "tamam" diyordu).
+        // Kota uygulanamazsa kutu SINIRSIZ kalır: bu "tamam" gibi görünmemeli (madde 35). Kutu açıldı ama yanıt
+        // `quota_not_applied` uyarısı taşır; arayüz "uyarılarla oluşturuldu" der. Hesap bulunamaması da uygulanamama sayılır.
+        var quotaApplied = true;
         if (request.MaxSizeMB > 0)
         {
             var accountId = await FindIdAsync("account", "emailAddress", address, cancellationToken);
-            if (accountId is not null)
+            if (accountId is null)
+            {
+                quotaApplied = false;
+                logger.LogWarning("Posta kutusu kotası uygulanamadı, hesap bulunamadı ({Address}, {SizeMB} MB).", address, request.MaxSizeMB);
+            }
+            else
             {
                 var bytes = (long)request.MaxSizeMB * 1024 * 1024;
                 var quotaResult = await RunCliAsync(
@@ -761,6 +769,7 @@ public sealed partial class MailService(
                     cancellationToken);
                 if (!quotaResult.Success)
                 {
+                    quotaApplied = false;
                     logger.LogWarning(
                         "Posta kutusu kotası uygulanamadı ({Address}, {SizeMB} MB): {Error}",
                         address,
@@ -770,7 +779,13 @@ public sealed partial class MailService(
             }
         }
 
-        return await GetWorkspaceAsync(domain, cancellationToken);
+        var created = await GetWorkspaceAsync(domain, cancellationToken);
+        if (!quotaApplied)
+        {
+            created.Warnings = created.Warnings.Append(MailDomainWarnings.QuotaNotApplied).Distinct().ToList();
+        }
+
+        return created;
     }
 
     public async Task<MailWorkspaceDto> DeleteAccountAsync(string address, CancellationToken cancellationToken = default)
@@ -2776,7 +2791,17 @@ public sealed partial class MailService(
     private static string BuildSpfValue(string serverAddress) => SpfPolicy.Build(serverAddress);
 
     public async Task<MailDiagnosticsDto> GetDiagnosticsAsync(string domain, CancellationToken cancellationToken = default)
-        => await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+    {
+        var result = await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+        MailRelayDto? relay = null;
+        var unreadable = false;
+        try { relay = await GetRelayAsync(cancellationToken); }
+        catch (Exception exception) when (exception is not OperationCanceledException) { unreadable = true; }
+
+        var relayCheck = MailDiagnosticsRunner.BuildRelaySpfCheck(relay, unreadable, result);
+        if (relayCheck is not null) result.Checks = result.Checks.Append(relayCheck).ToArray();
+        return result;
+    }
 
     public Task<MailCertificateDto> GetCertificateStatusAsync(CancellationToken cancellationToken = default) =>
         GetCertificateStatusCoreAsync(null, cancellationToken);
@@ -4278,7 +4303,9 @@ public sealed partial class MailService(
         var liste = await RunCliAsync(cli, "query MtaOutboundThrottle --json", env, cancellationToken);
         if (!liste.Success)
         {
-            return null;
+            // "Okunamadı" ile "kural yok" AYRI durumlardır (madde 34): null dönmek "limit yok" sanılır, Set aynı kuralı
+            // İKİNCİ kez eklerdi. Ölçülemeyen durum hataya çevrilir.
+            throw new AppException("mail.outbound_limit_read_failed", 502, 502, string.IsNullOrWhiteSpace(liste.StandardError) ? liste.StandardOutput : liste.StandardError);
         }
 
         var aranan = OutboundThrottlePrefix + domain;
@@ -4297,16 +4324,16 @@ public sealed partial class MailService(
 
             // Liste yanıtı yalnız özet döner; sayıyı öğrenmek için nesnenin tamamı okunur.
             var detay = await GetObjectAsync(cli, "MtaOutboundThrottle", id, env, cancellationToken);
-            var count = 0;
             if (detay is { } nesne &&
                 nesne.TryGetProperty("rate", out var rate) &&
                 rate.TryGetProperty("count", out var sayi) &&
                 sayi.TryGetInt32(out var deger))
             {
-                count = deger;
+                return (id, deger);
             }
 
-            return (id, count);
+            // Kural VAR ama sayısı okunamadı: "0 ileti/saat" diye göstermek de, yeniden yazmak da yanlış olur.
+            throw new AppException("mail.outbound_limit_read_failed", 502, 502, "rate.count unreadable");
         }
 
         return null;
@@ -4761,19 +4788,36 @@ public sealed partial class MailService(
             return new MailRelayStore { Enabled = false, PreviousRouteExpression = mevcut?.PreviousRouteExpression ?? string.Empty };
         }
 
+        var yeniHost = (istek.Host ?? string.Empty).Trim().ToLowerInvariant();
+        var yeniPort = Math.Clamp(istek.Port, 1, 65535);
+        var yeniKullanici = (istek.Username ?? string.Empty).Trim();
+
+        // ESKİ PAROLA YALNIZ AYNI HEDEFE (host + port + kullanıcı) gider (madde 31). Hedef değiştiyse ya da kullanıcı
+        // boşsa saklı parola SESSİZCE yeni sunucuya taşınmaz: boş bırakılır ve çağıran yeni parola ister
+        // (kullanıcı adı varken mail.relay_password_required). Kayıt yokken de eski parola yoktur.
+        var ayniHedef = mevcut is not null
+            && string.Equals(mevcut.Host, yeniHost, StringComparison.OrdinalIgnoreCase)
+            && mevcut.Port == yeniPort
+            && string.Equals(mevcut.Username, yeniKullanici, StringComparison.Ordinal)
+            && yeniKullanici.Length > 0
+            // TLS'i ZAYIFLATMAK da saklı parolayı açığa düşürür: doğrudan TLS'i kapatma ya da geçersiz sertifikaya izin verme
+            // yeni parola ister. TLS'i AÇMA yönündeki değişiklik parolayı korur.
+            && !(mevcut.ImplicitTls && !istek.ImplicitTls)
+            && !(!mevcut.AllowInvalidCerts && istek.AllowInvalidCerts);
+
         var korunmus = string.IsNullOrEmpty(istek.Password)
-            ? (mevcut?.PasswordProtected ?? string.Empty)
+            ? (ayniHedef ? mevcut!.PasswordProtected : string.Empty)
             : koruyucu.Protect(istek.Password);
 
         return new MailRelayStore
         {
             Enabled = true,
-            Host = (istek.Host ?? string.Empty).Trim().ToLowerInvariant(),
-            Port = Math.Clamp(istek.Port, 1, 65535),
+            Host = yeniHost,
+            Port = yeniPort,
             Protocol = string.Equals((istek.Protocol ?? string.Empty).Trim(), "lmtp", StringComparison.OrdinalIgnoreCase) ? "lmtp" : "smtp",
             ImplicitTls = istek.ImplicitTls,
             AllowInvalidCerts = istek.AllowInvalidCerts,
-            Username = (istek.Username ?? string.Empty).Trim(),
+            Username = yeniKullanici,
             PasswordProtected = korunmus,
             PreviousRouteExpression = mevcut?.PreviousRouteExpression ?? string.Empty
         };
