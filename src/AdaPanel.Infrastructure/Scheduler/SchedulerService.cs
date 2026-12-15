@@ -334,30 +334,25 @@ $tasks | ConvertTo-Json -Depth 5";
         return silinen;
     }
 
-    public async Task<int> RepairTaskSettingsAsync(CancellationToken cancellationToken = default)
-    {
-        // Yalnizca GERCEKTEN yanlis olanlara dokunulur ve KAC TANESI duzeltildigi geri dondurulur.
-        // "Hepsini yeniden yaz, tamam de" demek, panelin bu oturumda defalarca ayikladigimiz
-        // aliskanligi olurdu: kendi niyetini olcum yerine koymak.
-        //
-        // Set-ScheduledTask kullanilir, Register degil: tetikleyici, eylem ve principal oldugu gibi
-        // kalir -- yalnizca ayarlar degisir. Kullanicinin gorev tanimina dokunulmaz.
-        var script = $@"$duzeltilen = 0
+    /// <summary>
+    /// Açılış onarımının PowerShell betiği. SÜRE SINIRINA (<c>ExecutionTimeLimit</c>) HİÇ DOKUNMAZ.
+    /// </summary>
+    /// <remarks>
+    /// Eskiden <c>PT4H</c> görülen her görevin sınırı <c>PT0S</c> (SINIRSIZ) yapılıyordu: 0.2.66-0.2.74'ün
+    /// dayattığı 4 saati geri almak içindi. Ama süre sınırı artık kullanıcının seçimidir ve "4 saat" meşru
+    /// bir seçimdir; onarım hem o seçimi her panel açılışında ezip takılan bir görevi SONSUZA kadar
+    /// çalışır hâle getiriyor hem de kullanıcının ayarını sessizce değiştiriyordu. Onarım yalnız panelin
+    /// kendi klasöründeki (<see cref="TaskPath"/>) görevlerde pil ve kaçan-tur ayarlarını düzeltir;
+    /// mevcut sınır olduğu gibi kalır. Eski dayatmadan kalan 4 saatlik görevi sınırsız yapmak isteyen
+    /// görevi düzenleyip süreyi 0 yapar.
+    /// </remarks>
+    internal static string BuildRepairSettingsScript() => $@"$duzeltilen = 0
 foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction SilentlyContinue)) {{
   $s = $gorev.Settings
-  # Sure siniri artik KULLANICININ karari; onarim pasi genelde ona DOKUNMAZ.
-  #
-  # TEK ISTISNA, PANELIN KENDI DAYATTIGI 4 SAAT: 0.2.66-0.2.74 arasinda her gorev sorulmadan
-  # PT4H ile kaydedildi ve kullanicinin secme sansi hic olmadi. Yani bir gorevde PT4H gormek,
-  # kullanicinin tercihi degil BIZIM birakigimiz izdir; onu geri almak kullanicinin ayarini
-  # ezmek olmaz, tersine kendi hatamizi temizlemektir. Kullanicinin bilerek sectigi baska her
-  # deger (PT1H, P1D, PT0S...) oldugu gibi kalir.
-  $adaSureDuzeltilecek = ($s.ExecutionTimeLimit -eq 'PT4H')
-  if ($s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries -or -not $s.StartWhenAvailable -or $adaSureDuzeltilecek) {{
+  if ($s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries -or -not $s.StartWhenAvailable) {{
     $s.DisallowStartIfOnBatteries = $false
     $s.StopIfGoingOnBatteries = $false
     $s.StartWhenAvailable = $true
-    if ($adaSureDuzeltilecek) {{ $s.ExecutionTimeLimit = 'PT0S' }}
     try {{
       Set-ScheduledTask -TaskPath $gorev.TaskPath -TaskName $gorev.TaskName -Settings $s -ErrorAction Stop | Out-Null
       $duzeltilen++
@@ -367,6 +362,16 @@ foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction Silent
   }}
 }}
 [Console]::Out.WriteLine('ADAPANEL-DUZELTILEN=' + $duzeltilen)";
+
+    public async Task<int> RepairTaskSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        // Yalnizca GERCEKTEN yanlis olanlara dokunulur ve KAC TANESI duzeltildigi geri dondurulur.
+        // "Hepsini yeniden yaz, tamam de" demek, panelin bu oturumda defalarca ayikladigimiz
+        // aliskanligi olurdu: kendi niyetini olcum yerine koymak.
+        //
+        // Set-ScheduledTask kullanilir, Register degil: tetikleyici, eylem ve principal oldugu gibi
+        // kalir -- yalnizca ayarlar degisir. Kullanicinin gorev tanimina dokunulmaz.
+        var script = BuildRepairSettingsScript();
 
         try
         {
