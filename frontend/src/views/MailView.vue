@@ -1602,7 +1602,8 @@ async function openDomain(name: string) {
 }
 
 function mailWarningText(headlineKey: string, codes: string[]) {
-  return `${t(headlineKey)} ${codes.map((code) => t(`panel.mail.warning.${code}`)).join(" ")}`;
+  // "kod:ayrıntı" biçimi (ör. dns_fake_domain_remnants:zone -> A mail): ayrıntı çevrilmeden eklenir.
+  return `${t(headlineKey)} ${codes.map((code) => { const [key, ...rest] = code.split(":"); return rest.length ? `${t(`panel.mail.warning.${key}`)} (${rest.join(":").trim()})` : t(`panel.mail.warning.${key}`); }).join(" ")}`;
 }
 
 function backToDomains() {

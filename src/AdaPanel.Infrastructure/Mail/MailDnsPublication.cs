@@ -41,6 +41,34 @@ public static class MailDnsPublication
                 "The managed site's DNS zone does not match the requested mail domain.");
     }
 
+    /// <summary>
+    /// Posta alanı, sitenin DNS bölgesinin adıyla AYNI değilse (ör. eski hatayla açılmış "www.alan" ya da IIS adından türemiş
+    /// sahte alan) bölgede o alana ait kalıntı kalmış olabilir. Yalnız SAHTE ALANA ÖZGÜ kayıtlar (MX -> mail.&lt;sahte&gt;,
+    /// DMARC rua=postmaster@&lt;sahte&gt;) silinir; gerçek alanla ortak olabilecek kayıtlara (A mail, SPF, DKIM...) DOKUNULMAZ,
+    /// yalnız adıyla bildirilir.
+    /// </summary>
+    public static (List<SiteDnsRecordDto> Delete, List<string> Remnants) SplitFakeDomainRecords(
+        MailDnsDto mailDns, string domain, SiteDnsZoneDto zone)
+    {
+        var fake = domain.Trim().TrimEnd('.');
+        bool FakeOnly(MailDnsRecordDto expected) =>
+            (expected.Type.Equals("MX", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(expected.Value.Trim().TrimEnd('.'), "mail." + fake, StringComparison.OrdinalIgnoreCase))
+            || (expected.Type.Equals("TXT", StringComparison.OrdinalIgnoreCase)
+                && expected.Host.TrimEnd('.').Equals("_dmarc", StringComparison.OrdinalIgnoreCase)
+                && expected.Value.Contains("@" + fake, StringComparison.OrdinalIgnoreCase));
+        var delete = new List<SiteDnsRecordDto>();
+        var remnants = new List<string>();
+        foreach (var actual in zone.Records)
+        {
+            var matched = mailDns.Records.Where(expected => MatchesRecord(expected, actual)).ToList();
+            if (matched.Count == 0) continue;
+            if (matched.Any(FakeOnly)) delete.Add(actual);
+            else remnants.Add($"{actual.Type} {actual.Host}");
+        }
+        return (delete, remnants.Distinct().ToList());
+    }
+
     // Delete only the record we can identify, never all MX/A records sharing its owner name.
     public static bool MatchesRecord(MailDnsRecordDto expected, SiteDnsRecordDto actual)
     {

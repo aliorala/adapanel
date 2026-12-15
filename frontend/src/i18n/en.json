@@ -5810,6 +5810,7 @@
   "panel.mail.warning.postmaster_unverified": "Whether the postmaster@ address exists could NOT be measured; check it in mail diagnostics.",
   "panel.mail.warning.dns_records_unread": "The domain's DNS records could not be read; mail records added by the panel may remain in DNS.",
   "panel.mail.warning.dns_records_not_removed": "The mail DNS records (MX/SPF/DKIM/DMARC) added by the panel could not be removed; delete them manually.",
+  "panel.mail.warning.dns_fake_domain_remnants": "This mail domain did not match the real domain's DNS zone (an older mistaken domain); mail records that may be shared with the real domain were NOT deleted, please review them.",
   "cron.python_path_unverified": "The Python PATH entry was written but the result COULD NOT BE MEASURED: the machine PATH could not be read back. We are not claiming it was added.",
   "cron.python_path_incomplete": "Python was only PARTIALLY added to the machine PATH: some folders were not found in PATH on read-back.",
   "alias.redirect_rule_not_applied": "The alias was saved but the CANONICAL REDIRECT RULE was not written to web.config: visitors will not be redirected to the primary domain.",

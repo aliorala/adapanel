@@ -93,6 +93,40 @@ public sealed class MailDomainFromRealRecordsTests : IDisposable
         Assert.Null(SitesController.FindParentZoneSite(siteler, yeni, "blog.disarida.com"));
     }
 
+    [Fact]
+    public void Sahte_alanin_kalintisi_adiyla_bildirilir_yalniz_sahteye_ozgu_kayit_silinir_gercek_alana_dokunulmaz()
+    {
+        const string sahte = "www.alan.com";
+        var dns = new MailDnsDto
+        {
+            Domain = sahte,
+            Records =
+            [
+                new() { Type = "MX", Host = "@", Value = "mail.www.alan.com", Priority = 10, Purpose = "mx" },
+                new() { Type = "A", Host = "mail", Value = "203.0.113.5", Purpose = "a" },
+                new() { Type = "TXT", Host = "@", Value = "v=spf1 mx a ip4:203.0.113.5 ~all", Purpose = "spf" },
+                new() { Type = "TXT", Host = "_dmarc", Value = "v=DMARC1; p=quarantine; rua=mailto:postmaster@www.alan.com", Purpose = "dmarc" },
+            ]
+        };
+        var bolge = new SiteDnsZoneDto
+        {
+            ZoneName = "alan.com",
+            Records =
+            [
+                new() { Id = "1", Type = "MX", Host = "@", Value = "mail.www.alan.com", Priority = 10 },
+                new() { Id = "2", Type = "A", Host = "mail", Value = "203.0.113.5" },
+                new() { Id = "3", Type = "TXT", Host = "@", Value = "v=spf1 mx a ip4:203.0.113.5 ~all" },
+                new() { Id = "4", Type = "TXT", Host = "_dmarc", Value = "v=DMARC1; p=quarantine; rua=mailto:postmaster@www.alan.com" },
+                new() { Id = "5", Type = "MX", Host = "@", Value = "mail.alan.com", Priority = 10 },   // gerçek alanın MX'i
+            ]
+        };
+        var (sil, kalinti) = MailDnsPublication.SplitFakeDomainRecords(dns, sahte, bolge);
+        Assert.Equal(["1", "4"], sil.Select(r => r.Id).OrderBy(x => x).ToArray());
+        Assert.Contains("A mail", kalinti);
+        Assert.Contains("TXT @", kalinti);
+        Assert.DoesNotContain(sil, r => r.Id is "2" or "3" or "5");
+    }
+
     private CustomerScopeService Kapsam(params SiteDto[] siteler)
     {
         Directory.CreateDirectory(dataRoot);

@@ -5810,6 +5810,7 @@
   "panel.mail.warning.postmaster_unverified": "postmaster@ adresinin var olup olmadığı ÖLÇÜLEMEDİ; posta teşhisinden kontrol edin.",
   "panel.mail.warning.dns_records_unread": "Alan adının DNS kayıtları okunamadı; panelin eklediği posta kayıtları DNS'te kalmış olabilir.",
   "panel.mail.warning.dns_records_not_removed": "Panelin eklediği posta DNS kayıtları (MX/SPF/DKIM/DMARC) kaldırılamadı; elle silin.",
+  "panel.mail.warning.dns_fake_domain_remnants": "Bu alan adı gerçek alanın DNS bölgesiyle aynı adda değildi (eski hatalı alan); bölgede gerçek alanla ortak olabilecek posta kayıtları SİLİNMEDİ, kontrol edin.",
   "cron.python_path_unverified": "Python PATH yazıldı ama sonuç ÖLÇÜLEMEDİ: makine PATH'i geri okunamadı. \"Eklendi\" demiyoruz.",
   "cron.python_path_incomplete": "Python makine PATH'ine EKSİK eklendi: klasörlerin bir kısmı geri okumada PATH'te bulunamadı.",
   "alias.redirect_rule_not_applied": "Takma ad kaydedildi ama KANONİK YÖNLENDİRME KURALI web.config'e yazılmadı: ziyaretçi ana alan adına yönlendirilmeyecek.",
