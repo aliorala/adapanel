@@ -3371,8 +3371,8 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// <summary>
     /// Tam-sunucu DR: yedekteki config/ftp-users.json kayıtlarından FTP hesaplarını yeniden kurar.
     /// Windows yerel hesap PAROLALARI yedeğe giremez (dışa aktarılamaz) → hesap RASTGELE parolayla
-    /// açılır ve rapora "parolayı FTP ekranından sıfırlayın" düşülür. Hesap zaten varsa parolasına
-    /// dokunulmaz (CreateFtpUserAsync mevcut hesapta yalnız ACL/ana dizini tazeler — idempotent).
+    /// açılır ve rapora "yeni açıldıysa parolayı FTP ekranından belirleyin" düşülür. Hesap zaten varsa
+    /// parolasına dokunulmaz (KeepExistingPassword: yalnız ACL/ana dizin tazelenir — idempotent).
     /// </summary>
     internal async Task TryRestoreFtpUsersAsync(
         string extractedRoot,
@@ -3417,7 +3417,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                         KeepExistingPassword = true
                     }, cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
-                    report.Add($"  FTP {user.UserName}: hazır — parolayı FTP ekranından sıfırlayın (parolalar yedeğe giremez).");
+                    report.Add($"  FTP {user.UserName}: hazır — hesap zaten vardıysa parolası DEĞİŞMEDİ; yeni açıldıysa parolası rastgeledir, FTP ekranından belirleyin (parolalar yedeğe giremez).");
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception exception)

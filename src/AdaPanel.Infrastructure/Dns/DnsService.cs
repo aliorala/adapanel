@@ -304,7 +304,7 @@ public sealed partial class DnsService(
             var type = (record.Type ?? string.Empty).Trim().ToUpperInvariant();
             if (type != "MX" && type != "SRV") continue;
             var parts = (record.Value ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var target = (type == "SRV" ? (parts.Length >= 4 ? parts[3] : "") : (parts.Length > 0 ? parts[^1] : "")).Trim().TrimEnd('.').ToLowerInvariant();
+            var target = (type == "SRV" ? (parts.Length >= 4 ? parts[3] : parts.Length == 3 ? parts[2] : "") : (parts.Length > 0 ? parts[^1] : "")).Trim().TrimEnd('.').ToLowerInvariant();
             string? label = target == zone ? "@" : target.EndsWith("." + zone, StringComparison.Ordinal) ? target[..^(zone.Length + 1)] : null;
             if (label is null) continue;
             foreach (var hit in all.Where(r => string.Equals(Host(r), label, StringComparison.OrdinalIgnoreCase)

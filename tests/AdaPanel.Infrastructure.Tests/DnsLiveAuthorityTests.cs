@@ -446,6 +446,21 @@ public sealed class DnsLiveAuthorityTests
         Assert.DoesNotContain(zone.Records, r => r.Host == "unrelated");                                // posta olmayan özel kayıt sıfırlanır
     }
 
+    [Fact]
+    public async Task Defaults_reset_keeps_the_in_zone_target_of_a_preserved_SRV_record()
+    {
+        using var f = new Fixture();
+        await f.SeedCache();
+        await f.SetNative(new Record("A", "@", "198.51.100.8"),
+            new Record("SRV", "_autodiscover._tcp", "0 443 srv1.example.test", 3600, 5),
+            new Record("A", "srv1", "203.0.113.90"),
+            new Record("A", "unrelated", "203.0.113.79"));
+        var zone = await f.Service().ResetDefaultsAsync("example.test");
+        Assert.Contains(zone.Records, r => r.Type == "SRV" && r.Host == "_autodiscover._tcp" && r.Value.EndsWith("srv1.example.test"));
+        Assert.Equal("203.0.113.90", Assert.Single(zone.Records, r => r.Host == "srv1").Value);   // SRV hedefi (3 parçalı değer) korunur
+        Assert.DoesNotContain(zone.Records, r => r.Host == "unrelated");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

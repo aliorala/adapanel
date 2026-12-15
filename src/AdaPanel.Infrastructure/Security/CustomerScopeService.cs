@@ -244,25 +244,13 @@ public sealed class CustomerScopeService(
         }, cancellationToken);
     }
 
-    private static readonly System.Globalization.IdnMapping Idn = new();
+    private static string ToAscii(string host) => DomainNames.ToAscii(host);
 
-    /// <summary>Punycode (xn--) ile Unicode yazım AYNI alandır: karşılaştırma ASCII (punycode) biçiminde yapılır.</summary>
-    private static string ToAscii(string host)
-    {
-        try { return Idn.GetAscii(host); } catch (ArgumentException) { return host; }
-    }
-
-    private static string ToUnicode(string host)
-    {
-        try { return Idn.GetUnicode(host); } catch (ArgumentException) { return host; }
-    }
-
-    /// <summary>Alanı hem punycode hem Unicode biçimiyle ekler; çağıranlar hangi yazımı sorarsa eşleşir.</summary>
+    /// <summary>Alanı hem punycode hem Unicode biçimiyle ekler (ortak dönüşüm: <see cref="DomainNames.BothForms"/>).</summary>
     private static void AddBothForms(ISet<string> domains, string host)
     {
         domains.Add(host);
-        domains.Add(ToAscii(host));
-        domains.Add(ToUnicode(host));
+        foreach (var form in DomainNames.BothForms(host)) domains.Add(form);
     }
 
     public async Task<IReadOnlyCollection<string>> GetAllowedMailDomainsAsync(Guid userId, CancellationToken cancellationToken = default)
