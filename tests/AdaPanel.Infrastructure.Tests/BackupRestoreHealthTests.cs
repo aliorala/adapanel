@@ -43,4 +43,35 @@ public sealed class BackupRestoreHealthTests
         };
         Assert.False(BackupReplacementPolicy.HasCompleteContent(hatali));
     }
+
+    // Denetim 1/4: geri yukleme uyarilari silince UYARILI (eksik) arsiv "tam" gorunmesin.
+    [Fact]
+    public void ARestoredRecordWhoseArchiveHadWarningsIsNotComplete_AndUnknownWarningsAreNotAssumedEmpty()
+    {
+        BackupRecordDto Kayit(List<BackupRestoreWarningDto>? once) => new()
+        {
+            Id = "z", Status = "restored", StatusBeforeRestore = "created", IntegrityState = BackupIntegrity.Sound,
+            Warnings = [], WarningsBeforeRestore = once
+        };
+
+        Assert.True(BackupReplacementPolicy.HasCompleteContent(Kayit([])));
+        Assert.True(BackupReplacementPolicy.HasCompleteContent(Kayit([new BackupRestoreWarningDto { MessageKey = "backup.remote_upload_failed" }])));
+        Assert.False(BackupReplacementPolicy.HasCompleteContent(Kayit([new BackupRestoreWarningDto { MessageKey = "backup.site_unavailable" }])));
+        Assert.False(BackupReplacementPolicy.HasCompleteContent(Kayit(null)));
+    }
+
+    [Fact]
+    public async Task RestoringStoresTheArchiveWarningsBeforeTheyAreReset()
+    {
+        using var alan = new BulutAlani();
+        var servis = alan.ServisKur(new SahteBulut());
+        var kayit = await servis.BackupSiteAsync(new BackupSiteRequest
+        {
+            SiteName = BulutAlani.Site, IncludeFiles = true, IncludeConfig = false, TargetType = "local"
+        }, alan.Iptal);
+
+        var sonuc = await servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal);
+
+        Assert.NotNull(sonuc.WarningsBeforeRestore);
+    }
 }

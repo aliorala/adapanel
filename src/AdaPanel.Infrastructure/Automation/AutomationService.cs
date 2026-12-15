@@ -54,6 +54,12 @@ public sealed class AutomationService(
     private const string AlertCooldownPath = "config/automation-alerts.json";
     private const string SslStatePath = "config/ssl.json";
     private static readonly TimeSpan AlertCooldown = TimeSpan.FromHours(24);
+
+    // Başarısız ZAMANLANMIŞ yedek "çalıştı" sayılmaz (denetim 1/6): bir dönemde en çok bu kadar deneme,
+    // sonra vazgeçilir ve dönem tüketilir. Aralıklar: 1. hatadan sonra 15 dk, sonrakilerden sonra 60 dk.
+    internal const int MaxBackupAttemptsPerPeriod = 3;
+    internal static TimeSpan BackupRetryDelay(int failedAttempts) =>
+        failedAttempts <= 1 ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(60);
     private static readonly TimeSpan WatchdogInterval = TimeSpan.FromMinutes(5);
     // NOT: burada `DefaultEngines = ["mysql"]` diye sabit bir liste vardı ve KALDIRILDI.
     // Motorlar artık kurulu olanlardan türetiliyor (bkz. ResolveInstalledEnginesAsync).
@@ -123,6 +129,12 @@ public sealed class AutomationService(
 
             state.UpdateCheckEnabled = request.UpdateCheckEnabled;
             state.AutoApplyComponentUpdates = request.AutoApplyComponentUpdates;
+
+            // Program/hedef/kapsam değişti olabilir: eski dönemin sayacı ve "tamamlananlar" listesi yeni ayara taşınmaz.
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupRetryDone = [];
 
             state.AlertsEnabled = request.AlertsEnabled;
             state.DiskUsageThresholdPercent = Math.Clamp(request.DiskUsageThresholdPercent, 50, 99);
@@ -348,6 +360,7 @@ public sealed class AutomationService(
             // dilimi her turda yeniden okunur — yönetici sunucunun dilimini değiştirdiğinde
             // "03:00" yeni dilimde de 03:00 olsun diye (bkz. BackupSchedule notları).
             if (state.AutoBackupEnabled &&
+                (state.BackupRetryNextUtc is null || now >= state.BackupRetryNextUtc) &&
                 BackupSchedule.ZamaniGeldi(BuildSchedulePlan(state), state.LastBackupRunUtc, now, ServerTimeZone()))
             {
                 IAsyncDisposable? job = null;
@@ -364,7 +377,7 @@ public sealed class AutomationService(
                 {
                     await using (job)
                     {
-                        await RunBackupAsync(state, cancellationToken);
+                        await RunBackupAsync(state, cancellationToken, scheduled: true);
                         changed = true;
                     }
                 }
@@ -414,8 +427,28 @@ public sealed class AutomationService(
     }
 
     private async Task RunBackupAsync(AutomationStateRecord state, CancellationToken cancellationToken,
-        BackupExecutionApproval? approval = null)
+        BackupExecutionApproval? approval = null, bool scheduled = false)
     {
+        // DÖNEM: zamanlanmış turun hangi plan anına ait olduğu. Dönem değişirse (ikinci saat geldi, ertesi gün)
+        // sayaç ve "tamamlananlar" SIFIRLANIR: yeni dönemin ilk hatası da bildirimli ve tam denemeli olsun.
+        DateTime? slot = null;
+        if (scheduled)
+        {
+            var schedulePlan = BuildSchedulePlan(state);
+            slot = schedulePlan.Takvimli
+                ? BackupSchedule.OncekiZaman(schedulePlan, DateTime.UtcNow, ServerTimeZone())
+                : state.LastBackupRunUtc ?? DateTime.UnixEpoch;
+            if (state.BackupRetrySlotUtc != slot)
+            {
+                state.BackupFailedAttempts = 0;
+                state.BackupRetryNextUtc = null;
+                state.BackupRetryDone = [];
+                state.BackupRetrySlotUtc = null;
+            }
+        }
+
+        // Aynı dönemin önceki denemesinde BAŞARILI olan kaynaklar tekrar yedeklenmez (kısmen başarılı tur).
+        var done = new HashSet<string>(scheduled ? state.BackupRetryDone ?? [] : [], StringComparer.Ordinal);
         var summary = new StringBuilder();
         var hasError = false;
         var siteCount = 0;
@@ -426,6 +459,8 @@ public sealed class AutomationService(
         var siteIcindeYedeklenen = new HashSet<string>(StringComparer.Ordinal);
         var bagimsizDenenen = new HashSet<string>(StringComparer.Ordinal);
         var prePruned = new BackupPruneResultDto();
+        foreach (var item in done.Where(item => item.StartsWith("dbinsite:", StringComparison.Ordinal)))
+            siteIcindeYedeklenen.Add(item["dbinsite:".Length..]);
 
         async Task<BackupPruneResultDto> PrunePhaseAsync()
         {
@@ -473,6 +508,12 @@ public sealed class AutomationService(
                 foreach (var site in sites)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (done.Contains($"site:{site.Name}"))
+                    {
+                        siteCount++;
+                        continue;
+                    }
+
                     try
                     {
                         // TEK ARŞİV, İÇİNDE AYRI AYRI: files/ + config/ + databases/ + mail/.
@@ -504,7 +545,12 @@ public sealed class AutomationService(
 
                         var outcome = EvaluateBackupResult(record, "site", site.Name, dbler);
                         siteIcindeYedeklenen.UnionWith(outcome.IncludedDatabases);
-                        if (outcome.Complete) siteCount++;
+                        if (outcome.Complete)
+                        {
+                            siteCount++;
+                            done.Add($"site:{site.Name}");
+                            foreach (var included in outcome.IncludedDatabases) done.Add($"dbinsite:{included}");
+                        }
                         else
                         {
                             hasError = true;
@@ -572,6 +618,12 @@ public sealed class AutomationService(
                                 continue;
                             }
 
+                            if (done.Contains($"db:{identity}"))
+                            {
+                                bagimsizYedeklenen.Add(identity);
+                                continue;
+                            }
+
                             try
                             {
                                 var request = new BackupDatabaseRequest
@@ -590,6 +642,7 @@ public sealed class AutomationService(
                                 var outcome = EvaluateBackupResult(record, "database", $"{engine}:{database.Name}",
                                     [new BackupDatabaseRef { Engine = engine, DatabaseName = database.Name }]);
                                 bagimsizYedeklenen.UnionWith(outcome.IncludedDatabases);
+                                if (outcome.Complete) done.Add($"db:{identity}");
                                 if (!outcome.Complete)
                                 {
                                     hasError = true;
@@ -613,7 +666,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupMail)
+            if (state.BackupMail && !done.Contains("mail"))
             {
                 try
                 {
@@ -630,6 +683,7 @@ public sealed class AutomationService(
                         : await backupService.BackupMailAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "mail", null, []);
                     hasError |= !outcome.Complete;
+                    if (outcome.Complete) done.Add("mail");
                     summary.AppendLine(outcome.Complete ? "mail: yedeklendi" : $"mail: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -640,7 +694,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupPanelConfig)
+            if (state.BackupPanelConfig && !done.Contains("panel"))
             {
                 try
                 {
@@ -657,6 +711,7 @@ public sealed class AutomationService(
                         : await backupService.BackupPanelAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "panel", "panel", []);
                     hasError |= !outcome.Complete;
+                    if (outcome.Complete) done.Add("panel");
                     summary.AppendLine(outcome.Complete ? "panel: yedeklendi" : $"panel: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -678,8 +733,9 @@ public sealed class AutomationService(
                 summary.AppendLine(satir);
             }
 
-            state.LastBackupRunUtc = DateTime.UtcNow;
             state.LastBackupStatus = ResolveBackupStatus(hasError, budama);
+            if (scheduled) state.BackupRetryDone = [.. done];
+            ApplyBackupRunResult(state, scheduled, slot, DateTime.UtcNow);
             var dbCount = siteIcindeYedeklenen.Union(bagimsizYedeklenen, StringComparer.Ordinal).Count();
             state.LastBackupDetails = BuildDetails(
                 $"{siteCount} site, {dbCount} veritabanı kopyası doğrulandı " +
@@ -692,13 +748,60 @@ public sealed class AutomationService(
         }
         catch (Exception exception) when (approval?.Rejected(exception) != true)
         {
-            state.LastBackupRunUtc = DateTime.UtcNow;
             state.LastBackupStatus = "failed";
+            if (scheduled) state.BackupRetryDone = [.. done];
+            ApplyBackupRunResult(state, scheduled, slot, DateTime.UtcNow);
             var preSummary = SummarizePrune(prePruned);
             state.LastBackupDetails = BuildDetails(exception.Message,
                 summary + $"pre-prune: {preSummary.Sentence}.\n" + string.Join('\n', preSummary.TechnicalLines));
             logger.LogError(exception, "Otomatik yedekleme job'u başarısız oldu.");
         }
+    }
+
+    /// <summary>
+    /// Tur sonucunu işler. BAŞARISIZ tur dönemi TÜKETMEZ (<c>LastBackupRunUtc</c> ilerlemez): eskiden hata da
+    /// "çalıştı" sayılıp ertesi plana kadar yeniden denenmiyordu. Zamanlanmış turda sınırlı yeniden deneme
+    /// (en çok <see cref="MaxBackupAttemptsPerPeriod"/>, 15/60 dk); vazgeçilince dönem tüketilir. Elle turda
+    /// yalnız kısa bir bekleme penceresi açılır (hemen ardından işçi aynı hatayı tekrarlamasın).
+    /// Bildirim, mevcut "backup-health" uyarısıyla gider; anahtarı dönemi taşıdığı için yeni dönemin ilk
+    /// hatası 24 saatlik bekleme süresine takılmaz.
+    /// </summary>
+    private static void ApplyBackupRunResult(AutomationStateRecord state, bool scheduled, DateTime? slot, DateTime now)
+    {
+        state.LastBackupAttemptUtc = now;
+        var failed = state.LastBackupStatus is "failed" or "completed_with_errors";
+        if (!failed)
+        {
+            state.LastBackupRunUtc = now;
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupFailurePeriodUtc = null;
+            state.BackupRetryDone = [];
+            return;
+        }
+
+        if (!scheduled)
+        {
+            state.BackupRetryNextUtc = now + BackupRetryDelay(1);
+            return;
+        }
+
+        state.BackupRetrySlotUtc = slot;
+        state.BackupFailurePeriodUtc = slot;
+        state.BackupFailedAttempts++;
+        if (state.BackupFailedAttempts >= MaxBackupAttemptsPerPeriod)
+        {
+            // Vazgeç: dönem tüketilir (sonsuz döngü yok); uyarı anahtarı (FailurePeriod) kalır.
+            state.LastBackupRunUtc = now;
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupRetryDone = [];
+            return;
+        }
+
+        state.BackupRetryNextUtc = now + BackupRetryDelay(state.BackupFailedAttempts);
     }
 
     private sealed record BackupOutcome(bool Complete, HashSet<string> IncludedDatabases, string Detail);
@@ -997,12 +1100,18 @@ public sealed class AutomationService(
                 ? $" DIKKAT: bu yedek saklama suresinden ({state.BackupRetentionDays} gun) de eski."
                 : string.Empty;
 
-            var runText = state.LastBackupRunUtc is null
+            var lastAttempt = state.LastBackupAttemptUtc ?? state.LastBackupRunUtc;
+            var runText = lastAttempt is null
                 ? "Otomatik yedekleme HIC calismadi."
-                : $"Son calisma: {state.LastBackupStatus} ({state.LastBackupRunUtc.Value:yyyy-MM-dd HH:mm} UTC).";
+                : $"Son calisma: {state.LastBackupStatus} ({lastAttempt.Value:yyyy-MM-dd HH:mm} UTC).";
 
+            // Anahtar DÖNEMİ taşır: yeni dönemin ilk hatası, önceki dönemin 24 saatlik bekleme süresine takılıp
+            // bildirimsiz geçmesin; aynı dönemin yeniden denemeleri ise tek bildirimde kalır (yağmur yok).
+            var alertKey = runFailed && state.BackupFailurePeriodUtc is { } failurePeriod
+                ? $"backup-health:{failurePeriod:yyyyMMddHHmm}"
+                : "backup-health";
             alerts.Add((
-                "backup-health",
+                alertKey,
                 "AdaPanel uyari: otomatik yedekleme saglikli degil",
                 $"{runText}\r\n{state.LastBackupDetails}\r\n\r\n{lastSuccessText}{retentionNote}\r\n\r\n" +
                 "Pozitif saklama suresini dolduran yedekler yeni kopya olmasa da silinir; " +
@@ -1065,6 +1174,12 @@ public sealed class AutomationService(
             if (expectedBackupContext is not null && BackupContext(current) != expectedBackupContext)
                 throw new AppException("backup.schedule_changed", 409, 409);
             current.LastBackupRunUtc = state.LastBackupRunUtc;
+            current.LastBackupAttemptUtc = state.LastBackupAttemptUtc;
+            current.BackupFailedAttempts = state.BackupFailedAttempts;
+            current.BackupRetryNextUtc = state.BackupRetryNextUtc;
+            current.BackupRetrySlotUtc = state.BackupRetrySlotUtc;
+            current.BackupFailurePeriodUtc = state.BackupFailurePeriodUtc;
+            current.BackupRetryDone = state.BackupRetryDone;
             current.LastBackupStatus = state.LastBackupStatus;
             current.LastBackupDetails = state.LastBackupDetails;
             current.LastSslRunUtc = state.LastSslRunUtc;
@@ -1340,11 +1455,13 @@ public sealed class AutomationService(
                 UpdateCheckEnabled = state.UpdateCheckEnabled,
                 AutoApplyComponentUpdates = state.AutoApplyComponentUpdates
             },
-            LastBackupRunUtc = state.LastBackupRunUtc,
+            LastBackupRunUtc = state.LastBackupAttemptUtc ?? state.LastBackupRunUtc,
             LastBackupStatus = state.LastBackupStatus,
             LastBackupDetails = state.LastBackupDetails,
             NextBackupRunUtc = state.AutoBackupEnabled
-                ? BackupSchedule.SonrakiZaman(plan, state.LastBackupRunUtc, now, zone)
+                ? state.BackupRetryNextUtc is { } retryAt && retryAt > now
+                    ? retryAt
+                    : BackupSchedule.SonrakiZaman(plan, state.LastBackupRunUtc, now, zone)
                 : null,
             LastSslRunUtc = state.LastSslRunUtc,
             LastSslStatus = state.LastSslStatus,
@@ -1847,6 +1964,13 @@ public sealed class AutomationService(
         public bool ServiceDownAlertsEnabled { get; set; } = true;
 
         public DateTime? LastBackupRunUtc { get; set; }
+        // Son DENEME (başarısız olsa da); LastBackupRunUtc yalnız dönemi tüketen turu gösterir.
+        public DateTime? LastBackupAttemptUtc { get; set; }
+        public int BackupFailedAttempts { get; set; }
+        public DateTime? BackupRetryNextUtc { get; set; }
+        public DateTime? BackupRetrySlotUtc { get; set; }
+        public DateTime? BackupFailurePeriodUtc { get; set; }
+        public List<string> BackupRetryDone { get; set; } = [];
         public string LastBackupStatus { get; set; } = string.Empty;
         public string LastBackupDetails { get; set; } = string.Empty;
         public DateTime? LastSslRunUtc { get; set; }

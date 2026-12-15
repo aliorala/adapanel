@@ -28,6 +28,12 @@ public sealed class BackupRecordDto
     /// </summary>
     public string StatusBeforeRestore { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Geri yükleme <see cref="Warnings"/>'i ezmeden önceki ARŞİV uyarıları. <c>null</c> = bilinmiyor (eski kayıt);
+    /// bilinmeyen "uyarı yok" sayılmaz: geri yüklenmiş kayıt bu durumda "tam" kabul edilmez.
+    /// </summary>
+    public List<BackupRestoreWarningDto>? WarningsBeforeRestore { get; set; }
+
     public string TargetType { get; set; } = "local";
 
     public string RemoteUri { get; set; } = string.Empty;

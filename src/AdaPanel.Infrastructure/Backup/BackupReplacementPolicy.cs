@@ -85,10 +85,11 @@ internal static class BackupReplacementPolicy
         if (record.IntegrityState != BackupIntegrity.Sound &&
             !(record.IntegrityState == BackupIntegrity.Unknown && record.IncludedDatabases is null))
             return false;
-        // Geri yüklemeden sonra Warnings geri yükleme sonucunu taşır (arşivin değil); arşivin durumu
-        // ArchiveStatus'ta ölçüldü.
-        var restoreOverwroteWarnings = IsRestoreStatus(record.Status) && !string.IsNullOrWhiteSpace(record.StatusBeforeRestore);
-        if (!restoreOverwroteWarnings && (record.Warnings ?? []).Any(warning => warning is null || warning.MessageKey is not
+        // Geri yüklemeden sonra Warnings geri yükleme sonucunu taşır (arşivin değil): arşivin KENDİ uyarıları
+        // WarningsBeforeRestore'da saklıdır. O da yoksa (bilinmiyor) "uyarı yok" SAYILMAZ: eksik/uyarılı bir
+        // yedek "tam" görünüp eski sağlam yedeği sildirmesin.
+        var archiveWarnings = IsRestoreStatus(record.Status) ? record.WarningsBeforeRestore : record.Warnings ?? [];
+        if (archiveWarnings is null || archiveWarnings.Any(warning => warning is null || warning.MessageKey is not
             ("backup.remote_unencrypted" or "backup.compression_failed" or "backup.remote_upload_failed")))
             return false;
         return HasValidDatabaseReferences(record);

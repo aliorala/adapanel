@@ -3803,7 +3803,10 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // "sağlıklı yedek" ölçüsü (otomasyon uyarısı, saklama) geri yüklenen kaydı kaybeder.
         // Zaten geri yüklenmiş kayıtta ilk (arşivi anlatan) değer korunur.
         if (!BackupReplacementPolicy.IsRestoreStatus(record.Status))
+        {
             record.StatusBeforeRestore = record.Status;
+            record.WarningsBeforeRestore = [.. record.Warnings ?? []];
+        }
         // Önceki bir geri yüklemeden kalan uyarılar bu çalışmanın sonucu sanılmasın.
         record.Warnings = [];
         record.PreservedPath = string.Empty;
