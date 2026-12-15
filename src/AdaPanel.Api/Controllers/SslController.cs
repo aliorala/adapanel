@@ -234,6 +234,20 @@ public sealed class SslController(
         }
     }
 
+    private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "...";
+
+    /// <summary>
+    /// Denetim kaydi 2000 karakterde kirpilir: sayilar ve "Sebep" (kisa, onemli) uzun parmak izi listesinden ONCE gelir.
+    /// </summary>
+    internal static string BuildRenewAllAuditDetail(RenewAllResultDto result) =>
+        $"Tum sertifikalar icin yenileme calistirildi. Olculdu={result.Measured}, " +
+        $"yenilenen={result.RenewedCount}, dogrulanan={result.VerifiedCount}, " +
+        $"depoda-yok={result.MissingFromStoreCount}, dogrulanamayan={result.UnverifiedCount}, " +
+        $"baglama-tasinan={result.BindingsUpdatedCount}, baglama-tasima-hatasi={result.BindingUpdateFailedCount}, " +
+        $"baglama-eski-sertifikada-kalan={result.BindingsNotMovedCount}" +
+        (string.IsNullOrWhiteSpace(result.FailureReason) ? "." : $". Sebep: {Truncate(result.FailureReason, 700)}") +
+        (result.BindingUpdates.Length == 0 ? "" : ". Tasinan: " + string.Join(" | ", result.BindingUpdates));
+
     [HttpPost("renew")]
     [Authorize(Roles = "Administrator")]
     public async Task<ActionResult<ApiResponse<RenewAllResultDto>>> RenewAllAsync(CancellationToken cancellationToken)
@@ -254,10 +268,7 @@ public sealed class SslController(
             HttpContext,
             "ssl.renew_all",
             "ssl:*",
-            $"Tum sertifikalar icin yenileme calistirildi. Olculdu={result.Measured}, " +
-            $"yenilenen={result.RenewedCount}, dogrulanan={result.VerifiedCount}, " +
-            $"depoda-yok={result.MissingFromStoreCount}, dogrulanamayan={result.UnverifiedCount}" +
-            (string.IsNullOrWhiteSpace(result.FailureReason) ? "." : $". Sebep: {result.FailureReason}"));
+            BuildRenewAllAuditDetail(result));
 
         return Ok(ApiResponse<RenewAllResultDto>.Ok(result, "ssl.renewed"));
     }

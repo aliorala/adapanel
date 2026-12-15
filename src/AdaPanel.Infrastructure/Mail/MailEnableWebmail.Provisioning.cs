@@ -83,6 +83,14 @@ public sealed partial class MailEnableWebmail
         finally { ManagementGate.Release(); }
     }
 
+    /// <summary>
+    /// MailEnable webmail'in KENDI kaydiyla yonettigi HTTPS baglamalari (site adi + baglama bilgisi). Genel
+    /// yenileme-sonrasi baglama tasima bunlara dokunmaz; bunlari yalniz <see cref="SyncManagedAsync"/> tasir.
+    /// Kayit durumu okunamazsa FIRLATIR: cagiran "olculemedi" saymali, sessizce gecmemeli.
+    /// </summary>
+    internal async Task<IReadOnlyList<(string Site, string Information)>> ReadManagedBindingsAsync(CancellationToken token) =>
+        (await ReadRecordsAsync(token)).Select(r => (r.Site, r.BindingInformation)).ToArray();
+
     private async Task ApplyAsync(string host, string contactEmail, ManagedCertificate? record, bool allowIssue,
         Func<CancellationToken, Task>? beforeMutation, CancellationToken token)
     {

@@ -84,11 +84,9 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
             token.ThrowIfCancellationRequested();
             await authorize(current, token);
             if (plan.ExpiresUtc <= DateTime.UtcNow || candidate.Summary.NotAfterUtc <= DateTime.UtcNow) throw Changed();
-            var expected = new SslBindingMutation.ExpectedBinding(plan.Site.Id, plan.Site.PhysicalPath,
-                plan.Site.ApplicationPoolName, plan.Binding.Information, plan.Binding.Thumbprint, plan.Binding.StoreName, plan.Binding.Flags, plan.CandidateStore);
-            var result = await Command(SslBindingMutation.Script(plan.Target.SiteName, plan.Binding.HostName,
-                plan.Binding.Port, plan.ExpectedThumbprint, expected), token);
-            if (!result.Success || result.StandardOutput.Trim() != "OK") throw new AppException("ssl.repair.apply_failed", 502, 502);
+            var result = await RunBindingMutationAsync(plan.Target.SiteName, plan.Site, plan.Binding,
+                plan.ExpectedThumbprint, plan.CandidateStore, token);
+            if (!MutationApplied(result)) throw new AppException("ssl.repair.apply_failed", 502, 502);
         }, token);
 
         // Verify the actual local IIS TLS endpoint with SNI, normal chain/name/time validation, and the exact hash.
@@ -132,6 +130,105 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
         return new(bindingVerified, bindingVerified && tlsVerified,
             !bindingVerified ? "ssl.repair.readback_failed" : tlsVerified ? "ssl.repair.verified" : "ssl.repair.tls_failed",
             plan.Target.SiteName, plan.Binding.Information, plan.Binding.Thumbprint, plan.ExpectedThumbprint, plan.CandidateStore);
+    }
+
+    /// <summary>
+    /// Tek bağlama mutasyonu: elle onarım (<see cref="ApplyAsync"/>) ile yenileme sonrası otomatik
+    /// taşıma AYNI betiği ve AYNI beklenen-bağlama korumalarını kullanır. IIS kapısı altında çağrılmalıdır.
+    /// </summary>
+    private Task<CommandResult> RunBindingMutationAsync(string siteName, SiteDto site, BindingSnapshot binding,
+        string thumbprint, string candidateStore, CancellationToken token)
+    {
+        var expected = new SslBindingMutation.ExpectedBinding(site.Id, site.PhysicalPath,
+            site.ApplicationPoolName, binding.Information, binding.Thumbprint, binding.StoreName, binding.Flags, candidateStore);
+        return Command(SslBindingMutation.Script(siteName, binding.HostName, binding.Port, thumbprint, expected), token);
+    }
+    private static bool MutationApplied(CommandResult result) => result.Success && result.StandardOutput.Trim() == "OK";
+
+    internal sealed record RebindApplied(string SiteName, string Information, string OldThumbprint, string NewThumbprint, string Store);
+    internal sealed record RebindResult(bool Measured, IReadOnlyList<RebindApplied> Updated,
+        IReadOnlyList<string> Failures, IReadOnlyList<string> Notes, IReadOnlyList<string> Unmoved);
+
+    /// <summary>
+    /// Yenileme turundan sonra: IIS bağlaması aynı yenileme kaydının ESKİ bir sertifikasında kaldıysa onu
+    /// kaydın güncel sertifikasına taşır. Karar <see cref="SslRenewalRebind"/>'dedir; burada yalnız uygulama
+    /// var. Bir bağlamanın hatası diğerlerini durdurmaz; yetki/iptal ise her şeyi durdurur (yutulmaz).
+    /// </summary>
+    internal async Task<RebindResult> RebindAfterRenewalAsync(IReadOnlyList<SslRenewalRebind.RenewalHistory> renewals,
+        Func<CancellationToken, Task>? beforeMutation, CancellationToken token,
+        Func<BindingSnapshot, bool>? ownedByAnotherManager = null, Action<string>? log = null)
+    {
+        var unmoved = new List<string>();
+        var updated = new List<RebindApplied>();
+        var failures = new List<string>();
+        var notes = new List<string>();
+        SslRenewalRebind.PlanResult plan;
+        try
+        {
+            var inventory = await ReadInventoryAsync(token);
+            // Zincir/iptal sorgusu IIS kapısının DIŞINDA; kapı altında anlık görüntü yeniden doğrulanır.
+            plan = SslRenewalRebind.Plan(renewals, inventory, CertificateReader, ownedByAnotherManager);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            failures.Add("Baglama yeniden baglama olculemedi: " + (error is AppException app ? app.MessageKey : error.GetType().Name));
+            return new(false, updated, failures, notes, unmoved);
+        }
+        foreach (var skip in plan.Skipped)
+        {
+            // Kendi eski sertifikamizda KALAN baglama basari degildir: host + neden hata olarak raporlanir.
+            if (SslRenewalRebind.IsBenignSkip(skip.Reason))
+                notes.Add($"Baglama atlandi (dokunulmadi): {skip.Binding.SiteName} {skip.Binding.Information} [{skip.Reason}]");
+            else
+                unmoved.Add($"Baglama eski sertifikada kaldi, tasinmadi: {skip.Binding.SiteName} {skip.Binding.HostName} [{skip.Reason}]");
+        }
+
+        var rejected = false;
+        async Task Approve(CancellationToken ct)
+        {
+            if (beforeMutation is null) return;
+            try { await beforeMutation(ct); }
+            catch { rejected = true; throw; }
+        }
+        foreach (var item in plan.Updates)
+        {
+            token.ThrowIfCancellationRequested();
+            var label = $"{item.Binding.SiteName} {item.Binding.Information}";
+            try
+            {
+                using var target = await SiteMutationGuard.CaptureAsync(sites, gates, item.Binding.SiteName, token);
+                await target.RunAsync(async current =>
+                {
+                    await Approve(token);
+                    var inventory = await ReadInventoryAsync(token);
+                    var exact = inventory.Where(b => Same(b.SiteName, item.Binding.SiteName) && Same(b.Information, item.Binding.Information)).ToArray();
+                    if (exact.Length != 1 || !SameSnapshot(exact[0], item.Binding) || BlockReason(exact[0], inventory, item.Candidate, item.Current).Length != 0
+                        || item.Candidate.Summary.NotAfterUtc <= DateTime.UtcNow) throw Changed();
+                    token.ThrowIfCancellationRequested();
+                    await Approve(token);
+                    var result = await RunBindingMutationAsync(item.Binding.SiteName, current, item.Binding, item.NewThumbprint, item.CandidateStore, token);
+                    if (!MutationApplied(result))
+                    {
+                        var detail = (result.StandardError ?? "").Trim();
+                        throw new AppException("ssl.repair.apply_failed", 502, 502, detail.Length > 200 ? detail[..200] : detail);
+                    }
+                    var after = await ReadInventoryAsync(token);
+                    var readback = after.Where(b => Same(b.SiteName, item.Binding.SiteName) && Same(b.Information, item.Binding.Information)).ToArray();
+                    if (readback.Length != 1 || !Same(readback[0].Thumbprint, item.NewThumbprint) || readback[0].Flags != item.Binding.Flags
+                        || !Same(readback[0].StoreName, item.CandidateStore))
+                        throw new AppException("ssl.repair.readback_failed", 502, 502);
+                }, token);
+                updated.Add(new(item.Binding.SiteName, item.Binding.Information, item.Binding.Thumbprint, item.NewThumbprint, item.CandidateStore));
+                // Tur ortada kesilse (yetki/iptal) bile o ana kadar tasinanlar gunlukte kalir.
+                log?.Invoke($"Baglama yeni sertifikaya tasindi: {item.Binding.SiteName} {item.Binding.Information} {item.Binding.Thumbprint.ToLowerInvariant()} -> {item.NewThumbprint.ToLowerInvariant()} ({item.CandidateStore})");
+            }
+            catch (Exception error) when (!rejected && error is not OperationCanceledException)
+            {
+                var detail = error is AppException app ? app.MessageKey + (string.IsNullOrWhiteSpace(app.Details) ? "" : " (" + app.Details + ")") : error.GetType().Name;
+                failures.Add($"Baglama yeni sertifikaya tasinamadi: {label} {item.Binding.Thumbprint.ToLowerInvariant()} -> {item.NewThumbprint.ToLowerInvariant()}: {detail}");
+            }
+        }
+        return new(true, updated, failures, notes, unmoved);
     }
 
     internal sealed record ProtectedPlan(string Actor, DateTime ExpiresUtc, SslRepairTarget Target,
@@ -217,7 +314,13 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
             $ip=$matches[1]; $port=[int]$matches[2]; $hostName=$matches[3]
             $hash=$b.certificateHash
             if($hash -is [byte[]]){$hash=[BitConverter]::ToString($hash).Replace('-','')}
-            if($hash -isnot [string] -or $hash -notmatch '^[0-9a-fA-F]{40}$' -or $null -eq $b.sslFlags){throw 'Unreadable binding'}
+            # Ozeti BOS baglama (sertifikasiz ya da CCS) "sertifika yok"tur; digerlerinin onarimini engellemez.
+            # Hedef baglamanin kendisi icin BlockReason (no_rollback) yine durdurur. Bozuk (bos olmayan) ozet ya da
+            # okunamayan bayrak HALA envanteri durdurur.
+            if($null -eq $hash){$hash=''}
+            if($hash -isnot [string]){throw 'Unreadable binding'}
+            $hash=$hash.Trim()
+            if(($hash -ne '' -and $hash -notmatch '^[0-9a-fA-F]{40}$') -or $null -eq $b.sslFlags){throw 'Unreadable binding'}
             [pscustomobject]@{siteName=[string]$s.Name; hostName=$hostName; information=[string]$b.bindingInformation; ip=$ip;
               port=$port; thumbprint=$hash; storeName=[string]$b.certificateStoreName; flags=[int]$b.sslFlags}
           }
