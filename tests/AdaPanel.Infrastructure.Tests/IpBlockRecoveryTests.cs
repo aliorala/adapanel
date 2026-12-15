@@ -60,6 +60,40 @@ public sealed class IpBlockRecoveryTests : IDisposable
         Assert.Equal("{bozuk", File.ReadAllText(yol));
     }
 
+    [Fact]
+    public void Bayrak_yalniz_IP_engellerinin_hepsi_kalktiysa_silinir()
+    {
+        var F = typeof(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport);
+        Assert.True(IpBlockRecovery.ShouldDeleteFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Bos));
+        Assert.True(IpBlockRecovery.ShouldDeleteFlag(new AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport(true, ["a"], [])));
+        // Silinemeyen kural kaldi: bayrak KALIR, sonraki acilista yeniden denenir.
+        Assert.False(IpBlockRecovery.ShouldDeleteFlag(new AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport(true, ["a"], ["b"])));
+        // Olculemedi: "temiz" denemez.
+        Assert.False(IpBlockRecovery.ShouldDeleteFlag(AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi));
+        Assert.NotNull(F);
+    }
+
+    [Fact]
+    public void Yalniz_IP_engelleri_isareti_okunur_ve_bos_ya_da_eksik_bayrak_isaret_sayilmaz()
+    {
+        var yol = Path.Combine(kok, "recover-access.flag");
+        File.WriteAllText(yol, IpBlockRecovery.IpBlocksOnlyMarker);
+        Assert.True(IpBlockRecovery.IsIpBlocksOnlyFlag(yol));
+        File.WriteAllText(yol, "");
+        Assert.False(IpBlockRecovery.IsIpBlocksOnlyFlag(yol));
+        Assert.False(IpBlockRecovery.IsIpBlocksOnlyFlag(Path.Combine(kok, "yok.flag")));
+    }
+
+    [Fact]
+    public void Alt_kullanici_parola_sayaci_kayit_BASARIYLA_bittikten_sonra_temizlenir()
+    {
+        var kaynak = File.ReadAllText(ScriptTestHost.ScriptPath("src", "AdaPanel.Infrastructure", "Services", "UserManagementService.cs"));
+        var govdeBasi = kaynak.IndexOf("\"users.sub_updated\"", StringComparison.Ordinal);
+        var commit = kaynak.IndexOf("CommitAsync", govdeBasi, StringComparison.Ordinal);
+        var reset = kaynak.IndexOf("AccountAttemptThrottle.Reset", govdeBasi, StringComparison.Ordinal);
+        Assert.True(govdeBasi > 0 && commit > 0 && reset > commit, "Sayac, kayit tamamlanmadan temizlenmemeli.");
+    }
+
     private sealed class SahteYazici : IIpBlockRuleWriter
     {
         public HashSet<string> Basarisiz { get; } = new(StringComparer.Ordinal);

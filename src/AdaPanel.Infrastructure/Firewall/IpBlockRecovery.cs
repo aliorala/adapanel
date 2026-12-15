@@ -22,6 +22,25 @@ namespace AdaPanel.Infrastructure.Firewall;
 /// </remarks>
 public static class IpBlockRecovery
 {
+    /// <summary>
+    /// Kurtarma bayrağının, YALNIZ IP engelleri kalmışken yeniden yazıldığı içerik. Sonraki açılış kilit/izin listesi
+    /// temizliğini TEKRARLAMAZ (yönetici arada yeni bir izin listesi kurmuş olabilir); yalnız kalan IP engellerini yeniden dener.
+    /// </summary>
+    public const string IpBlocksOnlyMarker = "ip-blocks-only";
+
+    /// <summary>
+    /// Bayrak silinmeli mi: IP engellerinin HEPSİ kalktıysa evet. Kaldırılamayan kural ya da ölçülemeyen durumda
+    /// bayrak KALIR ve sonraki açılışta yeniden denenir (kaldırma idempotent, yeniden denemek güvenli).
+    /// </summary>
+    public static bool ShouldDeleteFlag(FirewallBlockCleanupReport report) => report.Temiz;
+
+    /// <summary>Bayrağın içeriği "yalnız IP engelleri" işaretini taşıyor mu.</summary>
+    public static bool IsIpBlocksOnlyFlag(string flagPath)
+    {
+        try { return File.ReadAllText(flagPath).Trim() == IpBlocksOnlyMarker; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public static async Task<FirewallBlockCleanupReport> ClearAsync(
         string stateFilePath,
         IIpBlockRuleWriter ruleWriter,

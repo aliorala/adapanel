@@ -1235,15 +1235,14 @@ public sealed class UserManagementService(
             throw new InvalidOperationException("users.duplicate_email");
         }
 
+        var passwordChanged = false;
         if (!string.IsNullOrWhiteSpace(request.Password))
         {
             // Aynı kural, aynı kaynak (PasswordPolicy) — sayının kopyası burada duruyordu.
             PasswordPolicy.Ensure(request.Password);
 
             user.PasswordHash = passwordHasher.HashPassword(user, request.Password);
-            // Parola sıfırlandı: bu hesabın deneme sayacı da temizlenir (madde 53). Kayıt aşağıda yapılır;
-            // sayaç yalnız bellekte olduğundan erken temizlemek güvenlik açmaz, parola zaten değişti.
-            AccountAttemptThrottle.Reset(user.Id);
+            passwordChanged = true;
 
             // Parolayi BASKASI degistirdi: alt kullanicinin urettigi API anahtarlari da dusurulur.
             // Aksi halde erisimi kesilen kisi anahtariyla MCP uzerinden calismaya devam edebilirdi.
@@ -1272,6 +1271,10 @@ public sealed class UserManagementService(
                 await atomic.CommitAsync(cancellationToken);
             }
         }
+
+        // Parola değişikliği KAYDEDİLDİKTEN sonra bu hesabın deneme sayacı temizlenir (madde 53): kayıt başarısızsa parola
+        // değişmemiştir ve sayaç korunur.
+        if (passwordChanged) AccountAttemptThrottle.Reset(user.Id);
 
         return await MapSubUserAsync(user, cancellationToken);
     }
