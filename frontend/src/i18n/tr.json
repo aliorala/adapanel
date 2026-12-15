@@ -1562,6 +1562,7 @@
   "panel.mail.diag.label.mx": "MX kaydı (gelen posta yönlendirmesi)",
   "panel.mail.diag.label.a": "A kaydı (mail sunucu adresi)",
   "panel.mail.diag.label.spf": "SPF (gönderen doğrulama)",
+  "panel.mail.diag.label.spf_relay": "SPF — röle açık: giden posta röle sağlayıcısının IP'sinden çıkar, SPF'ye sağlayıcıyı ekleyin",
   "panel.mail.diag.label.dkim": "DKIM (imza)",
   "panel.mail.diag.label.dmarc": "DMARC (politika)",
   "panel.mail.diag.label.ptr": "PTR / rDNS (ters DNS, sağlayıcıda)",

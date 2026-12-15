@@ -2791,7 +2791,17 @@ public sealed partial class MailService(
     private static string BuildSpfValue(string serverAddress) => SpfPolicy.Build(serverAddress);
 
     public async Task<MailDiagnosticsDto> GetDiagnosticsAsync(string domain, CancellationToken cancellationToken = default)
-        => await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+    {
+        var result = await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+        MailRelayDto? relay = null;
+        var unreadable = false;
+        try { relay = await GetRelayAsync(cancellationToken); }
+        catch (Exception exception) when (exception is not OperationCanceledException) { unreadable = true; }
+
+        var relayCheck = MailDiagnosticsRunner.BuildRelaySpfCheck(relay, unreadable, result);
+        if (relayCheck is not null) result.Checks = result.Checks.Append(relayCheck).ToArray();
+        return result;
+    }
 
     public Task<MailCertificateDto> GetCertificateStatusAsync(CancellationToken cancellationToken = default) =>
         GetCertificateStatusCoreAsync(null, cancellationToken);

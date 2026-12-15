@@ -687,7 +687,17 @@ public sealed partial class MailEnableMailService(
     // --- DNS / sertifika / spam: MailEnable kendi yönetir; panelde temel/uyumlu yanıt döner ---
 
     public async Task<MailDiagnosticsDto> GetDiagnosticsAsync(string domain, CancellationToken cancellationToken = default)
-        => await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+    {
+        var result = await MailDiagnosticsRunner.RunAsync(await GetDnsRecordsAsync(domain, cancellationToken), cancellationToken);
+        MailRelayDto? relay = null;
+        var unreadable = false;
+        try { relay = await GetRelayAsync(cancellationToken); }
+        catch (Exception exception) when (exception is not OperationCanceledException) { unreadable = true; }
+
+        var relayCheck = MailDiagnosticsRunner.BuildRelaySpfCheck(relay, unreadable, result);
+        if (relayCheck is not null) result.Checks = result.Checks.Append(relayCheck).ToArray();
+        return result;
+    }
 
     public Task<MailDnsDto> GetDnsRecordsAsync(string domain, CancellationToken cancellationToken = default)
     {

@@ -1562,6 +1562,7 @@
   "panel.mail.diag.label.mx": "MX record (incoming mail routing)",
   "panel.mail.diag.label.a": "A record (mail server address)",
   "panel.mail.diag.label.spf": "SPF (sender authentication)",
+  "panel.mail.diag.label.spf_relay": "SPF — relay is on: outgoing mail leaves from the relay provider's IP, add the provider to SPF",
   "panel.mail.diag.label.dkim": "DKIM (signature)",
   "panel.mail.diag.label.dmarc": "DMARC (policy)",
   "panel.mail.diag.label.ptr": "PTR / rDNS (reverse DNS, at provider)",
