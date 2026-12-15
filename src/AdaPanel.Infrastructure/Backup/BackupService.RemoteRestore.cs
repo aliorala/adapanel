@@ -217,6 +217,17 @@ public sealed partial class BackupService
         if (!Uri.TryCreate(remote.RemoteUrl, UriKind.Absolute, out _) && record.TargetType is "ftp" or "webdav" or "http" or "azure" or "s3")
             throw new AppException("backup.remote_download_target_changed", 409, 409, $"record_host={uri.Host}");
 
+        // FTP ŞEMA/PORT: şimdiki ayarın şeması ve portu kullanılır. Kayıt ftp:// ama ayar ftps:// ise parola
+        // ŞİFRESİZ gitmez; ayar ftp:// ama kayıt ftps:// ise (TLS'ten düşüş) ya da port farklıysa hedef değişmiş sayılır.
+        if (record.TargetType == "ftp" && Uri.TryCreate(remote.RemoteUrl, UriKind.Absolute, out var guncel) && BackupFtpScheme.Is(guncel))
+        {
+            if (BackupFtpScheme.Port(guncel) != BackupFtpScheme.Port(uri)
+                || (BackupFtpScheme.IsSecure(uri) && !BackupFtpScheme.IsSecure(guncel)))
+                throw new AppException("backup.remote_download_target_changed", 409, 409,
+                    $"record={uri.Scheme}:{BackupFtpScheme.Port(uri)}; current={guncel.Scheme}:{BackupFtpScheme.Port(guncel)}");
+            uri = new UriBuilder(uri) { Scheme = guncel.Scheme, Port = guncel.IsDefaultPort ? -1 : guncel.Port }.Uri;
+        }
+
         logger?.LogInformation("Yedek uzak kopyadan indiriliyor: {Name} ({Target}, {Size} bayt)", record.Name, record.TargetType, record.Size);
         try
         {

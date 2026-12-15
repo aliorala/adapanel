@@ -444,6 +444,21 @@ public sealed class MailPerSiteBackupTests
         Assert.Contains("mail=not_restored", uyari.Detail, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Same_mail_failure_reason_is_notified_once_per_day_not_per_site()
+    {
+        using var alan = new PostaAlani();
+        var bildirim = new SahteBildirim();
+        var servis = alan.ServisKur(SahteArsivleyici.OnKontrolDusuyor("JMAP adresi ulasilamiyor: SSL baglantisi kurulamadi"), bildirim: bildirim);
+
+        await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+        await servis.BackupSiteAsync(alan.SiteIstegi("www." + Site), alan.Iptal);
+        await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+
+        Assert.Single(bildirim.Epostalar);
+        Assert.Single(bildirim.Webhooklar);
+    }
+
     private sealed class SahteBildirim : INotificationService
     {
         public List<string> Epostalar { get; } = [];

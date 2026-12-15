@@ -202,6 +202,39 @@ public sealed class BackupDeepVerificationTests
     }
 
     [Fact]
+    public async Task Locked_file_is_unverifiable_not_corrupt_or_unencrypted()
+    {
+        using var alan = new BulutAlani();
+        var kayit = await SifreliKayit(alan, "kilitli");
+        kayit.ContentHash = string.Empty;
+        await alan.KayitlariYazAsync(kayit);
+        using var kilit = new FileStream(kayit.Path, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var sonuc = await alan.ServisKur(new SahteBulut()).VerifyBackupsAsync(alan.Iptal);
+
+        Assert.Equal(0, sonuc.Unsound);
+        Assert.Equal(1, sonuc.Unverifiable);
+    }
+
+    [Fact]
+    public void Secure_temp_directory_is_protected_and_stale_ones_are_swept()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var klasor = AdaPanel.Infrastructure.Support.SecureTempFile.CreateDirectory("ada-mail");
+        try
+        {
+            var guvenlik = new DirectoryInfo(klasor).GetAccessControl();
+            Assert.True(guvenlik.AreAccessRulesProtected);
+            Assert.DoesNotContain(guvenlik.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+                .Cast<System.Security.AccessControl.FileSystemAccessRule>(), rule => rule.IdentityReference.Value.EndsWith("-568", StringComparison.Ordinal));
+            Directory.SetLastWriteTimeUtc(klasor, DateTime.UtcNow.AddHours(-2));
+            Assert.True(AdaPanel.Infrastructure.Support.SecureTempFile.SweepStale(Path.GetTempPath(), TimeSpan.FromMinutes(10)) >= 1);
+            Assert.False(Directory.Exists(klasor));
+        }
+        finally { if (Directory.Exists(klasor)) Directory.Delete(klasor, true); }
+    }
+
+    [Fact]
     public async Task Decrypted_verification_copy_is_not_readable_by_iis_users_and_is_removed()
     {
         if (!OperatingSystem.IsWindows()) return;

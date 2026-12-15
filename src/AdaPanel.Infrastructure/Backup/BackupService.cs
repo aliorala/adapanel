@@ -1402,7 +1402,7 @@ public sealed partial class BackupService(
                         includedParts.Add("mail-inventory");
                         includedComponents.Add(new() { Kind = "mail-inventory", Source = mailDomain });
                     }
-                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
                     {
                         postaUyarilari.Add(new BackupRestoreWarningDto
                         {
@@ -1508,7 +1508,7 @@ public sealed partial class BackupService(
         {
             workspace = await mailService.GetWorkspaceAsync(null, cancellationToken);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             warnings.Add(new BackupRestoreWarningDto
             {
@@ -1602,8 +1602,45 @@ public sealed partial class BackupService(
         string siteName, BackupRecordDto record, IReadOnlyCollection<BackupRestoreWarningDto> warnings, CancellationToken cancellationToken)
     {
         if (notificationService is null || warnings.Count == 0) return;
+        // AYNI SEBEP İÇİN GÜNDE TEK BİLDİRİM: her gece her site için aynı SSL hatasını yeniden postalamak yerine, sebep
+        // (site/alan adı çıkarılmış hâliyle) bugün bildirildiyse atlanır; etkilenen siteler kayıtta toplanır ve metne yazılır.
+        var sebep = string.Join("|", warnings.Select(warning => warning.MessageKey + ":"
+            + (warning.Detail ?? string.Empty).Replace(warning.Target ?? string.Empty, "*").Replace(siteName, "*")).OrderBy(x => x, StringComparer.Ordinal));
+        var anahtar = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sebep)), 0, 8);
+        var bugun = DateTime.UtcNow.ToString("yyyy-MM-dd");
+        var gonder = false;
+        var etkilenenler = siteName;
+        try
+        {
+            await fileStore.UpdateAsync("config/backup-mail-notices.json", new Dictionary<string, string>(), kayitlar =>
+            {
+                foreach (var eski in kayitlar.Where(item => !item.Value.StartsWith(bugun, StringComparison.Ordinal)).Select(item => item.Key).ToArray())
+                    kayitlar.Remove(eski);
+                if (kayitlar.TryGetValue(anahtar, out var onceki))
+                {
+                    var siteler = onceki[(bugun.Length + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries).ToList();
+                    if (!siteler.Contains(siteName)) siteler.Add(siteName);
+                    kayitlar[anahtar] = bugun + "|" + string.Join(",", siteler);
+                    etkilenenler = string.Join(", ", siteler);
+                }
+                else
+                {
+                    kayitlar[anahtar] = bugun + "|" + siteName;
+                    gonder = true;
+                }
+
+                return kayitlar;
+            }, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning(exception, "Posta bildirimi kaydi yazilamadi; bildirim yine gonderilecek.");
+            gonder = true;
+        }
+
+        if (!gonder) return;
         var subject = $"AdaPanel: {siteName} yedeği uyarılarla tamamlandı (posta)";
-        var body = $"Yedek: {record.Name}\r\nDurum: {record.Status}\r\n" + string.Join("\r\n",
+        var body = $"Yedek: {record.Name}\r\nDurum: {record.Status}\r\nBu sebep bugün için tek özetle bildirilir; diğer etkilenen siteler kayıtlarındaki uyarıda görünür. Etkilenen: {etkilenenler}\r\n" + string.Join("\r\n",
             warnings.Select(warning => $"- {warning.MessageKey} [{warning.Target}] {warning.Detail}"));
         try
         {
@@ -1613,7 +1650,7 @@ public sealed partial class BackupService(
             if (!string.IsNullOrWhiteSpace(settings.WebhookUrl))
                 await notificationService.SendWebhookAsync("adapanel.backup.warning", body, cancellationToken);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             logger?.LogWarning(exception, "Yedek uyarısı bildirimi gönderilemedi: {Site}", siteName);
         }
@@ -1681,7 +1718,7 @@ public sealed partial class BackupService(
         // (mailArchiver yoksa yukarıdaki dönüş Failed=true: kullanıcı posta istedi, iletiler alınamadı.)
         // Hesap arşivleri önce geçici bir klasöre yazılır: vandelay dosyaya yazan bir araçtır,
         // doğrudan zip akışına yazamaz.
-        var temp = Path.Combine(Path.GetTempPath(), "ada-mail-" + Guid.NewGuid().ToString("N"));
+        var temp = SecureTempFile.CreateDirectory("ada-mail");
         try
         {
             var sonuc = await mailArchiver.ArchiveDomainAsync(mailDomain, temp, cancellationToken);
@@ -3660,6 +3697,9 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         var previousSqlFailures = (record.Warnings ?? []).Where(warning => warning is not null &&
             (warning.MessageKey == "database.restore_failed" ||
              warning.Detail?.StartsWith("database.restore_failed:", StringComparison.Ordinal) == true)).ToArray();
+        // Yedek alınırken geçici okunamayan siteler (yedeğin kendi uyarısı): geri yüklemede adıyla söylenir.
+        var yedekZamaniSiteUyarilari = (record.Warnings ?? []).Where(warning => warning is not null
+            && warning.MessageKey == "backup.site_unavailable").ToArray();
         // Önceki bir geri yüklemeden kalan uyarılar bu çalışmanın sonucu sanılmasın.
         record.Warnings = [];
         record.PreservedPath = string.Empty;
@@ -3712,7 +3752,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         if (string.Equals(record.Type, "subscription", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(record.Format, "zip", StringComparison.OrdinalIgnoreCase))
         {
-            var durum = new RestoreProgress();
+            var durum = new RestoreProgress { BackupTimeSiteWarnings = yedekZamaniSiteUyarilari };
             try
             {
                 await RestoreSubscriptionChainAsync(
@@ -3749,7 +3789,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             string.Equals(record.Format, "zip", StringComparison.OrdinalIgnoreCase) &&
             IsCombinedSiteArchive(contentPath))
         {
-            var durum = new RestoreProgress();
+            var durum = new RestoreProgress { BackupTimeSiteWarnings = yedekZamaniSiteUyarilari };
             try
             {
                 await RestoreSiteChainAsync(
@@ -6658,6 +6698,9 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
         public List<string> Preserved { get; } = [];
 
+        /// <summary>Yedek alınırken geçici okunamayan sitelerin uyarıları (yedek kaydından).</summary>
+        public IReadOnlyCollection<BackupRestoreWarningDto> BackupTimeSiteWarnings { get; init; } = [];
+
         /// <summary>Yana alınan canlı kökler: (canlı kök, yana alma klasörü). Hata anında geri konur.</summary>
         public List<(string Root, string Sideline)> Sidelines { get; } = [];
 
@@ -6859,8 +6902,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 continue;
             }
 
-            var temp = Path.Combine(Path.GetTempPath(), "ada-mailrestore-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(temp);
+            var temp = SecureTempFile.CreateDirectory("ada-mailrestore");
             try
             {
                 foreach (var entry in girdiler)
@@ -6944,6 +6986,19 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         // Eski (hatalı geri yükleme mantığıyla beklenen) zincirlerde dosyası hiçbir halkada bulunmayan site
         // geri yüklemeden ÖNCE adıyla söylenir; başarı denmez.
         AddIncompleteSiteWarnings(chain, chainContents, targetArchivePath, siteKokleri.Keys, warnings);
+
+        // Yedek alınırken GEÇİCİ okunamayan site bu halkanın listesinde YOKTUR: "silinmiş" sayılıp sessizce
+        // atlanmaz; yedeğin kendi uyarısı geri yüklemede de adıyla söylenir (önceki halkalarda olsa bile bu halkadan gelmez).
+        foreach (var yedekUyarisi in durum.BackupTimeSiteWarnings.Where(item => item.MessageKey == "backup.site_unavailable"
+                     && !string.IsNullOrWhiteSpace(item.Target) && !siteKokleri.ContainsKey(item.Target)))
+        {
+            warnings.Add(new BackupRestoreWarningDto
+            {
+                MessageKey = "backup.site_unavailable",
+                Target = yedekUyarisi.Target,
+                Detail = "restore=not_restored; unavailable_at_backup=true"
+            });
+        }
 
         for (var i = 0; i < chain.Links.Length; i++)
         {
@@ -7839,10 +7894,23 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
             // SQL Server exports are binary .bak files. Keep the extension and stream
             // bytes unchanged, just as direct database restore does.
-            var tempDump = Path.Combine(Path.GetTempPath(), $"adabk-restore-{Guid.NewGuid():N}{extension}");
+            var tempDump = SecureTempFile.BuildPath("adabk-restore", extension);
             try
             {
-                entry.ExtractToFile(tempDump, overwrite: true);
+                // ÇÖZÜLMÜŞ veritabanı dökümü: DACL dosya açılırken kurulur (bkz. SecureTempFile).
+                // İSTİSNA: SQL Server .bak dosyasını SQL SERVİS hesabı okur; panelin kendi hesabına kapalı DACL onu
+                // kıracağından .bak eski yolda kalır (BAKİYE: SQL Server hesabına özel okuma izni ayrıca tasarlanmalı).
+                if (extension.Equals(".bak", StringComparison.OrdinalIgnoreCase))
+                {
+                    entry.ExtractToFile(tempDump, overwrite: true);
+                }
+                else
+                {
+                    await using var hedefAkis = SecureTempFile.Create(tempDump);
+                    await using var kaynakAkis = entry.Open();
+                    await kaynakAkis.CopyToAsync(hedefAkis, cancellationToken);
+                }
+
                 await databaseService.ImportDumpAsync(new AdaPanel.Core.Dtos.Databases.DatabaseDumpRequest
                 {
                     Engine = split[0],

@@ -184,6 +184,23 @@ public sealed class BackupChainRestoreSafetyTests
         Assert.Contains(kayit.Warnings, w => w.MessageKey == "backup.restore_rolled_back");
     }
 
+    [Fact]
+    public async Task Site_that_was_temporarily_unreadable_at_backup_time_is_named_not_treated_as_deleted()
+    {
+        using var alan = new Alan();
+        alan.SiteKoku("a.test");
+        var h0 = alan.Zip("h0", new Dictionary<string, string>
+        { ["sites/a.test/config/site.json"] = SiteJson("a.test"), ["sites/a.test/files/a0.txt"] = "A0" });
+        var kayit = Halka("h0", h0, 0);
+        kayit.Warnings.Add(new BackupRestoreWarningDto { MessageKey = "backup.site_unavailable", Target = "x.test" });
+        var servis = alan.Servis(kayit);
+
+        var sonuc = await servis.RestoreAsync(new RestoreBackupRequest { BackupId = "h0" });
+
+        var uyari = Assert.Single(sonuc.Warnings, w => w.MessageKey == "backup.site_unavailable" && w.Detail.Contains("restore=not_restored"));
+        Assert.Equal("x.test", uyari.Target);
+    }
+
     private sealed class KokluSiteServisi(Dictionary<string, string> kokler) : IIisSiteService
     {
         public Task<SiteDto> GetSiteAsync(string siteName, CancellationToken cancellationToken = default) =>

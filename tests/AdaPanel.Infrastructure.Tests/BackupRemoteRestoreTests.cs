@@ -174,4 +174,36 @@ public sealed class BackupRemoteRestoreTests
         Assert.StartsWith("Basic ", get.Authorization, StringComparison.Ordinal);
         Assert.Equal("MUSTERI ICERIGI", await File.ReadAllTextAsync(Path.Combine(alan.SiteKoku, "index.php"), alan.Iptal));
     }
+
+    [Fact]
+    public async Task Old_ftp_record_with_current_ftps_setting_downloads_over_ftps_never_plain()
+    {
+        using var alan = new BulutAlani();
+        await alan.UzakHedefiYazAsync("ftp", "ftps://ftp.example.test/backups", "kullanici", SahteKoruyucu.Onek + "ftp-parolasi");
+        var ftp = new SahteFtp();
+        var (servis, kayit, bayt) = await UzakliKayitAsync(alan, ftp, uzakAdres: "ftp://ftp.example.test/backups/2026-12-15/sites/shop/yedek.zip");
+        ftp.IndirmeIcerigi = _ => bayt;
+
+        var sonuc = await servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal);
+
+        Assert.Equal("restored", sonuc.Status);
+        Assert.All(ftp.Komutlar.Where(komut => komut.StartsWith("RETR", StringComparison.Ordinal)),
+            komut => Assert.StartsWith("RETR ftps://", komut, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("ftp://ftp.example.test:2121/backups", "ftp://ftp.example.test/backups/2026-12-15/y.zip")]   // port farklı
+    [InlineData("ftp://ftp.example.test/backups", "ftps://ftp.example.test/backups/2026-12-15/y.zip")]       // TLS'ten düşüş
+    public async Task Different_port_or_tls_downgrade_counts_as_a_changed_target(string simdikiAyar, string kayitAdresi)
+    {
+        using var alan = new BulutAlani();
+        await alan.UzakHedefiYazAsync("ftp", simdikiAyar, "kullanici", SahteKoruyucu.Onek + "p");
+        var ftp = new SahteFtp { IndirmeIcerigi = _ => [1, 2, 3] };
+        var (servis, kayit, _) = await UzakliKayitAsync(alan, ftp, uzakAdres: kayitAdresi);
+
+        var hata = await Assert.ThrowsAsync<AppException>(() => servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal));
+
+        Assert.Equal("backup.remote_download_target_changed", hata.MessageKey);
+        Assert.DoesNotContain(ftp.Komutlar, komut => komut.StartsWith("RETR", StringComparison.Ordinal));
+    }
 }

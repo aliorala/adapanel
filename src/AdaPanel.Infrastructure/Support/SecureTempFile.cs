@@ -58,7 +58,11 @@ public static class SecureTempFile
     }
 
     private static readonly System.Text.RegularExpressions.Regex OwnedName = new(
-        @"^(adabk-open|adabk-verify|adabk-remote|adabk-selected)-[0-9a-f]{32}\.[A-Za-z0-9]{1,8}$",
+        @"^(adabk-open|adabk-verify|adabk-remote|adabk-selected|adabk-restore)-[0-9a-f]{32}\.[A-Za-z0-9]{1,8}$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex OwnedDirectory = new(
+        @"^(ada-mail|ada-mailrestore)-[0-9a-f]{32}$",
         System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -70,6 +74,20 @@ public static class SecureTempFile
     {
         var removed = 0;
         if (!Directory.Exists(directory)) return 0;
+        foreach (var folder in Directory.EnumerateDirectories(directory, "ada-mail*"))
+        {
+            try
+            {
+                if (!OwnedDirectory.IsMatch(Path.GetFileName(folder))) continue;
+                if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(folder) < olderThan) continue;
+                Directory.Delete(folder, recursive: true);
+                removed++;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
         foreach (var file in Directory.EnumerateFiles(directory, "adabk-*"))
         {
             try
@@ -149,6 +167,34 @@ public static class SecureTempFile
     /// panelin çalıştığı hesap kalır. <see cref="Bootstrap.DataRootHardeningService"/> ile AYNI
     /// disiplin; saf fonksiyondur (diske dokunmaz) → yükseltilmiş yetki olmadan sınanabilir.
     /// </summary>
+    /// <summary>
+    /// Kiracıya KAPALI geçici KLASÖR (içine dış araçların — vandelay gibi — yazdığı dosyalar için): DACL klasör
+    /// AÇILIRKEN kurulur, miras kapalı, alt dosyalara aktarılır. Klasör varsa hata verir.
+    /// </summary>
+    public static string CreateDirectory(string prefix)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"{prefix}-{Guid.NewGuid():N}");
+        if (OperatingSystem.IsWindows())
+        {
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (var owner in ResolveOwnerSids())
+            {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    owner, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+            }
+
+            new DirectoryInfo(path).Create(security);
+        }
+        else
+        {
+            Directory.CreateDirectory(path);
+        }
+
+        return path;
+    }
+
     [SupportedOSPlatform("windows")]
     internal static FileSecurity BuildSecurity()
     {

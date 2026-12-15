@@ -79,6 +79,16 @@ internal static class BackupDeepVerifier
         {
             var current = path;
 
+            // KİLİTLİ/OKUNAMAYAN dosya "şifresiz" ya da "bozuk" DEĞİLDİR: başlık okunamadan hüküm verilmez.
+            try
+            {
+                using var okunabilir = new FileStream(current, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new Result(Verdict.Unverifiable, $"content_hash=missing; read=failed; reason={exception.GetType().Name}");
+            }
+
             // Kayıt "şifreli/sıkıştırılmış" diyor ama dosyada başlık YOKSA bu SAĞLAM değildir: başlık
             // bozulmuş/kesilmiş ya da dosya başka bir şeyle değişmiş olabilir. Şifreyi yalnız başlıktan
             // tanımak, bozuk şifreli dosyayı düz dosya sanıp "sağlam" demek olurdu.
