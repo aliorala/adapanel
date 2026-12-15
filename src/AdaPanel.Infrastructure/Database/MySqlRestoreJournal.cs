@@ -57,35 +57,48 @@ internal sealed class MySqlRestoreJournal(JsonFileStore store)
     internal sealed record LockView(
         string Key, string Engine, string DatabaseName, DateTime StartedAtUtc, string Reason, string Detail, DateTime? FailedAtUtc);
 
-    internal async Task EnsureCanStartAsync(string engine, string database, CancellationToken ct)
+    internal Task EnsureCanStartAsync(string engine, string database, CancellationToken ct) =>
+        EnsureCanStartAsync(engine, [database], ct);
+
+    internal async Task EnsureCanStartAsync(string engine, IReadOnlyCollection<string> databases, CancellationToken ct)
     {
         var attempts = await store.ReadAsync(StatePath, Array.Empty<Attempt>(), ct);
-        ThrowIfUncertain(attempts, engine, database);
+        foreach (var database in databases) ThrowIfUncertain(attempts, engine, database);
     }
 
-    internal async Task<string> BeginAsync(string engine, string database, CancellationToken ct)
+    internal async Task<string> BeginAsync(string engine, string database, CancellationToken ct) =>
+        (await BeginManyAsync(engine, [database], ct))[0];
+
+    /// <summary>One durable intent per database the import may write to, published together or not at all.</summary>
+    internal async Task<string[]> BeginManyAsync(string engine, IReadOnlyCollection<string> databases, CancellationToken ct)
     {
-        var attempt = new Attempt
+        var started = DateTime.UtcNow;
+        var created = databases.Select(database => new Attempt
         {
             Id = Guid.NewGuid().ToString("N"), Engine = engine, DatabaseName = database,
-            StartedAtUtc = DateTime.UtcNow, Reason = ReasonRunning
-        };
+            StartedAtUtc = started, Reason = ReasonRunning
+        }).ToArray();
         await store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts =>
         {
-            ThrowIfUncertain(attempts, engine, database);
-            return [.. attempts, attempt];
+            foreach (var database in databases) ThrowIfUncertain(attempts, engine, database);
+            return [.. attempts, .. created];
         }, ct);
-        return attempt.Id;
+        return [.. created.Select(x => x.Id)];
     }
 
-    internal Task CompleteAsync(string id, CancellationToken ct) =>
-        store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts => attempts.Where(x => x.Id != id).ToArray(), ct);
+    internal Task CompleteAsync(string id, CancellationToken ct) => CompleteManyAsync([id], ct);
+
+    internal Task CompleteManyAsync(IReadOnlyCollection<string> ids, CancellationToken ct) =>
+        store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts => attempts.Where(x => !ids.Contains(x.Id)).ToArray(), ct);
 
     /// <summary>Records why the lock stays. Never contains SQL text or data values.</summary>
     internal Task MarkAsync(string id, string reason, string detail, CancellationToken ct) =>
+        MarkManyAsync([id], reason, detail, ct);
+
+    internal Task MarkManyAsync(IReadOnlyCollection<string> ids, string reason, string detail, CancellationToken ct) =>
         store.UpdateAsync(StatePath, Array.Empty<Attempt>(), attempts =>
         {
-            foreach (var attempt in attempts.Where(x => x.Id == id))
+            foreach (var attempt in attempts.Where(x => ids.Contains(x.Id)))
             {
                 attempt.Reason = reason;
                 attempt.Detail = detail.Length > 300 ? detail[..300] : detail;
@@ -136,10 +149,13 @@ internal sealed class MySqlRestoreJournal(JsonFileStore store)
             (string.IsNullOrEmpty(x.DatabaseName) || database.Length == 0 ||
              DatabaseResourceIdentity.Same(x.Engine ?? string.Empty, x.DatabaseName, engine, database)));
         if (previous is null) return;
+        var wholeEngine = string.IsNullOrEmpty(previous.DatabaseName);
         throw new AppException("database.restore_partial_retry_blocked", 409, 409,
-            $"{previous.Engine}/{previous.DatabaseName}; {previous.StartedAtUtc:O}. " +
-            "An earlier import into this database failed or its completion is unconfirmed. No SQL was replayed. " +
-            "Keep the imported tables/data and apply only the failed object manually. " +
+            $"{previous.Engine}/{(wholeEngine ? "(target database unknown: whole engine)" : previous.DatabaseName)}; {previous.StartedAtUtc:O}. " +
+            (wholeEngine
+                ? "An earlier import whose write scope could not be determined failed or is unconfirmed, so every database of this engine stays blocked. "
+                : "An earlier import that could write to this database failed or is unconfirmed. ") +
+            "No SQL was replayed. Keep the imported tables/data and apply only the failed object manually. " +
             "Review it on the database page and release the lock once inspected. " +
             "Changing DEFINER does not make replaying DROP TABLE or INSERT safe.");
     }

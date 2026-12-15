@@ -179,6 +179,43 @@ public sealed class MySqlRestoreExecutionTests : IDisposable
         await new MySqlRestoreJournal(store).EnsureCanStartAsync("mariadb", "alarm", default);
     }
 
+    [Fact]
+    public async Task ArbitraryDumpCannotBypassPartialGuardByChangingInitialTargetDatabase()
+    {
+        var source = Path.Combine(root, "switches-database.sql");
+        await File.WriteAllTextAsync(source, "USE alarm; INSERT INTO t VALUES (1); SELECT broken;");
+        // The named target is "other", but the dump writes to "alarm": that is the database left half written.
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "other", source,
+            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "ERROR 1064 at line 1" }), default));
+        var held = (await new MySqlRestoreJournal(store).ListAsync(default)).Select(x => x.DatabaseName).OrderBy(x => x).ToArray();
+        Assert.Equal(["alarm", "other"], held);
+        var calls = 0;
+        // A later import that names a different database but still switches to "alarm" stays blocked.
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "different", source,
+            true, (_, _) => { calls++; return Task.FromResult(new CommandResult()); }, default));
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task UnscopableDumpLocksTheWholeEngineAndIsBlockedByAnyEarlierLock()
+    {
+        var source = Path.Combine(root, "client-command.sql");
+        await File.WriteAllTextAsync(source, "source other.sql\n");
+        await Assert.ThrowsAsync<AppException>(() => MySqlRestoreExecutor.ExecuteAsync(new(store), "mysql", "alarm", source,
+            false, (_, _) => Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "ERROR 1064 at line 1" }), default));
+        var held = Assert.Single(await new MySqlRestoreJournal(store).ListAsync(default));
+        Assert.Equal(string.Empty, held.DatabaseName);
+        await Assert.ThrowsAsync<AppException>(() => new MySqlRestoreJournal(store).EnsureCanStartAsync("mysql", "anything", default));
+    }
+
+    [Fact]
+    public void ImportCommandLineAlwaysRequestsLineNumbersWhateverMyIniSays()
+    {
+        var profile = new DatabaseConnectionProfile(AdaPanel.Core.Enums.DbEngine.MariaDb, "mariadb", "MariaDB", "mariadb-11", "MariaDB", "127.0.0.1", 3306, "root", "gizli", true, @"C:\MariaDB");
+        Assert.Contains("--line-numbers", DatabaseService.BuildMySqlImportArguments(profile, " \"db\""));
+        Assert.Contains("--line-numbers", DatabaseService.BuildTransferImportArguments("127.0.0.1", 3306, "root", "db", ""));
+    }
+
     [Theory]
     [InlineData("ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)")]
     [InlineData("mysql: [Warning] Using a password on the command line interface can be insecure.\r\nERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (10061)")]

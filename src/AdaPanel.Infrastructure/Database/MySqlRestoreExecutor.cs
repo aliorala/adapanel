@@ -13,10 +13,8 @@ internal static partial class MySqlRestoreExecutor
         CancellationToken ct, Func<CancellationToken, Task>? afterImport = null,
         Func<CancellationToken, Task<string>>? readInitialSqlMode = null)
     {
-        // The recovery lock covers the database the import targets. An import without a named
-        // target database has an unknown write scope and therefore blocks the whole engine.
-        var scope = database;
-        await journal.EnsureCanStartAsync(engine, scope, ct);
+        // Cheap early refusal for the named target; the full write scope is computed from the SQL below.
+        await journal.EnsureCanStartAsync(engine, database, ct);
         var converted = adaptDefiners ? Path.Combine(Path.GetTempPath(), $"adapanel-definer-{Guid.NewGuid():N}.sql") : null;
         try
         {
@@ -38,7 +36,12 @@ internal static partial class MySqlRestoreExecutor
             var input = converted ?? source;
             // Cancelled before anything was started: no intent, no lock.
             ct.ThrowIfCancellationRequested();
-            var attemptId = await journal.BeginAsync(engine, scope, ct);
+            // Every database the dump can write to is locked (USE, CREATE DATABASE, db.table names), plus the
+            // named target. If the scope cannot be derived safely the whole engine is locked.
+            var scan = await MySqlDumpScope.ScanAsync(input, ct);
+            var scopes = ScopesFor(database, scan);
+            await journal.EnsureCanStartAsync(engine, scopes, ct);
+            var attemptId = await journal.BeginManyAsync(engine, scopes, ct);
             // The intent stays unless the attempt provably never ran SQL. Process termination or a
             // failed publication keeps it (the record is durable before stdin is sent).
             CommandResult result;
@@ -87,7 +90,7 @@ internal static partial class MySqlRestoreExecutor
                 throw;
             }
             using var publication = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await journal.CompleteAsync(attemptId, publication.Token);
+            await journal.CompleteManyAsync(attemptId, publication.Token);
         }
         finally
         {
@@ -122,26 +125,34 @@ internal static partial class MySqlRestoreExecutor
     private static readonly HashSet<string> ConnectionErrorCodes = new(StringComparer.Ordinal)
     { "1040", "1044", "1045", "1049", "1129", "1130", "2002", "2003", "2005", "2026", "2059" };
 
-    private static async Task<bool> ReleaseNeverRanAsync(MySqlRestoreJournal journal, string id)
+    private static async Task<bool> ReleaseNeverRanAsync(MySqlRestoreJournal journal, string[] ids)
     {
         try
         {
             using var publication = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await journal.CompleteAsync(id, publication.Token);
+            await journal.CompleteManyAsync(ids, publication.Token);
             return true;
         }
         catch (Exception) { return false; }
     }
 
-    private static async Task MarkBestEffortAsync(MySqlRestoreJournal journal, string id, string reason, string detail)
+    private static async Task MarkBestEffortAsync(MySqlRestoreJournal journal, string[] ids, string reason, string detail)
     {
         // A failure to annotate keeps the (still durable) lock; the reason then simply stays "running".
         try
         {
             using var publication = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await journal.MarkAsync(id, reason, detail, publication.Token);
+            await journal.MarkManyAsync(ids, reason, detail, publication.Token);
         }
         catch (Exception) { }
+    }
+
+    internal static IReadOnlyCollection<string> ScopesFor(string database, MySqlDumpScope.Result scan)
+    {
+        if (scan.Unknown) return [string.Empty];
+        var set = new HashSet<string>(scan.Databases, StringComparer.OrdinalIgnoreCase);
+        if (database.Length > 0) set.Add(database);
+        return set.Count == 0 ? [string.Empty] : [.. set];
     }
 
     private static string Truncate(string? text) => text is { Length: > 1024 } ? text[..1024] + " [truncated]" : text ?? string.Empty;

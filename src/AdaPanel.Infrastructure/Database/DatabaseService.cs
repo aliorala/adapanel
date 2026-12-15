@@ -1138,7 +1138,9 @@ internal sealed partial class DatabaseService(
         {
             $"--host={host}",
             $"--port={port}",
-            $"--user=\"{user}\""
+            $"--user=\"{user}\"",
+            // my.ini'deki skip-line-numbers hata satırını gizler; hata sınıflaması ("SQL çalıştı mı") satıra bağlıdır.
+            MySqlImportLineNumbers
         };
 
         var tls = MySqlTransferTls.KomutArgumani(resolvedTlsMode);
@@ -1315,7 +1317,13 @@ internal sealed partial class DatabaseService(
     /// <c>source</c> geri sızarsa ya da <c>--force</c> eklenirse koruma sessizce kalkar.
     /// </summary>
     internal static string BuildMySqlImportArguments(DatabaseConnectionProfile profile, string databaseArgument)
-        => $"--host={profile.Host} --port={profile.Port} --user=\"{profile.AdminUserName}\"{databaseArgument}";
+        => $"--host={profile.Host} --port={profile.Port} --user=\"{profile.AdminUserName}\" {MySqlImportLineNumbers}{databaseArgument}";
+
+    /// <summary>
+    /// my.ini'de <c>skip-line-numbers</c> varsa mysql hatalara "at line N" eklemez ve içe aktarma
+    /// "SQL hiç çalışmadı" ile "bir ifade patladı" ayrımını yapamaz; komut satırı bunu her zaman geçersiz kılar.
+    /// </summary>
+    internal const string MySqlImportLineNumbers = "--line-numbers";
 
     /// <summary>
     /// TEK veritabanının dökümünü alır.
