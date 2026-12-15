@@ -68,4 +68,7 @@ public static class MailDomainWarnings
 
     /// <summary>Silme tamamlandi ama otomatik yanit/liste politikasi kayitlari temizlenemedi.</summary>
     public const string StateCleanupFailed = "state_cleanup_failed";
+
+    /// <summary>Posta kutusu açıldı ama kotası yazılamadı; kutu SINIRSIZ kalmış olabilir.</summary>
+    public const string QuotaNotApplied = "quota_not_applied";
 }

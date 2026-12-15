@@ -748,10 +748,18 @@ public sealed partial class MailService(
         // sessizce yutmak, yöneticinin "512 MB kota koydum" sanıp kutunun sınırsız kalmasına yol
         // açıyordu — canlı testte tam olarak bu yaşandı (yanlış alan adı yüzünden her çağrı
         // "unknown field: quota" ile düşüyor, panel yine de "tamam" diyordu).
+        // Kota uygulanamazsa kutu SINIRSIZ kalır: bu "tamam" gibi görünmemeli (madde 35). Kutu açıldı ama yanıt
+        // `quota_not_applied` uyarısı taşır; arayüz "uyarılarla oluşturuldu" der. Hesap bulunamaması da uygulanamama sayılır.
+        var quotaApplied = true;
         if (request.MaxSizeMB > 0)
         {
             var accountId = await FindIdAsync("account", "emailAddress", address, cancellationToken);
-            if (accountId is not null)
+            if (accountId is null)
+            {
+                quotaApplied = false;
+                logger.LogWarning("Posta kutusu kotası uygulanamadı, hesap bulunamadı ({Address}, {SizeMB} MB).", address, request.MaxSizeMB);
+            }
+            else
             {
                 var bytes = (long)request.MaxSizeMB * 1024 * 1024;
                 var quotaResult = await RunCliAsync(
@@ -761,6 +769,7 @@ public sealed partial class MailService(
                     cancellationToken);
                 if (!quotaResult.Success)
                 {
+                    quotaApplied = false;
                     logger.LogWarning(
                         "Posta kutusu kotası uygulanamadı ({Address}, {SizeMB} MB): {Error}",
                         address,
@@ -770,7 +779,13 @@ public sealed partial class MailService(
             }
         }
 
-        return await GetWorkspaceAsync(domain, cancellationToken);
+        var created = await GetWorkspaceAsync(domain, cancellationToken);
+        if (!quotaApplied)
+        {
+            created.Warnings = created.Warnings.Append(MailDomainWarnings.QuotaNotApplied).Distinct().ToList();
+        }
+
+        return created;
     }
 
     public async Task<MailWorkspaceDto> DeleteAccountAsync(string address, CancellationToken cancellationToken = default)
@@ -4278,7 +4293,9 @@ public sealed partial class MailService(
         var liste = await RunCliAsync(cli, "query MtaOutboundThrottle --json", env, cancellationToken);
         if (!liste.Success)
         {
-            return null;
+            // "Okunamadı" ile "kural yok" AYRI durumlardır (madde 34): null dönmek "limit yok" sanılır, Set aynı kuralı
+            // İKİNCİ kez eklerdi. Ölçülemeyen durum hataya çevrilir.
+            throw new AppException("mail.outbound_limit_read_failed", 502, 502, string.IsNullOrWhiteSpace(liste.StandardError) ? liste.StandardOutput : liste.StandardError);
         }
 
         var aranan = OutboundThrottlePrefix + domain;
@@ -4297,16 +4314,16 @@ public sealed partial class MailService(
 
             // Liste yanıtı yalnız özet döner; sayıyı öğrenmek için nesnenin tamamı okunur.
             var detay = await GetObjectAsync(cli, "MtaOutboundThrottle", id, env, cancellationToken);
-            var count = 0;
             if (detay is { } nesne &&
                 nesne.TryGetProperty("rate", out var rate) &&
                 rate.TryGetProperty("count", out var sayi) &&
                 sayi.TryGetInt32(out var deger))
             {
-                count = deger;
+                return (id, deger);
             }
 
-            return (id, count);
+            // Kural VAR ama sayısı okunamadı: "0 ileti/saat" diye göstermek de, yeniden yazmak da yanlış olur.
+            throw new AppException("mail.outbound_limit_read_failed", 502, 502, "rate.count unreadable");
         }
 
         return null;
