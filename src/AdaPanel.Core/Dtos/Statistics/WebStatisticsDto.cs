@@ -26,6 +26,11 @@ public sealed class WebStatisticsDto
     /// </summary>
     public bool BytesFieldMissing { get; set; }
 
+    /// <summary>
+    /// Okunamayan (bozuk/kilitli/çözülemeyen) günlük dosyası sayısı. 0'dan büyükse sayılar o günleri EKSİK içerir.
+    /// </summary>
+    public int UnreadableFiles { get; set; }
+
     public long TotalRequests { get; set; }
 
     public long UniqueVisitors { get; set; }
@@ -36,6 +41,12 @@ public sealed class WebStatisticsDto
     /// yanlış bilgi olurdu.
     /// </summary>
     public bool UniqueVisitorsApproximate { get; set; }
+
+    /// <summary>
+    /// Günlükteki HİÇBİR istek dışarıdan bir adresten gelmedi (hepsi makinenin kendi adresi; önde vekil olabilir): adres gerçek
+    /// ziyaretçi değildir, <see cref="UniqueVisitors"/> ÖLÇÜLEMEZ (0 "ziyaretçi yok" demek değildir).
+    /// </summary>
+    public bool VisitorsBehindProxy { get; set; }
 
     public long TotalBytes { get; set; }
 

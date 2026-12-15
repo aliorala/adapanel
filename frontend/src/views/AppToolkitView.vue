@@ -340,7 +340,7 @@ import {
   stopLaravelScheduler,
   stopQueueWorker
 } from "../api/siteHosting";
-import { getWordPress, setWordPressMaintenance, createWordPressLoginLink, cloneWordPress, hardenWordPress, copyWordPressData, type WordPressSite, type WordPressCloneResult, type WordPressCopyDataResult } from "../api/wordpress";
+import { getWordPress, setWordPressMaintenance, createWordPressLoginLink, cloneWordPress, hardenWordPress, copyWordPressData, searchReplaceWordPress, type WordPressSite, type WordPressCloneResult, type WordPressCopyDataResult } from "../api/wordpress";
 import { useConfirm } from "../components/ConfirmDialog.vue";
 import SectionLoadError from "../components/SectionLoadError.vue";
 import { useNotice, useSectionError } from "../composables/useNotice";
@@ -743,20 +743,56 @@ async function wpInstallPlugin() {
   }
 }
 
+// Ara-değiştir YIKICIDIR (tüm tablolar). Önce DENEME (hiçbir şey yazılmaz) → sonucu onay penceresinde gösterilir →
+// onaylanırsa sunucu önce veritabanı yedeği alır, alamazsa işlemi başlatmaz. Değerler komuta birleştirilmez; ayrı alan olarak gider.
 async function wpSearchReplace() {
   if (!wpForm.srFrom || !wpForm.srTo) {
     return;
   }
+  const search = wpForm.srFrom;
+  const replace = wpForm.srTo;
   wpBusy.value = "sr";
   wpNotice.value = "";
+  let preview = "";
   try {
-    const ok = await runWp(`search-replace ${wpForm.srFrom} ${wpForm.srTo} --all-tables --report-changes-only`);
-    showWpNotice(ok ? t("panel.wpkit.replaced") : t("panel.wpkit.failed"), !ok);
+    const dry = await searchReplaceWordPress(siteName.value, { search, replace, dryRun: true });
+    wpOutput.value = `${dry.output || ""}${dry.error ? "\n" + dry.error : ""}`.trim();
+    if (dry.exitCode !== 0) {
+      showWpNotice(t("panel.wpkit.failed"), true);
+      return;
+    }
+    preview = (dry.output || "").trim().split("\n").filter(Boolean).slice(-12).join("\n");
   } catch (error) {
     showWpNotice(resolveApiMessage(error), true);
+    return;
   } finally {
     wpBusy.value = "";
   }
+
+  await confirm({
+    title: t("panel.wpkit.searchReplace"),
+    message: t("panel.wpkit.confirmSearchReplace", { from: search, to: replace }),
+    impact: preview ? [t("panel.wpkit.srDryRunResult"), preview] : [t("panel.wpkit.srDryRunEmpty")],
+    confirmLabel: t("panel.wpkit.replace"),
+    busyLabel: t("panel.wpkit.working"),
+    action: async () => {
+      wpBusy.value = "sr";
+      wpNotice.value = "";
+      try {
+        const done = await searchReplaceWordPress(siteName.value, { search, replace, dryRun: false });
+        wpOutput.value = `${done.output || ""}${done.error ? "\n" + done.error : ""}`.trim();
+        showWpNotice(
+          done.exitCode === 0
+            ? `${t("panel.wpkit.replaced")} ${t("panel.wpkit.srBackupAt", { path: done.backupPath })}`
+            : `${t("panel.wpkit.failed")} ${t("panel.wpkit.srBackupAt", { path: done.backupPath })}`,
+          done.exitCode !== 0);
+      } catch (error) {
+        showWpNotice(resolveApiMessage(error), true);
+      } finally {
+        wpBusy.value = "";
+      }
+    }
+  });
 }
 
 function genPassword(): string {

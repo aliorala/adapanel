@@ -377,6 +377,7 @@
             </div>
 
             <p v-if="stats?.scanLimitReached" class="notice page-notice" role="status">{{ t("panel.hosting.statsPartial") }}</p>
+            <p v-if="(stats?.unreadableFiles ?? 0) > 0" class="notice page-notice" role="status">{{ t("panel.hosting.statsFilesSkipped", { count: stats?.unreadableFiles ?? 0 }) }}</p>
             <TrafficLogFieldNotice :site-name="siteName" :visible="stats?.bytesFieldMissing === true" :is-admin="isAdmin"
               @notify="showNotice" @repaired="loadStats" />
             <p v-if="stats && !stats.hasData" class="empty-state">{{ t("panel.hosting.statsEmpty") }}</p>
@@ -389,7 +390,8 @@
                 </div>
                 <div class="summary-item">
                   <span>{{ t("panel.hosting.statsVisitors") }}</span>
-                  <strong>{{ stats.uniqueVisitors.toLocaleString(getFormattingLocale()) }}{{ stats.uniqueVisitorsApproximate ? "+" : "" }}</strong>
+                  <strong v-if="stats.visitorsBehindProxy" :title="t('panel.hosting.statsVisitorsBehindProxy')">{{ t("panel.hosting.statsVisitorsUnmeasurable") }}</strong>
+                  <strong v-else>{{ stats.uniqueVisitors.toLocaleString(getFormattingLocale()) }}{{ stats.uniqueVisitorsApproximate ? "+" : "" }}</strong>
                 </div>
                 <div class="summary-item">
                   <span>{{ t("panel.hosting.statsBandwidth") }}</span>
@@ -675,6 +677,8 @@ const form = reactive({
   hstsIncludeSubDomains: false,
   hstsPreload: false
 });
+// Sunucudan yüklenen değer: kullanıcı dokunmadıysa kayıtta GERİ GÖNDERİLMEZ (başka ekranın yazdığını ezmesin).
+const loadedMaximumUploadBytes = ref<number | null>(null);
 const maximumUploadMegabytes = computed({
   get: () => Math.max(1, Math.round(form.maximumUploadBytes / 1_048_576)),
   set: (value: number) => {
@@ -774,6 +778,7 @@ async function load(siteChanged = false) {
     form.staticCompressionEnabled = settings.staticCompressionEnabled;
     form.dynamicCompressionEnabled = settings.dynamicCompressionEnabled;
     form.maximumUploadBytes = settings.maximumUploadBytes;
+    loadedMaximumUploadBytes.value = settings.maximumUploadBytes;
     form.hotlinkProtectionEnabled = settings.hotlinkProtectionEnabled;
     form.hstsEnabled = settings.hstsEnabled;
     form.hstsMaxAgeSeconds = settings.hstsMaxAgeSeconds;
@@ -808,6 +813,7 @@ async function load(siteChanged = false) {
 async function save() {
   await mutate(context => updateSiteHostingSettings(context.site, {
       ...form,
+      keepMaximumUploadBytes: loadedMaximumUploadBytes.value !== null && form.maximumUploadBytes === loadedMaximumUploadBytes.value,
       defaultDocuments: splitLines(defaultDocumentsText.value),
       deniedIpAddresses: splitLines(deniedIps.value),
       allowedReferrerHosts: splitLines(allowedReferrers.value),

@@ -133,6 +133,12 @@ public sealed class CronController(
             request.Name = prefix + (request.Name ?? string.Empty).Trim();
         }
 
+        if (request.ReplaceExisting == false)
+        {
+            // YENİ görev kaydı, aynı adlı mevcut görevi sessizce EZMEZ (başka bir görevin komutu/zamanı kaybolurdu).
+            EnsureNameIsFree(await schedulerService.GetTasksAsync(cancellationToken), request.Name);
+        }
+
         var task = await schedulerService.CreateTaskAsync(
             request, await ResolvePrivilegeAsync(cancellationToken), cancellationToken);
 
@@ -167,6 +173,15 @@ public sealed class CronController(
             : $" [identity={identity}]";
         await WriteAuditAsync("cron.created", kayitliAd, $"Scheduled task '{task.Name}' ({request.TaskType}) -> {target}{scriptContext}");
         return Ok(ApiResponse<ScheduledTaskDto>.Ok(task, "cron.saved"));
+    }
+
+    /// <summary>Zamanlayıcının görev kimliği harf kasasından bağımsızdır: "Yedek" ile "yedek" aynı görevdir.</summary>
+    internal static void EnsureNameIsFree(IEnumerable<ScheduledTaskDto> existing, string requestedName)
+    {
+        if (existing.Any(task => string.Equals(task.Name, requestedName, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new AppException("cron.task_exists", 409, 409);
+        }
     }
 
     [HttpPost("{name}/run")]

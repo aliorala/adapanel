@@ -350,6 +350,11 @@ public sealed partial class WebAdministrationSiteService(
                 throw new AppException("sites.binding_already_exists", 409, 409);
             }
 
+            // BAŞKA SİTENİN bağlamasıyla çakışma (aynı protokol + port + host + adres): IIS yapılandırmaya iki kez
+            // yazılmasına izin verir ama ikinci site BAŞLAMAZ. Eskiden yalnız aynı sitenin kendi bağlamaları bakılıyordu.
+            EnsureNoForeignBindingConflict(GetSitesCollection(serverManager), GetStringProperty(site, "Name"), protocol,
+                NormalizeIpAddress(request.IpAddress), request.Port, NormalizeHostName(request.HostName));
+
             InvokeMethod(bindings, "Add", bindingInformation, protocol);
             return MapSite(site);
         }, "sites.write_failed", cancellationToken);
@@ -1099,6 +1104,25 @@ public sealed partial class WebAdministrationSiteService(
         }
 
         throw new AppException("sites.binding_conflict", 409, 409);
+    }
+
+    /// <summary>
+    /// İstenen bağlama BAŞKA bir sitede varsa reddeder. Hata iletisi sahibin adını ya da hangi site olduğunu İÇERMEZ:
+    /// müşteri (kiracı) bu uçtan başka müşterinin site/alan adını öğrenmemeli.
+    /// </summary>
+    internal static void EnsureNoForeignBindingConflict(
+        object sitesCollection, string ownSiteName, string protocol, string ipAddress, int port, string hostName)
+    {
+        var conflict = EnumerateSites(sitesCollection)
+            .Where(other => !string.Equals(GetStringProperty(other, "Name"), ownSiteName, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(other => Enumerate(GetPropertyObject(other, "Bindings")))
+            .Where(binding => string.Equals(GetStringProperty(binding, "Protocol"), protocol, StringComparison.OrdinalIgnoreCase))
+            .Select(binding => ParseBindingInformation(GetStringProperty(binding, "BindingInformation")))
+            .Any(binding => BindingConflicts(binding.IpAddress, binding.Port, binding.HostName, ipAddress, port, hostName));
+        if (conflict)
+        {
+            throw new AppException("sites.binding_conflict", 409, 409);
+        }
     }
 
     private static bool IsBindingInUse(

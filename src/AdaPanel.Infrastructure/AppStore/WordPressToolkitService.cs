@@ -274,6 +274,10 @@ add_action('init', function () {
         }
 
         var (srcDbHost, srcDbPort) = SplitHostPort(ReadDefine(sourceConfig, "DB_HOST"));
+        // Motor, kaynağın wp-config'indeki DB_HOST/port'tan KESİN eşlenir (dosya kopyalanmadan ÖNCE): MariaDB ve MySQL yan
+        // yana çalışıyorsa "MariaDB varsa hep o" yanlış sunucudan okurdu. Eşlenemezse klon başlamaz.
+        var cloneHostRaw = ReadDefine(sourceConfig, "DB_HOST");
+        var cloneEngine = await ResolveEngineForHostAsync(cloneHostRaw.Length == 0 ? "localhost" : cloneHostRaw, cancellationToken);
         var sourceUrl = BuildHttpBase(source.Bindings);
         var targetUrl = $"http://{targetHost}";
 
@@ -328,7 +332,7 @@ add_action('init', function () {
         }
 
         // 3) Veritabanını AYRI bir hedef DB'ye kopyala (+ yeni kullanıcı, tam yetki, parola üret).
-        var engine = await ResolveDbEngineAsync(cancellationToken);
+        var engine = cloneEngine;
         var targetDb = ResourceNaming.DatabaseNameFromSite(targetName);
         if (string.IsNullOrWhiteSpace(targetDb))
         {
@@ -370,7 +374,7 @@ add_action('init', function () {
             {
                 var targetConfig = await File.ReadAllTextAsync(targetConfigPath, cancellationToken);
                 var expected = new[] { ("DB_NAME", transfer.TargetDatabase), ("DB_USER", transfer.UserName),
-                    ("DB_PASSWORD", transfer.Password), ("DB_HOST", "127.0.0.1") };
+                    ("DB_PASSWORD", transfer.Password), ("DB_HOST", srcDbPort == 3306 ? "127.0.0.1" : $"127.0.0.1:{srcDbPort}") };
                 var writable = true;
                 foreach (var (key, value) in expected)
                 {
@@ -488,6 +492,92 @@ add_action('init', function () {
         };
     }
 
+    /// <summary>Test için: yedek klasörünü kiracıya kapatan adım (varsayılan gerçek ACL sertleştirmesi).</summary>
+    internal Action<string> SecureBackupDirectory { get; init; } = Bootstrap.DataRootHardeningService.EnsureSecureDirectory;
+
+    public async Task<WordPressSearchReplaceResultDto> SearchReplaceAsync(
+        string siteName, WordPressSearchReplaceRequest request, CancellationToken cancellationToken = default)
+    {
+        // Değerler burada da doğrulanır: yedek gibi pahalı bir adım geçersiz girdi için boşuna çalışmasın.
+        Iis.SiteHostingSettingsService.ValidateSearchReplaceValues(request.Search, request.Replace);
+
+        if (request.DryRun)
+        {
+            var dry = await hostingSettings.RunWpSearchReplaceAsync(siteName, request.Search, request.Replace, dryRun: true, cancellationToken);
+            return new WordPressSearchReplaceResultDto { DryRun = true, ExitCode = dry.ExitCode, Output = dry.Output, Error = dry.Error };
+        }
+
+        var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+        var root = string.IsNullOrWhiteSpace(site.ApplicationRootPath) ? site.PhysicalPath : site.ApplicationRootPath;
+        var configPath = string.IsNullOrWhiteSpace(root) ? string.Empty : Path.Combine(root, "wp-config.php");
+        if (configPath.Length == 0 || !File.Exists(configPath))
+        {
+            throw new AppException("wpcli.not_wordpress", 409, 409);
+        }
+
+        var configText = await File.ReadAllTextAsync(configPath, cancellationToken);
+        var dbName = ReadDefine(configText, "DB_NAME");
+        if (dbName.Length == 0)
+        {
+            // Hangi veritabanını yedekleyeceğimizi bilmiyoruz: yedeksiz yıkıcı işlem YOK.
+            throw new AppException("wp.search_replace_backup_failed", 500, 500);
+        }
+
+        // AYNI SİTEDE EŞZAMANLI İKİ ÇALIŞMA REDDEDİLİR: iki işlem aynı tabloları üst üste yeniden yazar, yedekler de birbirine karışırdı.
+        if (!WordPressSearchReplaceBackup.TryEnter(root))
+        {
+            throw new AppException("wp.search_replace_busy", 409, 409);
+        }
+
+        try
+        {
+            // YEDEK ÖNCE, KAPALI KLASÖRE: döküm müşteri verisidir (kullanıcı e-postaları, parola özetleri). Site kökünün
+            // İÇİNE yazılırsa web'den indirilebilirdi; klasör kiracıya kapalı ACL ile (SYSTEM + Administrators + panel hesabı,
+            // miras kapalı) YAZMADAN önce kurulur. Yedek alınamazsa ya da SAĞLAM değilse ara-değiştir HİÇ başlamaz.
+            var parent = Path.GetDirectoryName(root.TrimEnd('\\', '/')) ?? root;
+            var leaf = Path.GetFileName(root.TrimEnd('\\', '/'));
+            var backupDir = WordPressSearchReplaceBackup.NewDirectoryPath(parent, leaf, DateTime.Now);
+            string dumpPath;
+            try
+            {
+                var engine = await ResolveEngineForHostAsync(ReadDefine(configText, "DB_HOST"), cancellationToken);
+                // Motor wp-config'teki DB_HOST/port'tan KESİN eşlenir; eşlenemezse (uzak sunucu, soket, bilinmeyen port) açık
+                // hata ile DURULUR. Eskiden "MariaDB varsa hep o" idi: MySQL 3307'de çalışırken yedek yanlış sunucudan alınırdı.
+                SecureBackupDirectory(backupDir);
+                dumpPath = Path.Combine(backupDir, "db.sql");
+                await databaseService.ExportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = dbName, FilePath = dumpPath, SingleDatabase = true }, cancellationToken);
+                if (!WordPressSearchReplaceBackup.IsDumpComplete(dumpPath))
+                {
+                    throw new IOException("database dump is empty or truncated");
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException and not AppException { MessageKey: "wp.db_engine_unresolved" })
+            {
+                WordPressSearchReplaceBackup.DiscardIncomplete(backupDir, logger);
+                logger?.LogError(exception, "WordPress ara-degistir DURDURULDU: veritabani yedegi alinamadi ya da saglam degil ({Site}). Hicbir sey degistirilmedi.", siteName);
+                throw new AppException("wp.search_replace_backup_failed", 500, 500);
+            }
+
+            // Yeni yedek SAĞLAM doğrulandıktan SONRA site başına son 3'ü tut, eskileri sil.
+            WordPressSearchReplaceBackup.Prune(parent, leaf, keep: 3, current: backupDir, logger);
+
+            logger?.LogInformation("WordPress ara-degistir basliyor ({Site}); veritabani yedegi: {Yedek}", siteName, dumpPath);
+            var result = await hostingSettings.RunWpSearchReplaceAsync(siteName, request.Search, request.Replace, dryRun: false, cancellationToken);
+            return new WordPressSearchReplaceResultDto
+            {
+                DryRun = false,
+                ExitCode = result.ExitCode,
+                Output = result.Output,
+                Error = result.Error,
+                BackupPath = dumpPath
+            };
+        }
+        finally
+        {
+            WordPressSearchReplaceBackup.Leave(root);
+        }
+    }
+
     // panel "Veri Kopyala": kaynak WP'nin dosya/DB'sini VAR OLAN hedefe taşır (staging→canlı). ÖNCE hedefi yedekler,
     // hedefin DB bağlantısını korur, URL arama-değiştir yapar. Motor admin'iyle dump/import (per-DB kullanıcı gerekmez).
     public async Task<WordPressCopyDataResultDto> CopyDataAsync(string sourceSiteName, CopyWordPressDataRequest request, CancellationToken cancellationToken = default)
@@ -597,7 +687,19 @@ add_action('init', function () {
             }
         }
 
-        var engine = await ResolveDbEngineAsync(cancellationToken);
+        // Kaynak ve hedef DB'si AYNI motorda olmalı ve motor DB_HOST/port'tan kesin eşlenmeli; yoksa dump bir sunucudan,
+        // aktarım başka sunucuya giderdi. Yıkıcı adımlardan ÖNCE denetlenir.
+        // Motor YALNIZ veritabanı da kopyalanıyorsa çözülür: yalnız dosya kopyalanırken uzak DB_HOST engel olmamalı.
+        var engine = string.Empty;
+        if (request.Database)
+        {
+            engine = await ResolveEngineForHostAsync(targetDbHost, cancellationToken);
+            var sourceHostRaw = ReadDefine(await File.ReadAllTextAsync(Path.Combine(sourceRoot, "wp-config.php"), cancellationToken), "DB_HOST");
+            if (!string.Equals(await ResolveEngineForHostAsync(sourceHostRaw, cancellationToken), engine, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AppException("wp.db_engine_unresolved", 409, 409);
+            }
+        }
 
         // Kopyalamadan ÖNCE hedefin yedeği (dosya + DB) → hedef kökünün kardeşi "_kopyala_yedek_<tarih>".
         var targetParent = Path.GetDirectoryName(targetRoot.TrimEnd('\\', '/')) ?? targetRoot;
@@ -800,35 +902,95 @@ add_action('init', function () {
         };
     }
 
-    private async Task<string> ResolveDbEngineAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// wp-config'teki DB_HOST değerini (host[:port]) tek bir kurulu MySQL/MariaDB motoruna KESİN eşler. Yerel olmayan host,
+    /// soket/boru adı, boş/bilinmeyen port ya da aynı portu paylaşan birden çok motor → <c>wp.db_engine_unresolved</c>.
+    /// </summary>
+    internal async Task<string> ResolveEngineForHostAsync(string rawDbHost, CancellationToken cancellationToken)
     {
-        try
+        var raw = (rawDbHost ?? string.Empty).Trim();
+        // Boş / okunamayan (getenv gibi düz metin olmayan) DB_HOST "localhost:3306" SAYILMAZ: hangi sunucu olduğu bilinmiyor.
+        if (raw.Length == 0)
         {
-            var engines = await databaseService.GetEnginesAsync(cancellationToken);
-            var installed = engines.Where(item => item.Installed).Select(item => item.Engine).ToList();
-            if (installed.Any(item => string.Equals(item, "mariadb", StringComparison.OrdinalIgnoreCase)))
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        if (raw.StartsWith("p:", StringComparison.OrdinalIgnoreCase))
+        {
+            raw = raw[2..]; // kalıcı bağlantı öneki
+        }
+
+        string host;
+        var port = 3306;
+        string portText = string.Empty;
+        if (raw.StartsWith('['))
+        {
+            var close = raw.IndexOf(']');
+            if (close < 0)
             {
-                return "mariadb";
-            }
-            if (installed.Any(item => string.Equals(item, "mysql", StringComparison.OrdinalIgnoreCase)))
-            {
-                return "mysql";
+                throw new AppException("wp.db_engine_unresolved", 409, 409);
             }
 
-            // Liste OKUNDU ama içinde MariaDB de MySQL de yok. Yine "mariadb" dönülüyor; bu bir
-            // TAHMİNDİR ve sonraki dump/import adımı anlaşılmaz bir hatayla patlayacaktır.
-            logger?.LogWarning(
-                "Kurulu veritabani motorlari arasinda MariaDB/MySQL YOK (bulunanlar: {Motorlar}); varsayilan 'mariadb' kullanilacak.",
-                installed.Count == 0 ? "(hicbiri)" : string.Join(", ", installed));
+            host = raw[1..close];
+            var rest = raw[(close + 1)..];
+            if (rest.Length > 0)
+            {
+                if (rest[0] != ':')
+                {
+                    throw new AppException("wp.db_engine_unresolved", 409, 409);
+                }
+
+                portText = rest[1..];
+            }
         }
-        catch (Exception exception)
+        else if (raw.Count(character => character == ':') > 1)
         {
-            // motor listesi alınamazsa varsayılana düş — ama SESSİZCE DEĞİL. Sunucuda gerçekten
-            // MySQL varsa bu tahmin yanlıştır ve klon/kopyalama, sebebi görünmeyen bir dump
-            // hatasıyla düşer. Tahminin kendisi korunuyor (iş yarıda kesilmesin), gerekçesi kayıtlı.
-            logger?.LogWarning(exception, "Kurulu veritabani motorlari OKUNAMADI; varsayilan 'mariadb' kullanilacak.");
+            host = raw; // köşeli parantezsiz IPv6 (ör. ::1): port yok
         }
-        return "mariadb";
+        else
+        {
+            var colon = raw.IndexOf(':');
+            host = colon < 0 ? raw : raw[..colon];
+            portText = colon < 0 ? string.Empty : raw[(colon + 1)..];
+        }
+
+        if (portText.Length > 0 && (!int.TryParse(portText, out port) || port is < 1 or > 65535))
+        {
+            throw new AppException("wp.db_engine_unresolved", 409, 409); // soket / boru adı ya da geçersiz port
+        }
+
+        host = host.Trim();
+        if (host.Length == 0)
+        {
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        var localHosts = new[] { "localhost", "127.0.0.1", "::1", ".", Environment.MachineName };
+        IReadOnlyCollection<DatabaseEngineStatusDto> engines;
+        try
+        {
+            engines = await databaseService.GetEnginesAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogWarning(exception, "Veritabani motorlari okunamadi; motor eslenemedi.");
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        var candidates = engines
+            .Where(item => item.Installed && item.Port == port
+                && item.Engine is not null
+                && (string.Equals(item.Engine, "mysql", StringComparison.OrdinalIgnoreCase) || string.Equals(item.Engine, "mariadb", StringComparison.OrdinalIgnoreCase))
+                && (localHosts.Contains(host, StringComparer.OrdinalIgnoreCase) || string.Equals(host, item.Host, StringComparison.OrdinalIgnoreCase)))
+            .Select(item => item.Engine.ToLowerInvariant())
+            .Distinct()
+            .ToArray();
+        if (candidates.Length != 1)
+        {
+            throw new AppException("wp.db_engine_unresolved", 409, 409);
+        }
+
+        return candidates[0];
     }
 
     /// <summary>

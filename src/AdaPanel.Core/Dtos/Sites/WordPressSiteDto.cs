@@ -266,3 +266,28 @@ public sealed class WordPressUpdateItemResultDto
     /// <summary>Başarısızsa wp-cli'nin çıktısı (kısaltılmış).</summary>
     public string Message { get; set; } = string.Empty;
 }
+
+/// <summary>WordPress ara-değiştir isteği. <see cref="DryRun"/> true ise hiçbir şey yazılmaz ve yedek alınmaz.</summary>
+public sealed class WordPressSearchReplaceRequest
+{
+    public string Search { get; set; } = string.Empty;
+
+    public string Replace { get; set; } = string.Empty;
+
+    public bool DryRun { get; set; }
+}
+
+/// <summary>Ara-değiştir sonucu. Gerçek çalıştırmada <see cref="BackupPath"/> işlemden ÖNCE alınan veritabanı yedeğidir.</summary>
+public sealed class WordPressSearchReplaceResultDto
+{
+    public bool DryRun { get; set; }
+
+    public int ExitCode { get; set; }
+
+    public string Output { get; set; } = string.Empty;
+
+    public string Error { get; set; } = string.Empty;
+
+    /// <summary>Alınan veritabanı yedeği (yalnız gerçek çalıştırmada); geri dönüşün adresi.</summary>
+    public string BackupPath { get; set; } = string.Empty;
+}

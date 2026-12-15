@@ -37,8 +37,18 @@ internal sealed class PostgreSqlDatabaseProvider : IDatabaseEngineProvider
 
         try
         {
+            // YENİ veritabanı UTF8 açılır. Türkçe Windows'ta küme WIN1254 ile kurulmuş olabilir ve CREATE DATABASE
+            // şablonun (template1) kodlamasını alır: Unicode (emoji, kiril, vb.) karakterler kaydedilemezdi.
+            // Var olan veritabanlarına ve kümeye DOKUNULMAZ.
+            string? templateEncoding = null;
+            await using (var probe = connection.CreateCommand())
+            {
+                probe.CommandText = "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = 'template1';";
+                templateEncoding = (await probe.ExecuteScalarAsync(cancellationToken)) as string;
+            }
+
             await using var command = connection.CreateCommand();
-            command.CommandText = $"CREATE DATABASE {QuoteIdentifier(databaseName)};";
+            command.CommandText = BuildCreateDatabaseSql(databaseName, templateEncoding);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.DuplicateDatabase)
@@ -49,6 +59,19 @@ internal sealed class PostgreSqlDatabaseProvider : IDatabaseEngineProvider
         {
             throw MapUnexpectedPostgresException(exception);
         }
+    }
+
+    /// <summary>
+    /// <c>CREATE DATABASE</c> metni. Şablon (template1) zaten UTF8 ise şablon DEĞİŞMEZ (kullanıcının template1'e koyduğu
+    /// eklentiler/ayarlar yeni veritabanlarına gelmeye devam eder). Şablon başka kodlamadaysa (örn. WIN1254) PostgreSQL
+    /// "new encoding is incompatible with the encoding of the template database" der; bu yüzden yalnız o durumda
+    /// <c>TEMPLATE template0</c> kullanılır. Kodlama ÖLÇÜLEMEDİYSE (null) şablona dokunmadan yalnız UTF8 istenir.
+    /// </summary>
+    internal static string BuildCreateDatabaseSql(string databaseName, string? templateEncoding)
+    {
+        var needsCleanTemplate = !string.IsNullOrEmpty(templateEncoding)
+            && !string.Equals(templateEncoding, "UTF8", StringComparison.OrdinalIgnoreCase);
+        return $"CREATE DATABASE {QuoteIdentifier(databaseName)} ENCODING 'UTF8'{(needsCleanTemplate ? " TEMPLATE template0" : string.Empty)};";
     }
 
     public async Task DeleteDatabaseAsync(DatabaseConnectionProfile profile, string databaseName, CancellationToken cancellationToken)

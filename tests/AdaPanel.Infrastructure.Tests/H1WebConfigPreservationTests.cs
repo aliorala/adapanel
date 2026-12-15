@@ -219,6 +219,22 @@ public sealed class H1WebConfigPreservationTests : IDisposable
     }
 
     [Fact]
+    public async Task Yukleme_limitine_dokunulmadiysa_eski_ekran_degeri_dosyadakini_ezmez()
+    {
+        File.WriteAllText(Config, "<configuration><system.webServer><security><requestFiltering><requestLimits maxAllowedContentLength=\"209715200\" /></requestFiltering></security></system.webServer></configuration>");
+        var service = Service();
+        var request = AsRequest(await service.GetAsync("site.test"));
+        // Ekran eski (64 MB) değeri taşıyor ama kullanıcı o alana dokunmadı: sunucudaki değer kalır.
+        request.MaximumUploadBytes = 67_108_864;
+        request.KeepMaximumUploadBytes = true;
+        request.ExpectedWebConfigVersion = null;
+        request.DirectoryBrowsingEnabled = true;
+        var saved = await service.UpdateAsync("site.test", request);
+        Assert.Equal("209715200", (string?)XDocument.Load(Config).Descendants("requestLimits").Single().Attribute("maxAllowedContentLength"));
+        Assert.Equal(209_715_200, saved.MaximumUploadBytes);
+    }
+
+    [Fact]
     public async Task Ekran_acikken_dosya_baska_yerden_degistiyse_kayit_409_ile_durur()
     {
         File.WriteAllText(Config, Realistic);

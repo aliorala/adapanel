@@ -389,6 +389,21 @@ public sealed class WordPressConfigRewriteTests : IDisposable
         Assert.Contains("'hedef_db'", yedekConfig, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Files_only_copy_does_not_need_a_resolvable_database_engine_for_a_remote_db_host()
+    {
+        var (kaynakKok, hedefKok) = IkiSiteKur(
+            kaynakConfig: OrnekWpConfig("kaynak_db", "kaynak_kullanici"),
+            hedefConfig: OrnekWpConfig("hedef_db", "hedef_kullanici").Replace("define( 'DB_HOST', 'localhost' );", "define( 'DB_HOST', 'db.example.com' );", StringComparison.Ordinal));
+
+        var sonuc = await ServisKur(kaynakKok, hedefKok).CopyDataAsync(
+            "kaynak-site",
+            new CopyWordPressDataRequest { TargetSiteName = "hedef-site", Files = true, Database = false },
+            CancellationToken.None);
+
+        Assert.True(sonuc.CopiedFiles);
+    }
+
     /// <summary>
     /// Ön denetim geçtiği hâlde geri yazım yine de olmazsa, hedef KAYNAĞIN veritabanına
     /// BIRAKILMAZ: hedefin kendi <c>wp-config.php</c>'si yedekten geri konur.
@@ -415,9 +430,11 @@ public sealed class WordPressConfigRewriteTests : IDisposable
 
         var kaynakConfigYolu = Path.Combine(kaynakKok, "wp-config.php");
 
-        // Motor sorgusu ön denetim ile yıkıcı adım ARASINDA yapılıyor: yarışı tam oraya yerleştirir.
-        var yarisliDb = new YarisliVeritabani(() => File.WriteAllText(kaynakConfigYolu, DockerWpConfig()));
-        var servis = new WordPressToolkitService(new SahteSiteler(kaynakKok, hedefKok), yarisliDb, new SahteHostingSessiz());
+        // Yarış, ön denetim ile yıkıcı adım ARASINDAKİ "veri kopyalama basliyor" günlük satırına yerleştirilir (motor
+        // sorgusu artık yalnız veritabanı da kopyalanırken yapıldığından eski yer, dosya-yalnız yolda hiç çalışmaz).
+        var yarisliDb = new YarisliVeritabani(() => { });
+        var servis = new WordPressToolkitService(new SahteSiteler(kaynakKok, hedefKok), yarisliDb, new SahteHostingSessiz(),
+            new TetikleyiciGunluk(() => { File.WriteAllText(kaynakConfigYolu, DockerWpConfig()); yarisliDb.Tetikle(); }));
 
         var sonuc = await servis.CopyDataAsync(
             "kaynak-site",
@@ -622,6 +639,18 @@ public sealed class WordPressConfigRewriteTests : IDisposable
         }
     }
 
+    private sealed class TetikleyiciGunluk(Action eylem) : Microsoft.Extensions.Logging.ILogger<WordPressToolkitService>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).Contains("veri kopyalama basliyor", StringComparison.Ordinal)) eylem();
+        }
+    }
+
     private sealed class SahteSiteler(string kaynakKok, string? hedefKok = null) : IIisSiteService
     {
         public int OlusturmaSayisi { get; private set; }
@@ -666,7 +695,7 @@ public sealed class WordPressConfigRewriteTests : IDisposable
     private sealed class PatlayanVeritabani : IDatabaseService
     {
         public Task<IReadOnlyCollection<DatabaseEngineStatusDto>> GetEnginesAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([]);
+            => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true, Port = 3306 }]);
 
         public Task<DatabaseEngineStatusDto> RegisterCredentialsAsync(RegisterDatabaseCredentialsRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<DatabaseWorkspaceDto> GetWorkspaceAsync(string engine, CancellationToken cancellationToken = default) => throw new NotSupportedException();
@@ -697,11 +726,13 @@ public sealed class WordPressConfigRewriteTests : IDisposable
     {
         public bool Tetiklendi { get; private set; }
 
+        public void Tetikle() => Tetiklendi = true;
+
         public Task<IReadOnlyCollection<DatabaseEngineStatusDto>> GetEnginesAsync(CancellationToken cancellationToken = default)
         {
             Tetiklendi = true;
             eylem();
-            return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([]);
+            return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true, Port = 3306 }]);
         }
 
         public Task<DatabaseEngineStatusDto> RegisterCredentialsAsync(RegisterDatabaseCredentialsRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();

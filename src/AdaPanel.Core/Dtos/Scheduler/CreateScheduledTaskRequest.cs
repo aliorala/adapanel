@@ -20,6 +20,12 @@ public sealed class CreateScheduledTaskRequest
     public string Name { get; set; } = string.Empty;
 
     /// <summary>
+    /// <c>false</c>: aynı adlı görev varsa kayıt REDDEDİLİR (yeni görev oluşturma). <c>true</c>: var olanın üzerine
+    /// bilerek yazılır (düzenleme). <c>null</c> (alan hiç gönderilmedi): eski istemciler gibi üzerine yazar.
+    /// </summary>
+    public bool? ReplaceExisting { get; set; }
+
+    /// <summary>
     /// Plesk'teki görev tipleri: "command" (komut), "php" (PHP betiği), "url" (adresi GET ile çağır),
     /// "script" (.bat/.cmd/.ps1 dosyası; YALNIZCA Administrator).
     /// </summary>

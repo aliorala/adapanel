@@ -324,6 +324,9 @@ async function saveSettings() {
     // Havuz yenilenemediyse "kaydedildi" DENMEZ: ayar yazildi ama uygulanmadi; sari uyari gosterilir.
     if (data.poolRecycleFailed === true) {
       showNotice(`${t("php.pool_recycle_failed")}\n\n${loggingMessage(data.errorLogging)}`, false, true);
+    } else if (data.iisUploadLimitBelowPostMax === true) {
+      // IIS limiti PHP'ninkinden küçük: büyük yüklemeler 413 verir. Bilerek ayarlanmış olabilir, bu yüzden ezilmedi.
+      showNotice(`${t("panel.php.settingsSaved")}\n\n${t("php.iis_limit_below_post_max")}\n\n${loggingMessage(data.errorLogging)}`, false, true);
     } else {
       showNotice(`${t("panel.php.settingsSaved")}\n\n${loggingMessage(data.errorLogging)}`, false, data.errorLogging?.status !== "verified");
     }

@@ -55,6 +55,8 @@ export async function createScheduledTask(payload: {
   interval: number;
   timeOfDay: string;
   timeLimitHours: number;
+  // false: aynı adlı görev varsa sunucu REDDEDER (yeni görev). true: düzenleme, üzerine yazılır.
+  replaceExisting?: boolean;
 }) {
   const response = await apiClient.post<ApiEnvelope<ScheduledTask>>("/cron", payload);
   return response.data.data;
