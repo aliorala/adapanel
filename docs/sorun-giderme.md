@@ -61,7 +61,11 @@ C:\ProgramData\AdaPanel\config\recover-access.flag
 ```
 
 Panel açılışta bütün giriş kilitlerini temizler, brute-force IP engellerini kaldırır, panelin kendi
-**engelleme** güvenlik duvarı kurallarını siler ve bayrağı kendisi siler.
+**engelleme** güvenlik duvarı kurallarını siler, **panel IP izin listesini de temizler** (kısıt kalkar,
+denetim kaydına yazılır; listeyi sonra yeniden tanımlarsınız) ve bayrağı kendisi siler.
+
+> Panel IP izin listesi bozuk bir değer içeriyorsa panel güvenli yönde **kapalı kalır** (her adresi
+> reddeder) ve günlüğe bu bayrağı işaret eden bir hata yazar; çıkış yolu yine bu bayraktır.
 
 > Bu bayrak **parolayı sıfırlamaz**. Parolanızı unuttuysanız bir sonraki maddeye bakın.
 

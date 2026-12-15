@@ -107,4 +107,33 @@ public sealed class PanelIpAllowListLockoutTests : IDisposable
         await db.SaveChangesAsync();
         Assert.Empty(db.AuditLogs);
     }
+
+    [Fact]
+    public async Task CorruptStoredList_FailsClosed_InsteadOfThrowingOnEveryRequest()
+    {
+        db.Settings.Add(new AdaPanel.Core.Entities.PanelSetting { Key = PanelSettingKeys.AllowedIpAddresses, Value = "203.0.113.5,bozuk-adres", UpdatedAtUtc = DateTime.UtcNow });
+        await db.SaveChangesAsync();
+
+        // Eskiden InvalidOperationException fırlatıp her isteği 500'e düşürüyordu; şimdi güvenli yönde KAPALI.
+        Assert.False(await servis.IsIpAllowedAsync("203.0.113.5"));
+        Assert.False(await servis.IsIpAllowedAsync("198.51.100.7"));
+
+        // Kurtarma yolu listeyi temizler ve kısıt kalkar.
+        await AccessRecoveryAllowList.ClearAsync(db);
+        await db.SaveChangesAsync();
+        Assert.True(await servis.IsIpAllowedAsync("198.51.100.7"));
+    }
+
+    [Theory]
+    [InlineData("file_unreadable")]
+    [InlineData("bytes_field_missing")]
+    [InlineData("header_missing")]
+    [InlineData("scan_limit")]
+    [InlineData("logging_unavailable")]
+    public void AttentionReasons_AreShownAsText_NotRawCodes(string code)
+    {
+        var text = AdaPanel.Infrastructure.Advisor.AttentionService.DescribeTrafficReason(code);
+        Assert.DoesNotContain("_", text);
+        Assert.NotEqual("bilinmeyen sebep", text);
+    }
 }

@@ -153,12 +153,18 @@ Bu dosyayı oluşturup **AdaPanel servisini yeniden başlatın**. Panel açılı
 * brute-force IP engellerini kaldırır,
 * panelin kendi **engelleme** güvenlik duvarı kurallarını kaldırır (yanlışlıkla panel portunu ya da
   uzak masaüstünü engellemiş olabilirsiniz),
+* **panel IP izin listesini temizler** (liste yanlış kaydedilmişse kısıt kalkar; denetim kaydına
+  yazılır, listeyi sonra yeniden tanımlarsınız),
 * sonra bayrağı **siler**.
 
 Dosyayı oluşturmak yönetici ACL'i gerektirir; sunucuya erişimi olan kişi zaten paneli
 sıfırlayabilirdi, yeni bir açık doğmaz.
 
 > Bu bayrak **parolayı sıfırlamaz** — yalnız kilitleri ve engelleri açar.
+
+> **İzin listesine `127.0.0.1` eklemeyin.** Panel öndeki bir ters vekilin (Nginx, IIS ARR) arkasındaysa
+> dışarıdan gelen her istek paneli 127.0.0.1 olarak görür; bu adresi listeye eklemek herkese kapıyı açar.
+> Panel kaydederken sizin sunucuya görünen adresinizi listede arar; yoksa kaydı reddeder.
 
 ### Parolanızı unutursanız
 

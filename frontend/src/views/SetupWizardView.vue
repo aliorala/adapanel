@@ -648,6 +648,7 @@
               <button v-if="!callerIpListed" type="button" class="compact" data-testid="security-add-caller-ip" @click="addCallerIpToList">{{ t("panel.security.addCallerIp") }}</button>
             </span>
             <span class="meta">{{ t("panel.security.callerIpWarning") }}</span>
+            <span v-if="hasLoopbackEntry" class="notice error" role="alert" data-testid="security-loopback-warning">{{ t("panel.security.loopbackWarning") }}</span>
           </label>
         </div>
         <div class="row-actions">
@@ -1873,6 +1874,10 @@ const callerIpListed = computed(() => {
   const entries = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
   return entries.length === 0 || entries.includes(callerIpAddress.value);
 });
+
+const hasLoopbackEntry = computed(() => securityForm.allowedIpAddressesText.split(/[\n,]/g)
+  .map((item) => item.trim().toLowerCase())
+  .some((item) => item === "127.0.0.1" || item === "::1" || item === "localhost"));
 
 function addCallerIpToList() {
   if (!callerIpAddress.value || callerIpListed.value) return;

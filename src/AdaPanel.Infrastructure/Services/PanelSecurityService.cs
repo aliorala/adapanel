@@ -15,7 +15,8 @@ namespace AdaPanel.Infrastructure.Services;
 public sealed partial class PanelSecurityService(
     AdaPanelDbContext dbContext,
     IAuditService auditService,
-    IOptions<PanelRuntimeOptions> runtimeOptions) : IPanelSecurityService
+    IOptions<PanelRuntimeOptions> runtimeOptions,
+    Microsoft.Extensions.Logging.ILogger<PanelSecurityService>? logger = null) : IPanelSecurityService
 {
     private readonly PanelRuntimeOptions runtimeOptions = runtimeOptions.Value;
 
@@ -51,9 +52,11 @@ public sealed partial class PanelSecurityService(
             .ToArray();
 
         // KENDİNİ KİLİTLEME KORUMASI: liste doluysa KAYDEDENİN sunucunun gördüğü adresi listede
-        // olmak zorunda. Aksi hâlde kayıt anında yönetici panelin dışında kalır; ters vekil
-        // olmadığı için konsoldan (127.0.0.1) bile girilemez. Adres bilinmiyorsa da reddedilir
-        // (kapalı kalan taraf: bilmediğimiz adresi "izinli" saymayız). Kayıt YAZILMADAN reddedilir.
+        // olmak zorunda. Aksi hâlde kayıt anında yönetici panelin dışında kalır. Loopback (127.0.0.1)
+        // için ÖZEL İSTİSNA YOKTUR: panel öndeki bir ters vekilin arkasındaysa dışarıdan gelen her istek
+        // 127.0.0.1 görünür, yani loopback'i "yerel" saymak herkese kapıyı açardı. Kilitlenen yönetici
+        // için çıkış yolu erişim kurtarma bayrağıdır (recover-access.flag, izin listesini de temizler).
+        // Adres bilinmiyorsa da reddedilir (kapalı kalan taraf). Kayıt YAZILMADAN reddedilir.
         if (normalizedIps.Length > 0 && !ContainsAddress(normalizedIps, ipAddress))
         {
             throw new AppException("security.ip_self_lockout", 400, 400, ipAddress ?? string.Empty);
@@ -86,7 +89,21 @@ public sealed partial class PanelSecurityService(
 
     public async Task<bool> IsIpAllowedAsync(string? ipAddress, CancellationToken cancellationToken = default)
     {
-        var allowedIpAddresses = await GetAllowedIpAddressesAsync(cancellationToken);
+        string[] allowedIpAddresses;
+        try
+        {
+            allowedIpAddresses = await GetAllowedIpAddressesAsync(cancellationToken);
+        }
+        catch (InvalidOperationException exception)
+        {
+            // Saklı liste BOZUK (geçersiz adres). Her isteği 500'e düşürmek de, kısıtı sessizce kaldırmak da
+            // yanlış: GÜVENLİ YÖNDE KAPALI kalırız (kimseyi içeri almayız) ve nedeni ile çıkış yolunu söyleriz.
+            if (logger is not null) Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, exception,
+                "Panel IP izin listesi bozuk (geçersiz adres): bütün adresler reddediliyor. Çıkış yolu: sunucuda " +
+                "'config\\recover-access.flag' dosyasını oluşturup servisi yeniden başlatın; bayrak izin listesini temizler.");
+            return false;
+        }
+
         if (allowedIpAddresses.Length == 0)
         {
             return true;

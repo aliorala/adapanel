@@ -288,7 +288,7 @@ public sealed class AttentionService(
                         Severity = "warning",
                         TitleKey = "attention.subscription.trafficUnmeasured",
                         DescriptionKey = "attention.subscription.trafficUnmeasured.desc",
-                        Detail = string.Join(", ", unmeasured.SelectMany(item => item.TrafficUnmeasured!.Reasons.Split(',', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal)),
+                        Detail = string.Join(", ", unmeasured.SelectMany(item => item.TrafficUnmeasured!.Reasons.Split(',', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal).Select(DescribeTrafficReason)),
                         AffectedCount = unmeasured.Length,
                         Section = "accounts"
                     });
@@ -395,5 +395,16 @@ public sealed class AttentionService(
         "critical" => 0,
         "warning" => 1,
         _ => 2
+    };
+
+    /// <summary>Trafik ölçülemedi sebep kodunu okunur metne çevirir (ham kod kullanıcıya gösterilmez).</summary>
+    internal static string DescribeTrafficReason(string code) => code switch
+    {
+        "file_unreadable" => "günlük dosyası okunamadı",
+        "bytes_field_missing" => "günlükte sc-bytes alanı yok",
+        "header_missing" => "günlük başlığı (#Fields) yok",
+        "scan_limit" => "okuma sınırına ulaşıldı",
+        "logging_unavailable" => "site günlüğü kapalı, W3C değil ya da merkezî",
+        _ => "bilinmeyen sebep"
     };
 }
