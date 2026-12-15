@@ -4128,6 +4128,7 @@
   "software.remove.data_restore_failed": "Kaldırma sırasında kenara alınan veri yerine konamadı. Veri SİLİNMEDİ; hata ayrıntısındaki kurtarma yolundan alabilirsiniz.",
   "software.update_failed_previous_running": "Güncelleme başarısız oldu; ESKİ SÜRÜM geri yüklendi ve çalışıyor. Verileriniz yerinde. Not: yeni sürüm veri şemasını yükselttiyse eski sürüm veriyi açamayabilir; bu durumda hata ayrıntısına bakın.",
   "software.update_rollback_failed": "Güncelleme başarısız oldu ve eski sürümün çalıştığı doğrulanamadı. Eski sürüm ve verileriniz SİLİNMEDİ; yol hata ayrıntısında yazıyor. Panel yeniden açıldığında toparlama yeniden denenir. Yeni sürüm veri şemasını yükselttiyse eski sürüm veriyi açamayabilir.",
+  "software.recovery_no_program": "Klasörde program dosyası yok; geri getirilecek ya da ölçülecek bir servis bulunamadı. Bileşeni Yazılım sayfasından yeniden kurun (veriniz korunur).",
   "software.update_pending_recovery": "Bu bileşenin yarım kalmış bir işlemi var ve henüz toparlanmadı. Panel açılırken otomatik denenir; dosyalar kullanımdaysa Günlükler'de neden yazar. Önce o sorunu giderip paneli yeniden başlatın.",
   "panel.software.removal.dataKept": "Veri korunur ve şu konumda kalır: {paths}",
   "software.update_backup_failed": "PostgreSQL güncellenmeden önce tüm veritabanlarının yedeği alınmalı ve alınamadı; hiçbir şey değiştirilmedi. Ayrıntıya bakın.",

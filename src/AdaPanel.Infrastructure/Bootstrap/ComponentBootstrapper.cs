@@ -1055,7 +1055,15 @@ public sealed class ComponentBootstrapper(
             {
                 // Onceki bir kurulumdan kalma calisan surec (orn. Stalwart) dosyalari kilitliyorsa
                 // serbest birak ki yeniden kurulumda dosyalar uzerine yazilabilsin.
-                await StopManagedRuntimeAsync(component.ServiceName, installDirectory, cancellationToken);
+                //
+                // B1: servis DURDURMA ya da veriyi KENARA ALMA düşerse (eskiden) servis kapalı kalıyordu ve kayıt
+                // "kurulu" görünüyordu. Güncellemeden önce çalışıyorduysa yeniden başlatılıp ÖLÇÜLÜR; başlatılamazsa
+                // "eski sürüm çalışıyor" DENMEZ (software.update_rollback_failed).
+                var hadPreviousProgram = Directory.Exists(installDirectory) && HasProgramFiles(component.Id, installDirectory);
+                if (hadPreviousProgram && !string.IsNullOrWhiteSpace(component.ServiceName))
+                {
+                    stagedOutcome.ServiceWasRunning = await Runtime.GetStateAsync(component.ServiceName, cancellationToken) != RuntimeState.Stopped;
+                }
 
                 // VERI KORUMASI — bu satirlarin sirasi kritiktir. Asagidaki DeleteManagedPath kurulum
                 // dizinini KOMPLE siler; veritabani motorlarinin veri klasoru (data/) KURULUM DIZININ
@@ -1063,7 +1071,14 @@ public sealed class ComponentBootstrapper(
                 // yok olurdu. postInstall icindeki "veri varsa dokunma" korumalari BURADAN SONRA
                 // calistigi icin ise yaramaz — veri o noktada zaten silinmis olur.
                 // Cozum: veri klasorlerini silmeden ONCE kenara al, kurulumdan SONRA geri koy.
-                var preserved = PreserveDataDirectories(component, installDirectory);
+                var preserved = await StopAndSetAsideAsync(
+                    component,
+                    stagedOutcome,
+                    hadPreviousProgram,
+                    stopAsync: ct => StopManagedRuntimeAsync(component.ServiceName, installDirectory, ct),
+                    preserve: () => PreserveDataDirectories(component, installDirectory),
+                    restoreOldAsync: () => RestorePreviousRuntimeAsync(component, installDirectory, generatedPassword, true, CancellationToken.None),
+                    cancellationToken);
                 cleanupPath = installDirectory;
                 stateRestored = false;
 
@@ -1575,6 +1590,11 @@ public sealed class ComponentBootstrapper(
         var password = ReadGeneratedPassword(row.ProtectedConfigurationJson);
         if (string.IsNullOrWhiteSpace(password)) password = ReadPreservedState(componentId)?.GeneratedPassword ?? string.Empty;
 
+        // B3: klasörde program YOKSA geri getirilecek/ölçülecek bir servis de yoktur; "Kurulu" yazmak yalan olur.
+        if (!HasProgramFiles(componentId, row.InstallDir))
+            throw new AppException("software.recovery_no_program", 409, 409,
+                $"Component={componentId}\r\nInstallDir={row.InstallDir}\r\nThe folder has no program files, so no service could be restored or measured.");
+
         await RestorePreviousRuntimeAsync(component, row.InstallDir, password, startIfStopped, cancellationToken);
 
         row.Status = ComponentInstallStatus.Installed;
@@ -1699,6 +1719,57 @@ public sealed class ComponentBootstrapper(
         public bool ServiceWasRunning { get; set; } = true;
     }
 
+    /// <summary>
+    /// Yerinde (kurucu/MSI) güncellemenin ilk yıkıcı olmayan adımı: servisi durdur, veriyi kenara al. İKİSİNDEN BİRİ düşerse
+    /// program ve veri yerinde kalmıştır (kenara alma kendi yarım taşımasını geri koyar); ama servis durmuş olabilir.
+    /// Güncellemeden ÖNCE çalışıyorduysa yeniden başlatılıp ölçülür; bilerek kapalıysa dokunulmaz.
+    /// </summary>
+    internal async Task<ComponentStatePreservation> StopAndSetAsideAsync(
+        ComponentManifestItemDto component,
+        StagedReplacementOutcome outcome,
+        bool hadPrevious,
+        Func<CancellationToken, Task> stopAsync,
+        Func<ComponentStatePreservation> preserve,
+        Func<Task> restoreOldAsync,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await stopAsync(cancellationToken);
+            return preserve();
+        }
+        catch (Exception setAsideError)
+        {
+            if (!hadPrevious)
+            {
+                throw;
+            }
+
+            outcome.PreviousUntouched = true;
+            if (!outcome.ServiceWasRunning)
+            {
+                // Güncellemeden önce de kapalıydı (bilerek): başlatılmaz.
+                throw;
+            }
+
+            try
+            {
+                await restoreOldAsync();
+                outcome.PreviousRunning = true;
+            }
+            catch (Exception restoreError)
+            {
+                outcome.PreviousRunning = false;
+                logger.LogError(restoreError, "Component {ComponentId}: the service could not be restarted after the update step failed.", component.Id);
+                throw new AppException("software.update_rollback_failed", 500, 500,
+                    $"The update did not start (program and data were not changed) but the previous version could not be confirmed running again at '{component.Id}'. " +
+                    $"Update error: {setAsideError.Message}. Restart error: {restoreError.Message}");
+            }
+
+            throw;
+        }
+    }
+
     private string SwapJournalRoot()
         => Path.Combine(Environment.ExpandEnvironmentVariables(runtimeOptions.DataRoot), "config", "component-swaps");
 
@@ -1717,10 +1788,22 @@ public sealed class ComponentBootstrapper(
         Func<Task> restoreOldAsync,
         CancellationToken cancellationToken)
     {
-        var hadPrevious = Directory.Exists(installDirectory) && HasProgramFiles(component.Id, installDirectory);
-        var priorState = hadPrevious ? await Runtime.GetStateAsync(component.ServiceName, cancellationToken) : RuntimeState.Running;
-        outcome.ServiceWasRunning = priorState != RuntimeState.Stopped;
-        var swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory, component.ServiceName, outcome.ServiceWasRunning);
+        bool hadPrevious;
+        ComponentSwap swap;
+        try
+        {
+            hadPrevious = Directory.Exists(installDirectory) && HasProgramFiles(component.Id, installDirectory);
+            var priorState = hadPrevious ? await Runtime.GetStateAsync(component.ServiceName, cancellationToken) : RuntimeState.Running;
+            outcome.ServiceWasRunning = priorState != RuntimeState.Stopped;
+            swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory, component.ServiceName, outcome.ServiceWasRunning);
+        }
+        catch
+        {
+            // B2: durum okunamadı / günlük açılamadı: eski klasöre HİÇ dokunulmadı. Eskiden bu hata "Failed" yazdırıyor ve
+            // sağlam eski sürümü panelden yönetilemez yapıyordu; artık kayıt Installed + LastError kalır.
+            outcome.PreviousUntouched = true;
+            throw;
+        }
 
         try
         {
@@ -1737,7 +1820,20 @@ public sealed class ComponentBootstrapper(
         }
 
         // Bundan sonra ölüm, açılışta servisin yeniden kurulmasını gerektirir.
-        swap.MarkRuntimeStopping();
+        try
+        {
+            swap.MarkRuntimeStopping();
+        }
+        catch
+        {
+            // B2: günlük "durduruluyor" diye işaretlenemedi: servise ve klasöre henüz dokunulmadı; hazırlık klasörü bırakılır.
+            try { swap.Abandon(); }
+            catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
+            outcome.PreviousRunning = hadPrevious;
+            outcome.PreviousUntouched = true;
+            throw;
+        }
+
         try
         {
             await stopRuntimeAsync(cancellationToken);
@@ -1835,7 +1931,7 @@ public sealed class ComponentBootstrapper(
     /// Kurulum/güncelleme hatasını kaydeder. Eski sürüm yerinde çalışıyorsa kayıt "Kurulu" kalır (yalnız son hata yazılır):
     /// çalışan bir bileşeni "başarısız" göstermek yanlış alarm ve gereksiz yeniden kurulumdur.
     /// </summary>
-    private async Task RecordInstallFailureAsync(
+    internal async Task RecordInstallFailureAsync(
         ComponentManifestItemDto component,
         string installDirectory,
         InstalledComponent? previous,

@@ -4128,6 +4128,7 @@
   "software.remove.data_restore_failed": "Data set aside during removal could not be put back. It was NOT deleted; take it from the recovery path in the error details.",
   "software.update_failed_previous_running": "The update failed; the PREVIOUS VERSION was restored and is running. Your data is intact. Note: if the new version upgraded the data format, the previous version may not be able to open it; see the error details.",
   "software.update_rollback_failed": "The update failed and the previous version could not be confirmed running. The previous version and your data were NOT deleted; the path is in the error details. Recovery is retried when the panel starts. If the new version upgraded the data format, the previous version may not open it.",
+  "software.recovery_no_program": "The folder has no program files, so there is no service to restore or measure. Reinstall the component from the Software page (your data is kept).",
   "software.update_pending_recovery": "This component has an unfinished operation that has not been recovered yet. Recovery is tried when the panel starts; if files are in use, the Logs say why. Fix that, then restart the panel.",
   "panel.software.removal.dataKept": "Data is kept and stays at: {paths}",
   "software.update_backup_failed": "A backup of all databases must be made before updating PostgreSQL and it could not be made; nothing was changed. See the details.",
