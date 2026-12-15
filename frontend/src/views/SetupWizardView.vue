@@ -1560,6 +1560,8 @@ async function loadDashboardData() {
    */
   if (customer || reseller) {
     await subscriptionStore.fetchMine();
+    // Askı kalkınca/gelince ekran sayfa yenilenmeden yetişsin (60 sn + sekme odağı).
+    subscriptionStore.startAutoRefresh();
   } else {
     subscriptionStore.reset();
   }
@@ -1865,8 +1867,6 @@ async function loadPanelUpdate() {
   }
 }
 
-async function saveSecuritySettings() {
-  try {
 const callerIpAddress = computed(() => authStore.securitySettings?.callerIpAddress ?? "");
 const callerIpListed = computed(() => {
   const entries = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
@@ -1879,6 +1879,8 @@ function addCallerIpToList() {
   securityForm.allowedIpAddressesText = current ? `${current}\n${callerIpAddress.value}` : callerIpAddress.value;
 }
 
+async function saveSecuritySettings() {
+  try {
     const allowedIpAddresses = securityForm.allowedIpAddressesText.split(/[\n,]/g).map((item) => item.trim()).filter(Boolean);
     const previousPath = readSecureEntryPath();
     const updated = await authStore.updateSecuritySettings({
