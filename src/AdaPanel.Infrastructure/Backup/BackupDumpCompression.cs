@@ -198,6 +198,12 @@ public static class BackupDumpCompression
     /// <exception cref="AppException">
     /// <c>backup.archive_corrupt</c> — arşiv bozuk/kesilmiş, açılamadı.
     /// </exception>
+    private static FileStream OpenSecureTarget(string targetPath)
+    {
+        if (File.Exists(targetPath)) File.Delete(targetPath);
+        return AdaPanel.Infrastructure.Support.SecureTempFile.Create(targetPath);
+    }
+
     public static async Task DecompressFileAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default)
     {
         var format = DetectFormat(sourcePath);
@@ -205,7 +211,8 @@ public static class BackupDumpCompression
         try
         {
             await using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, BufferSize, useAsync: true))
-            await using (var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, useAsync: true))
+            // AÇILMIŞ düz metin: kiracıya kapalı DACL ile (bkz. SecureTempFile).
+            await using (var target = OpenSecureTarget(targetPath))
             {
                 switch (format)
                 {

@@ -1317,6 +1317,8 @@ public sealed class AutomationService(
                 BackupRemoteUserName = state.BackupRemoteUserName,
                 BackupRemoteRegion = state.BackupRemoteRegion,
                 BackupRemotePasswordSet = !string.IsNullOrWhiteSpace(state.BackupRemotePasswordProtected),
+                BackupRemoteSingleObject = BackupRemoteAddress.IsSingleObject(
+                    state.BackupTargetType, state.BackupRemoteUrl, state.BackupRemoteUserName),
                 AlertsEnabled = state.AlertsEnabled,
                 DiskUsageThresholdPercent = state.DiskUsageThresholdPercent,
                 CertExpiryWarningDays = state.CertExpiryWarningDays,

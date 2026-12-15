@@ -67,6 +67,9 @@ internal sealed class RoutingBackupFtpCommands(IBackupFtpCommands plain, IBackup
 
     public Task<FtpCommandResult> RemoveDirectoryAsync(Uri directoryUri, NetworkCredential credential, CancellationToken cancellationToken)
         => For(directoryUri).RemoveDirectoryAsync(directoryUri, credential, cancellationToken);
+
+    public Task<FtpCommandResult> DownloadFileAsync(Uri uri, NetworkCredential credential, Stream destination, CancellationToken cancellationToken)
+        => For(uri).DownloadFileAsync(uri, credential, destination, cancellationToken);
 }
 
 /// <summary>
@@ -212,6 +215,32 @@ internal sealed class FluentFtpBackupCommands(IBackupFtpAddressPinner pinner) : 
         catch (Exception exception)
         {
             return FtpCommandResult.Fail(FtpCommandResult.NoReplyCode, exception.Message.Trim());
+        }
+    }
+
+    /// <summary>FTPS indirme: pinned IP, AUTH TLS zorunlu, sertifika özgün ada karşı doğrulanır (BackupFtpsClient).</summary>
+    public async Task<FtpCommandResult> DownloadFileAsync(Uri uri, NetworkCredential credential, Stream destination, CancellationToken cancellationToken)
+    {
+        var address = await pinner.ResolveAsync(uri, cancellationToken);
+        using var total = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        total.CancelAfter(TimeSpan.FromHours(2));
+        await using var client = BackupFtpsClient.Create(uri, address, credential, CommandTimeout);
+        try
+        {
+            await client.Connect(total.Token);
+            var ok = await client.DownloadStream(destination, BackupFtpsClient.RemotePath(uri), 0, null, total.Token);
+            return ok ? FtpCommandResult.Ok(226, string.Empty) : FtpCommandResult.Fail(FtpCommandResult.NoReplyCode, "FTPS download did not complete.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            var code = exception is FluentFTP.Exceptions.FtpCommandException command && int.TryParse(command.CompletionCode, out var parsed)
+                ? parsed
+                : FtpCommandResult.NoReplyCode;
+            return FtpCommandResult.Fail(code, exception.Message.Trim());
         }
     }
 

@@ -43,6 +43,8 @@ export type AutomationSettings = {
   backupRemoteUserName: string;
   backupRemoteRegion: string;
   backupRemotePasswordSet: boolean;
+  /** Kayıtlı uzak adres TEK nesneyi gösteriyor: her yedek aynı adrese yazılır, uzakta yalnız son yedek kalır. */
+  backupRemoteSingleObject?: boolean;
   logCleanupEnabled: boolean;
   logRetentionDays: number;
   /** Kurulu bileşenler için günlük güncelleme kontrolü (varsayılan açık). */

@@ -65,6 +65,14 @@ internal interface IBackupFtpCommands
     /// "boştu ama silinemedi" ile "dolu olduğu için silinmedi" ayrı şeylerdir.
     /// </remarks>
     Task<FtpCommandResult> RemoveDirectoryAsync(Uri directoryUri, NetworkCredential credential, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// RETR: uzak dosyayı <paramref name="destination"/> akışına yazar (uzak kopyadan geri yükleme).
+    /// Başarısızlık istisna DEĞİL, kodu taşıyan sonuçtur; yarım yazılmış akışı çağıran siler. İptal fırlatır.
+    /// Varsayılan uygulama yoktur: indirmeyi destekleyen uygulama geçersiz kılar (yoksa sessiz başarı DEĞİL, hata).
+    /// </summary>
+    Task<FtpCommandResult> DownloadFileAsync(Uri uri, NetworkCredential credential, Stream destination, CancellationToken cancellationToken)
+        => Task.FromResult(FtpCommandResult.Fail(FtpCommandResult.NoReplyCode, "download not supported by this FTP implementation"));
 }
 
 #pragma warning disable SYSLIB0014
@@ -120,6 +128,33 @@ internal sealed class FtpWebRequestCommands(IBackupFtpAddressPinner? pinner = nu
             deadline.ThrowIfExpired();
             var (code, description) = Read(exception);
             return FtpCommandResult.Fail(code, description);
+        }
+    }
+
+    /// <summary>Uzak dosyayı indirir (pinned adres, boşta kalma zaman aşımı). Yeniden deneme YOK: akış yarım yazılmış olabilir.</summary>
+    public async Task<FtpCommandResult> DownloadFileAsync(Uri uri, NetworkCredential credential, Stream destination, CancellationToken cancellationToken)
+    {
+        var request = Create(await PinAsync(uri, cancellationToken), WebRequestMethods.Ftp.DownloadFile, credential);
+        request.UseBinary = true;
+        request.ReadWriteTimeout = (int)CommandTimeout.TotalMilliseconds;
+        using var deadline = new FtpRequestDeadline(request, TimeSpan.FromHours(2), cancellationToken);
+        try
+        {
+            using var response = (FtpWebResponse)await request.GetResponseAsync();
+            await using var source = response.GetResponseStream();
+            await source.CopyToAsync(destination, 81920, cancellationToken);
+            return FtpCommandResult.Ok((int)response.StatusCode, Describe(response.StatusDescription));
+        }
+        catch (WebException exception)
+        {
+            deadline.ThrowIfExpired();
+            cancellationToken.ThrowIfCancellationRequested();
+            var (code, description) = Read(exception);
+            return FtpCommandResult.Fail(code, description);
+        }
+        catch (IOException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return FtpCommandResult.Fail(FtpCommandResult.NoReplyCode, exception.Message.Trim());
         }
     }
 

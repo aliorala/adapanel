@@ -735,14 +735,7 @@ public sealed class BackupRemoteLayoutTests
 
         Assert.True(sonuc.Success);
         var gun = DateTime.Now.ToString("yyyy-MM-dd");
-        Assert.Equal(
-            new[]
-            {
-                $"MKCOL https://bulut.ornek.com/dav/yedek/{gun}/",
-                $"MKCOL https://bulut.ornek.com/dav/yedek/{gun}/connection-test/",
-                $"PUT https://bulut.ornek.com/dav/yedek/{gun}/connection-test/adapanel-connection-test.txt"
-            },
-            kayitci.Istekler);
+        AssertConnectionTestRequests(kayitci.Istekler, $"https://bulut.ornek.com/dav/yedek/{gun}");
     }
 
     [Fact]
@@ -805,14 +798,20 @@ public sealed class BackupRemoteLayoutTests
 
         Assert.True(sonuc.Success);
         var gun = DateTime.Now.ToString("yyyy-MM-dd");
-        Assert.Equal(
-            new[]
-            {
-                $"MKCOL https://bulut.ornek.com/dav/{sonParca}/{gun}/",
-                $"MKCOL https://bulut.ornek.com/dav/{sonParca}/{gun}/connection-test/",
-                $"PUT https://bulut.ornek.com/dav/{sonParca}/{gun}/connection-test/adapanel-connection-test.txt"
-            },
-            kayitci.Istekler);
+        AssertConnectionTestRequests(kayitci.Istekler, $"https://bulut.ornek.com/dav/{sonParca}/{gun}");
+    }
+
+    /// <summary>
+    /// Test yedeğin adına YAZMAZ: gün/connection-test klasöründe tek kullanımlık adla PUT, ardından
+    /// aynı adrese DELETE (H1 madde 4).
+    /// </summary>
+    private static void AssertConnectionTestRequests(IReadOnlyList<string> istekler, string gunAdresi)
+    {
+        Assert.Equal(4, istekler.Count);
+        Assert.Equal($"MKCOL {gunAdresi}/", istekler[0]);
+        Assert.Equal($"MKCOL {gunAdresi}/connection-test/", istekler[1]);
+        Assert.StartsWith($"PUT {gunAdresi}/connection-test/adapanel-connection-test-", istekler[2], StringComparison.Ordinal);
+        Assert.Equal("DELETE " + istekler[2]["PUT ".Length..], istekler[3]);
     }
 
     /// <summary>
@@ -833,8 +832,11 @@ public sealed class BackupRemoteLayoutTests
             RemoteUrl = $"https://bulut.ornek.com/dav/{dosya}"
         }, alan.Iptal);
 
+        // Adres tek bir yedek dosyasını gösterir: test o dosyaya ASLA yazmaz (H1 madde 4),
+        // yalnız okuma yoklaması yapar ve "yazma denenmedi" der.
         Assert.True(sonuc.Success);
-        Assert.Equal(new[] { $"PUT https://bulut.ornek.com/dav/{dosya}" }, kayitci.Istekler);
+        Assert.Equal("backup.remote_test.write_not_attempted", sonuc.Message);
+        Assert.Equal(new[] { $"HEAD https://bulut.ornek.com/dav/{dosya}" }, kayitci.Istekler);
     }
 
     // =======================================================================================

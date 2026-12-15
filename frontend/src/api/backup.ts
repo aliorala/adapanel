@@ -76,6 +76,10 @@ export type BackupRecord = {
   remoteMissing: boolean;
   /** Uzak kopyanın en son ne zaman ölçüldüğü; null = hiç doğrulanmadı. */
   remoteVerifiedUtc: string | null;
+  /** Abonelik yedeğinin aboneliği/programı yok: hiçbir saklama kuralı kendiliğinden silmez. */
+  orphaned?: boolean;
+  /** Zincirde dayandığı bir halka bozuk ölçülmüş: kendi dosyası sağlam olsa da geri yüklenemez. */
+  chainBroken?: boolean;
 };
 
 /** "Yedekleri doğrula" sonucunda sorunlu bulunan tek bir kayıt. */
@@ -110,6 +114,10 @@ export type BackupVerificationResult = {
    * DEĞİLDİR: burada dosya yerinde, içi yok — çözümü de farklıdır (yedeği yeniden al).
    */
   unsound: number;
+  /** Doğrulanamayan kayıt sayısı (şifreli ve parola yok/yanlış, dosya okunamadı): "sağlam" DEĞİLDİR. */
+  unverifiable?: number;
+  /** Bozuk bir halkaya dayandığı için geri yüklenemez hâle gelen sonraki artımsal halkalar. */
+  chainAffected?: number;
   issues: BackupVerificationIssue[];
   orphans: BackupOrphan[];
   /** Yetim taraması YAPILAMAYAN hedefler; boş yetim listesi "yetim yok" demek değildir. */
@@ -126,6 +134,7 @@ export type BackupChainLink = {
   size: number;
   /** Halkanın dosyası GERÇEKTEN yerinde mi (kayıt duruyor ama dosya silinmiş olabilir). */
   available: boolean;
+  localMissing?: boolean;
 };
 
 /**
@@ -515,6 +524,8 @@ export type SubscriptionBackupSchedule = {
   remoteRegion: string;
   /** Parolanın KENDİSİ asla dönmez; yalnız kayıtlı olup olmadığı bilinir. */
   remotePasswordSet: boolean;
+  /** Kayıtlı uzak adres tek nesneyi gösteriyor: her yedek aynı adrese yazılır, uzakta yalnız son yedek kalır. */
+  remoteSingleObject?: boolean;
   lastRunUtc: string | null;
   /** "" | "completed" | "completed_with_errors" | "failed". */
   lastStatus: string;

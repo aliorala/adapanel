@@ -25,6 +25,17 @@ public sealed class BackupRecordDto
     public string RemoteUri { get; set; } = string.Empty;
 
     /// <summary>
+    /// Uzak nesnenin TEK YÖNLÜ parmak izi: ayardaki adresin SORGUSUNU da kapsar (RemoteUri sorguyu ve
+    /// kimliği bilerek atar). Aynı yol + farklı sorgu (?user=a / ?user=b) farklı nesnedir; "üstüne
+    /// yazıldı" kararı bununla verilir. Sır içermez (geri çevrilemez, kısaltılmış). Boşsa (eski kayıt)
+    /// "üstüne yazıldı" denmez.
+    /// </summary>
+    public string RemoteObjectKey { get; set; } = string.Empty;
+
+    /// <summary>http/webdav adresi sorgu içeriyordu (RemoteUri sorguyu saklamaz): uzak silme denenmez, söylenir.</summary>
+    public bool RemoteUriHadQuery { get; set; }
+
+    /// <summary>
     /// Yedek dosyası AES-256-GCM ile şifreli mi (dosya adı <c>.enc</c> ile biter).
     /// <para>
     /// Bu alan EKRAN İÇİNDİR; geri yüklerken biçim kararı dosyanın kendi başlığından verilir
@@ -184,6 +195,13 @@ public sealed class BackupRecordDto
     public string IntegrityState { get; set; } = BackupIntegrity.Unknown;
 
     /// <summary>
+    /// "Bozuk" damgasını KİM yazdı: "verify" (Yedekleri doğrula) ya da "create" (oluşturma anı ölçümü).
+    /// Boş = bilinmiyor (eski kayıt). Bozuk damgası yalnız onu yazan doğrulama düzelmiş görürse kalkar;
+    /// oluşturmada bozuk ölçülen ya da kaynağı bilinmeyen kayıt, sonradan şifrelenip özeti alınsa da KORUNUR.
+    /// </summary>
+    public string IntegritySource { get; set; } = string.Empty;
+
+    /// <summary>
     /// Arşivin oluşturma anındaki içerik damgası (<c>sha256:…</c>). Okuma anında doğrulanır.
     /// </summary>
     /// <remarks>
@@ -271,4 +289,18 @@ public sealed class BackupRecordDto
     /// Abonelik yedeğinde ekranda "8 öğe" demeyi mümkün kılar; 0 = ölçülmedi.
     /// </summary>
     public int ItemCount { get; set; }
+
+    /// <summary>
+    /// SAHİPSİZ abonelik yedeği: abonelik yedeğinin aboneliği ya da saklama programı artık yok.
+    /// Hiçbir saklama kuralı bu kaydı kendiliğinden silmez (genel süre abonelik yedeğine
+    /// dokunmaz); disk dolarsa silme kararı yöneticinindir. Diskte SAKLANMAZ, liste anında
+    /// türetilir (<c>BackupController</c>).
+    /// </summary>
+    public bool Orphaned { get; set; }
+
+    /// <summary>
+    /// Zincirde bu halkadan ÖNCE gelen (dayandığı) bir halka bozuk ölçülmüş: kendi dosyası sağlam
+    /// olsa bile bu halka geri yüklenemez. Diskte saklanmaz, liste anında türetilir.
+    /// </summary>
+    public bool ChainBroken { get; set; }
 }

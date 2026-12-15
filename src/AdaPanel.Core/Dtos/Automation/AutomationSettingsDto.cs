@@ -84,6 +84,13 @@ public sealed class AutomationSettingsDto
     /// <summary>Parola/gizli anahtar kayıtlı mı (değer asla geri dönmez).</summary>
     public bool BackupRemotePasswordSet { get; set; }
 
+    /// <summary>
+    /// Kayıtlı uzak adres TEK BİR NESNEYİ gösteriyor (http adresi dosya adı yer tutucusuz ve klasör
+    /// değil, anahtarsız/presigned S3 ya da ".zip" dosyasına sabit adres): her yedek aynı adrese
+    /// yazılır, uzakta yalnız SON yedek kalır. Sunucu hesaplar; ekran bunu açıkça uyarır.
+    /// </summary>
+    public bool BackupRemoteSingleObject { get; set; }
+
     /// <summary>Disk/sertifika uyarı bildirimleri açık mı.</summary>
     public bool AlertsEnabled { get; set; }
 

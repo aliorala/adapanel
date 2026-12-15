@@ -132,7 +132,7 @@ public sealed class BackupReconciliationTests
         Assert.Equal(1, sonuc.Checked);
         Assert.Equal(1, sonuc.MissingRemote);
         Assert.Equal(0, sonuc.Unreachable);
-        Assert.Equal("backup.verify.missing_remote", Assert.Single(sonuc.Issues).MessageKey);
+        Assert.Equal("backup.verify.missing_remote", Assert.Single(Sorunlar(sonuc)).MessageKey);
 
         // Olcum KAYDA islendi (bir daha ag istegi atmadan gorulebilsin diye).
         var kayit = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
@@ -175,7 +175,7 @@ public sealed class BackupReconciliationTests
         // (a) "YOK" DENMEDI.
         Assert.Equal(0, sonuc.MissingRemote);
         Assert.Equal(1, sonuc.Unreachable);
-        Assert.Equal("backup.verify.unreachable", Assert.Single(sonuc.Issues).MessageKey);
+        Assert.Equal("backup.verify.unreachable", Assert.Single(Sorunlar(sonuc)).MessageKey);
 
         // (b) KAYIT ISARETLENMEDI: ulasilamayan hedef, kaydi kayip damgalamaz.
         var kayit = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
@@ -202,7 +202,7 @@ public sealed class BackupReconciliationTests
         Assert.Equal(0, sonuc.MissingRemote);
         Assert.Equal(0, sonuc.MissingLocal);
         Assert.Equal(0, sonuc.Unreachable);
-        Assert.Empty(sonuc.Issues);
+        Assert.Empty(Sorunlar(sonuc));
         Assert.False((await servis.GetBackupsAsync(alan.Iptal)).Single().RemoteMissing);
     }
 
@@ -304,7 +304,7 @@ public sealed class BackupReconciliationTests
         Assert.Equal(0, sonuc.MissingRemote);
         Assert.Equal(1, sonuc.Unreachable);
 
-        var sorun = Assert.Single(sonuc.Issues);
+        var sorun = Assert.Single(Sorunlar(sonuc));
         Assert.Equal("backup.verify.unreachable", sorun.MessageKey);
 
         // Anlatinin tasidigi UC olgu da etiket-deger olarak duruyor: ne eksik, ne yapilmadi,
@@ -371,4 +371,8 @@ public sealed class BackupReconciliationTests
             Status = string.IsNullOrEmpty(uzak) ? "created" : "created_remote_synced"
         };
     }
+
+    /// <summary>Özetsiz zip için bilgi satırı (CRC denetlenmedi) bu testlerin konusu DEĞİL; uzak sonuçları ölçülür.</summary>
+    private static IEnumerable<BackupVerificationIssueDto> Sorunlar(BackupVerificationResultDto sonuc) =>
+        sonuc.Issues.Where(sorun => sorun.MessageKey != "backup.verify.crc_not_checked");
 }

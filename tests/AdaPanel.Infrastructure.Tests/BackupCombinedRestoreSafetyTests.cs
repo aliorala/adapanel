@@ -130,8 +130,28 @@ public sealed class BackupCombinedRestoreSafetyTests
         Assert.Equal("restored_with_errors", persisted.Status);
         Assert.NotEmpty(persisted.PreservedPath);
         Assert.Contains(persisted.Warnings, warning => warning.MessageKey == "backup.restore_aborted");
+        // İçe aktarma başladıktan sonraki hata AYRI ve açık mesajla söylenir (dosyalar geri alınmaz).
+        Assert.Contains(persisted.Warnings, warning => warning.MessageKey == "backup.restore_database_partial");
         Assert.Equal("old data", await File.ReadAllTextAsync(Path.Combine(persisted.PreservedPath, "old.txt")));
     }
+    [Fact]
+    public async Task CancelledAfterDatabaseImportStartedWithEmptyLiveRootStillReportsPartialDatabase()
+    {
+        using var area = new GeciciAlan();
+        using var cancellation = new CancellationTokenSource();
+        var root = area.KlasorAc("wwwroot");   // canlı kök BOŞ: yana alınacak bir şey yok
+        var zip = area.BirlesikYedekUret(new Dictionary<string, string> { ["files/new.txt"] = "new data" },
+            new Dictionary<string, string> { ["databases/mariadb-shop.sql"] = "-- dump" });
+        var service = area.ServisKur(zip, root, new SahteVeritabaniServisi(_ =>
+        {
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        }));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RestoreAsync(new() { BackupId = "b1" }, cancellation.Token));
+        var persisted = Assert.Single(await service.GetBackupsAsync());
+        Assert.Contains(persisted.Warnings, warning => warning.MessageKey == "backup.restore_database_partial");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
