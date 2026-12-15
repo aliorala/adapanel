@@ -1692,6 +1692,9 @@ public sealed class ComponentBootstrapper(
         /// <summary>Hata sonrası ESKİ sürüm yerinde ve çalışır durumda (geri alma başarılı ya da hiç dokunulmadı).</summary>
         public bool PreviousRunning { get; set; }
 
+        /// <summary>Hazırlık/açma/özet aşamasında düştü: eski klasöre HİÇ dokunulmadı (eski sürüm de, program yoksa bile, olduğu gibi).</summary>
+        public bool PreviousUntouched { get; set; }
+
         /// <summary>Güncelleme öncesi servis çalışıyordu mu (bilerek kapalıysa geri alma onu başlatmaz).</summary>
         public bool ServiceWasRunning { get; set; } = true;
     }
@@ -1729,6 +1732,7 @@ public sealed class ComponentBootstrapper(
             try { swap.Abandon(); }
             catch (Exception abandonError) { logger.LogWarning(abandonError, "Staging folder cleanup failed for {ComponentId}", component.Id); }
             outcome.PreviousRunning = hadPrevious;
+            outcome.PreviousUntouched = true;
             throw;
         }
 
@@ -1840,7 +1844,9 @@ public sealed class ComponentBootstrapper(
         string error,
         CancellationToken cancellationToken)
     {
-        if (outcome.PreviousRunning && previous is { Status: ComponentInstallStatus.Installed })
+        // Eski sürüm sağlam kaldıysa (çalışıyor, ya da hiç değişmedi) kayıt Installed KALIR: Database/Mail/Stalwart/Cache/Nginx
+        // servisleri yalnız Installed kaydı yönetir; "Failed" yapmak çalışan bileşeni panelden yönetilemez kılar. Hata LastError'da görünür.
+        if ((outcome.PreviousRunning || outcome.PreviousUntouched || !installationFilesChanged) && previous is { Status: ComponentInstallStatus.Installed })
         {
             var current = await dbContext.InstalledComponents
                 .FirstOrDefaultAsync(item => item.ComponentId == component.Id, cancellationToken);
