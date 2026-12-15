@@ -1,3 +1,4 @@
+using System.Reflection;
 using AdaPanel.Core.Common;
 using AdaPanel.Core.Dtos.Sites;
 using AdaPanel.Core.Interfaces;
@@ -214,5 +215,50 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
         await k.RestoreAsync(eski, default);
         Assert.Contains("start:a.test", s.Calls);
         Assert.DoesNotContain("start:devir.test", s.Calls);
+    }
+
+    [Fact]
+    public async Task Site_hem_bayinin_hem_musterinin_kapsamindaysa_musterinin_aski_kalkinca_baslatilir()
+    {
+        var (k, scope, s) = Kur();
+        var bayi = Guid.NewGuid();
+        var musteri = Guid.NewGuid();
+        await scope.SetScopeAsync(bayi, ["ortak.test"], 5, 1024); // İLK kayıt bayide
+        await scope.SetScopeAsync(musteri, ["ortak.test"], 5, 1024);
+        s.Map["ortak.test"] = ("Started", true);
+        await k.CloseAsync(musteri, ["ortak.test"], default);
+        Assert.Equal("Stopped", s.Map["ortak.test"].State);
+        await k.RestoreAsync(musteri, default);
+        Assert.Equal("Started", s.Map["ortak.test"].State);
+    }
+
+    public class Okunamayan : DispatchProxy
+    {
+        public ICustomerScopeService Inner { get; set; } = null!;
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method!.Name is nameof(ICustomerScopeService.GetAssignedSitesAsync) or nameof(ICustomerScopeService.GetSiteOwnerUserIdAsync))
+            {
+                throw new IOException("kapsam okunamadi");
+            }
+
+            return method.Invoke(Inner, args);
+        }
+    }
+
+    [Fact]
+    public async Task Sahip_okunamazsa_site_yine_baslatilir_odeyen_musteri_kapali_kalmaz()
+    {
+        var (_, scope, s) = Kur();
+        var proxy = DispatchProxy.Create<ICustomerScopeService, Okunamayan>();
+        ((Okunamayan)(object)proxy).Inner = scope;
+        var k = new SubscriptionResourceSuspender(proxy, s, NullLogger<SubscriptionResourceSuspender>.Instance);
+        var user = Guid.NewGuid();
+        await scope.SetScopeAsync(user, ["x.test"], 5, 1024);
+        s.Map["x.test"] = ("Started", true);
+        await scope.SetSuspensionStateAsync(user, new SubscriptionSuspensionState { OpenBefore = { "site:x.test" } }, default);
+        s.Map["x.test"] = ("Stopped", false);
+        await k.RestoreAsync(user, default);
+        Assert.Equal("Started", s.Map["x.test"].State);
     }
 }

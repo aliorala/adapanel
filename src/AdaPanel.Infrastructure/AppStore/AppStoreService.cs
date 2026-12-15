@@ -448,6 +448,7 @@ public sealed class AppStoreService(
     {
         TemplateId = templateId,
         PreviousEntryCount = info?.EntryCount ?? moved?.Sidelined.Count ?? 0,
+        SkippedRules = moved?.SkippedRules.ToArray() ?? [],
         BackupId = info?.BackupId ?? string.Empty,
         BackupPath = info?.BackupPath ?? string.Empty,
         // Müşterinin taşınan içeriğinin yeri başarı ekranında gösterilir.
@@ -501,12 +502,30 @@ public sealed class AppStoreService(
         }
 
         /// <summary>Özgün web.config baytlarındaki handler/kural/başlık düğümlerini hedef dosyaya, hedefte olmayanları ekleyerek birleştirir.</summary>
-        public static void MergeXml(byte[] original, string path, bool includeHandlers)
+        /// <summary>Kuralın eylemi isteği ENGELLİYOR mu (WAF: AbortRequest/CustomResponse)? Yönlendirme/yeniden yazma kuralları engelleyici değildir.</summary>
+        internal static bool IsBlockingRule(XElement rule)
+        {
+            var type = (string?)rule.Element("action")?.Attribute("type");
+            return string.Equals(type, "AbortRequest", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(type, "CustomResponse", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void MergeXml(byte[] original, string path, bool includeHandlers, bool blockingRulesOnly = false, ICollection<string>? skippedRules = null)
         {
             {
             var before = XDocument.Parse(Encoding.UTF8.GetString(original).TrimStart('\uFEFF'));
             var after = XDocument.Load(path, LoadOptions.PreserveWhitespace);
             var oldServer = before.Root?.Element("system.webServer");
+            if (blockingRulesOnly && oldServer?.Element("rewrite")?.Element("rules") is { } oldRules)
+            {
+                // Eski yönlendirme/yeniden yazma kuralları YENİ uygulamanın önüne eklenmez (uygulamayı bozar); atlananlar bildirilir.
+                foreach (var rule in oldRules.Elements("rule").Where(rule => !IsBlockingRule(rule)).ToArray())
+                {
+                    skippedRules?.Add((string?)rule.Attribute("name") ?? "(unnamed)");
+                    rule.Remove();
+                }
+            }
+
             var newRoot = after.Root ?? throw new IOException("web.config has no root element.");
             if (oldServer is null) return;
             var newServer = newRoot.Element("system.webServer");
@@ -516,6 +535,11 @@ public sealed class AppStoreService(
                 var counterpart = newServer.Element(child.Name);
                 if (counterpart is null)
                 {
+                    if (child.Name == "rewrite" && blockingRulesOnly && child.Element("rules")?.HasElements != true)
+                    {
+                        continue; // atlanan kurallardan sonra boş kaldı
+                    }
+
                     newServer.Add(new XElement(child));
                 }
                 else if (child.Name == "rewrite" || child.Name == "handlers" || child.Name == "httpProtocol")
@@ -561,7 +585,7 @@ public sealed class AppStoreService(
                 if (keepNames.Contains(item.Name)) continue;
                 try
                 {
-                    if (item is DirectoryInfo directory) directory.Delete(recursive: true); else item.Delete();
+                    if (item is DirectoryInfo directory) ContentSideline.DeleteTreeWithoutFollowingLinks(directory.FullName); else item.Delete();
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -810,6 +834,25 @@ public sealed class AppStoreService(
         return (backupId, backupPath);
     }
 
+    /// <summary>Klasörü zip'ler; bağlantılara (junction/symlink) GİRMEZ (sitenin dışındaki dosyalar yedeğe girmesin, okunmasın).</summary>
+    internal static void ZipWithoutLinks(string source, string zipPath)
+    {
+        using var stream = File.Create(zipPath);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach (var item in ContentSideline.WalkWithoutLinks(source))
+        {
+            var relative = Path.GetRelativePath(source, item.FullName).Replace('\\', '/');
+            if (item is DirectoryInfo)
+            {
+                archive.CreateEntry(relative + "/");
+            }
+            else
+            {
+                archive.CreateEntryFromFile(item.FullName, relative, CompressionLevel.Fastest);
+            }
+        }
+    }
+
     /// <summary>Test dikişi: verilen yolun bulunduğu sürücünün boş baytı (varsayılan DriveInfo).</summary>
     internal Func<string, long>? FreeSpaceProvider { get; init; }
 
@@ -819,7 +862,7 @@ public sealed class AppStoreService(
         long needed = 0;
         try
         {
-            needed = new DirectoryInfo(sourceFolder).EnumerateFiles("*", SearchOption.AllDirectories).Sum(file => file.Length);
+            needed = ContentSideline.WalkWithoutLinks(sourceFolder).OfType<FileInfo>().Sum(file => file.Length);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -853,7 +896,7 @@ public sealed class AppStoreService(
         {
             EnsureFreeSpace(destination, directory);
             DataRootHardeningService.EnsureSecureDirectory(directory);
-            await Task.Run(() => System.IO.Compression.ZipFile.CreateFromDirectory(destination, path), cancellationToken);
+            await Task.Run(() => ZipWithoutLinks(destination, path), cancellationToken);
             return (name, path);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1247,6 +1290,7 @@ public sealed class AppStoreService(
         var applicationRoot = ResolveApplicationRoot(site);
         var prepared = DestinationPreparation.None;
         string? journalId = null;
+        IReadOnlyList<string> skippedRules = [];
 
         var php = await EnsurePhpRuntimeAsync(cancellationToken);
         var workspace = Path.Combine(dataRoot, "temp", "app-installs", Guid.NewGuid().ToString("N"));
@@ -1271,7 +1315,7 @@ public sealed class AppStoreService(
             (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
             AppInstallJournal.MarkPublished(dataRoot, journalId);
-            MergeCustomerWebConfig(prepared, Path.Combine(ResolveRoundcubeDocumentRoot(applicationRoot), "web.config"));
+            skippedRules = MergeCustomerWebConfig(prepared, Path.Combine(ResolveRoundcubeDocumentRoot(applicationRoot), "web.config"));
             await InitRoundcubeSqliteAsync(php.PhpExecutable, applicationRoot, cancellationToken);
             await ApplyRoundcubeAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
             await phpService.SetSitePhpVersionAsync(
@@ -1290,7 +1334,7 @@ public sealed class AppStoreService(
 
             await VerifyRoundcubeIsServedAsync(site.Name, documentRoot, cancellationToken);
             AppInstallJournal.Delete(dataRoot, journalId);
-            return prepared;
+            return prepared with { SkippedRules = skippedRules };
         }
         catch (AppException)
         {
@@ -1702,6 +1746,7 @@ public sealed class AppStoreService(
         var applicationRoot = ResolveApplicationRoot(site);
         var prepared = DestinationPreparation.None;
         string? journalId = null;
+        IReadOnlyList<string> skippedRules = [];
 
         var dependencies = await EnsureLaravelDependenciesAsync(cancellationToken);
         var workspace = Path.Combine(dataRoot, "temp", "app-installs", Guid.NewGuid().ToString("N"));
@@ -1738,7 +1783,7 @@ public sealed class AppStoreService(
             (prepared, journalId) = PrepareDestination(applicationRoot, request.CleanInstall);
             deployment = DeployApplication(stagingRoot, applicationRoot, prepared);
             AppInstallJournal.MarkPublished(dataRoot, journalId);
-            MergeCustomerWebConfig(prepared, Path.Combine(applicationRoot, "public", "web.config"));
+            skippedRules = MergeCustomerWebConfig(prepared, Path.Combine(applicationRoot, "public", "web.config"));
             await ApplyLaravelAclAsync(applicationRoot, site.ApplicationPoolName, cancellationToken);
 
             await phpService.SetSitePhpVersionAsync(
@@ -1755,7 +1800,7 @@ public sealed class AppStoreService(
                 applicationRoot,
                 cancellationToken);
             AppInstallJournal.Delete(dataRoot, journalId);
-            return prepared;
+            return prepared with { SkippedRules = skippedRules };
         }
         catch (AppException)
         {
@@ -2053,22 +2098,26 @@ public sealed class AppStoreService(
     }
 
     /// <summary>Müşterinin eski web.config'indeki kurallar/başlıklar (WAF) yeni belge kökünün web.config'ine eklenir; PHP handler'ı eklenmez (PHP yeniden atanır).</summary>
-    private void MergeCustomerWebConfig(DestinationPreparation prepared, string targetWebConfig)
+    private IReadOnlyList<string> MergeCustomerWebConfig(DestinationPreparation prepared, string targetWebConfig)
     {
+        var skipped = new List<string>();
         var entry = prepared.Sidelined.FirstOrDefault(item => !item.IsDirectory && item.Name.Equals("web.config", StringComparison.OrdinalIgnoreCase));
         if (entry is null || !File.Exists(targetWebConfig) || !File.Exists(entry.SidelinePath))
         {
-            return;
+            return skipped;
         }
 
         try
         {
-            PreservedConfigFiles.MergeXml(File.ReadAllBytes(entry.SidelinePath), targetWebConfig, includeHandlers: false);
+            PreservedConfigFiles.MergeXml(File.ReadAllBytes(entry.SidelinePath), targetWebConfig, includeHandlers: false, blockingRulesOnly: true, skippedRules: skipped);
         }
         catch (System.Xml.XmlException exception)
         {
             logger.LogWarning(exception, "Müşterinin eski web.config'i okunamadı, kuralları taşınmadı; dosya burada duruyor: {Path}", entry.SidelinePath);
+            skipped.Add("(web.config unreadable)");
         }
+
+        return skipped;
     }
 
     /// <summary>
@@ -2711,6 +2760,9 @@ public sealed class AppStoreService(
         string? SidelineDirectory,
         IReadOnlyList<SidelinedEntry> Sidelined)
     {
+        /// <summary>Müşterinin eski web.config'inden YENİ uygulamaya taşınmayan (yönlendirme/yeniden yazma) kuralların adları.</summary>
+        public IReadOnlyList<string> SkippedRules { get; init; } = [];
+
         public static DestinationPreparation None { get; } = new(null, []);
     }
 

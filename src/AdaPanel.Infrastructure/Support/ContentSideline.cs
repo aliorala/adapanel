@@ -149,76 +149,159 @@ public static class ContentSideline
 
             // Yana alma klasörü sertleşmiş olabilir: taşınan girdinin MİRAS ACE'leri o klasörden gelmiştir.
             // Geri konunca hedef klasörden yeniden kurulur (havuz/IIS izni geri gelir); açık ACE'ler korunur.
-            try
+            foreach (var (failedPath, failure) in RestoreInheritance(target))
             {
-                RestoreInheritance(target);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                onInheritanceFailure?.Invoke(entry, exception);
+                onInheritanceFailure?.Invoke(entry, new IOException($"{failedPath}: {failure.Message}", failure));
             }
         }
     }
 
     /// <summary>
-    /// Girdinin (ve altındakilerin) MİRAS ACE'lerini bulunduğu klasörden YENİDEN kurar; AÇIK (explicit) ACE'ler korunur.
+    /// Klasörü siler; bağlantıları (junction/symlink) TAKİP ETMEZ, yalnız bağlantının kendisini kaldırır (hedefin içeriğine dokunmaz).
+    /// <c>Directory.Delete(recursive)</c> içinde junction bulunan klasörde "Parametre hatalı" ile düşüyordu.
+    /// </summary>
+    public static void DeleteTreeWithoutFollowingLinks(string path)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0 };
+        var directory = new DirectoryInfo(path);
+        if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            directory.Delete(); // bağlantının kendisi
+            return;
+        }
+
+        foreach (var child in directory.EnumerateFileSystemInfos("*", options).ToArray())
+        {
+            if (child is DirectoryInfo subdirectory)
+            {
+                DeleteTreeWithoutFollowingLinks(subdirectory.FullName);
+            }
+            else
+            {
+                if ((child.Attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    child.Attributes &= ~FileAttributes.ReadOnly;
+                }
+
+                child.Delete();
+            }
+        }
+
+        if ((directory.Attributes & FileAttributes.ReadOnly) != 0)
+        {
+            directory.Attributes &= ~FileAttributes.ReadOnly;
+        }
+
+        directory.Delete();
+    }
+
+    /// <summary>
+    /// <paramref name="root"/> altındaki girdileri BAĞLANTILARA (junction/symlink/reparse point) GİRMEDEN gezer; bağlantının kendisi
+    /// de döndürülmez (üzerinde işlem yapılmasın). Hidden/System dosyalar ATLANMAZ. Erişilemeyen klasör
+    /// <paramref name="onError"/> ile bildirilir, gezinti devam eder.
+    /// </summary>
+    public static IEnumerable<FileSystemInfo> WalkWithoutLinks(string root, Action<string, Exception>? onError = null)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0, IgnoreInaccessible = false, ReturnSpecialDirectories = false };
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.Count > 0)
+        {
+            var directory = pending.Pop();
+            FileSystemInfo[] children;
+            try
+            {
+                children = directory.EnumerateFileSystemInfos("*", options).ToArray();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                onError?.Invoke(directory.FullName, exception);
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                if ((child.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue; // bağlantıya girme, dokunma
+                }
+
+                yield return child;
+                if (child is DirectoryInfo subdirectory)
+                {
+                    pending.Push(subdirectory);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Girdinin (ve altındakilerin) MİRAS ACE'lerini bulunduğu klasörden YENİDEN kurar; AÇIK (explicit) ACE'ler ve KORUMALI
+    /// (protected) girdiler olduğu gibi kalır. Bağlantılara (junction/symlink) girilmez ve dokunulmaz. Tek bir girdinin hatası
+    /// kalanları durdurmaz; hatalar döner.
     /// Taşıma, girdinin eski miras ACE'lerini olduğu gibi taşır; yana alma klasörü sertleştirilmişse bunlar yalnız
     /// SYSTEM/Administrators'tır ve geri konan sitenin havuz kimliği dosyaya erişemez.
     /// </summary>
-    public static void RestoreInheritance(string path)
+    public static IReadOnlyList<(string Path, Exception Failure)> RestoreInheritance(string path)
     {
+        var failures = new List<(string, Exception)>();
         if (!OperatingSystem.IsWindows())
         {
-            return;
+            return failures;
         }
 
         void Reinherit(FileSystemInfo item)
         {
-            if (item.LinkTarget is not null)
+            try
             {
-                return; // bağlantıların hedefine dokunma
-            }
-
-            if (item is DirectoryInfo directory)
-            {
-                var security = directory.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
-                if (security.AreAccessRulesProtected)
+                if (item is DirectoryInfo directory)
                 {
-                    return; // yöneticinin bilerek kıstığı (korumalı) girdi OLDUĞU GİBİ kalır
-                }
+                    var security = directory.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                    if (security.AreAccessRulesProtected)
+                    {
+                        return; // yöneticinin bilerek kıstığı (korumalı) girdi OLDUĞU GİBİ kalır
+                    }
 
-                // Önce korumalı + miras ACE'leri sil (açıklar kalır), sonra korumayı kaldır: sistem ebeveynden yeniden miras ettirir.
-                security.SetAccessRuleProtection(true, false);
-                security.SetAccessRuleProtection(false, false);
-                directory.SetAccessControl(security);
-            }
-            else if (item is FileInfo file)
-            {
-                var security = file.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
-                if (security.AreAccessRulesProtected)
+                    // Önce korumalı + miras ACE'leri sil (açıklar kalır), sonra korumayı kaldır: sistem ebeveynden yeniden miras ettirir.
+                    security.SetAccessRuleProtection(true, false);
+                    security.SetAccessRuleProtection(false, false);
+                    directory.SetAccessControl(security);
+                }
+                else if (item is FileInfo file)
                 {
-                    return;
-                }
+                    var security = file.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                    if (security.AreAccessRulesProtected)
+                    {
+                        return;
+                    }
 
-                security.SetAccessRuleProtection(true, false);
-                security.SetAccessRuleProtection(false, false);
-                file.SetAccessControl(security);
+                    security.SetAccessRuleProtection(true, false);
+                    security.SetAccessRuleProtection(false, false);
+                    file.SetAccessControl(security);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                failures.Add((item.FullName, exception));
             }
         }
 
-        if (Directory.Exists(path))
+        FileSystemInfo top = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+        if (!top.Exists || (top.Attributes & FileAttributes.ReparsePoint) != 0)
         {
-            var root = new DirectoryInfo(path);
-            Reinherit(root);
-            foreach (var item in root.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+            return failures; // yok ya da bağlantı: dokunma
+        }
+
+        Reinherit(top);
+        if (top is DirectoryInfo)
+        {
+            foreach (var item in WalkWithoutLinks(path, (failedPath, exception) => failures.Add((failedPath, exception))))
             {
                 Reinherit(item);
             }
         }
-        else if (File.Exists(path))
-        {
-            Reinherit(new FileInfo(path));
-        }
+
+        return failures;
     }
 
     /// <summary>

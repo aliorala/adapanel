@@ -130,22 +130,44 @@ internal static class AppInstallJournal
                 logger, blocked: true);
         }
 
+        // Tek bir girdinin hatası KALANLARIN geri konmasını durdurmaz; hatalı girdiler adıyla bildirilir.
+        var failed = new List<string>();
         try
         {
             Directory.CreateDirectory(entry.Destination);
-            foreach (var name in pending)
-            {
-                var from = Path.Combine(entry.SidelineDirectory, name);
-                var to = Path.Combine(entry.Destination, name);
-                if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to);
-                // Sertleşmiş yana alma klasöründen gelen miras ACE'leri hedefe göre yeniden kurulur.
-                Support.ContentSideline.RestoreInheritance(to);
-            }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return Report(dataRoot, entry,
                 $"Interrupted install. Restore failed ({exception.Message}). Nothing was deleted; previous content is in '{entry.SidelineDirectory}'.",
+                logger, blocked: true);
+        }
+
+        foreach (var name in pending)
+        {
+            var from = Path.Combine(entry.SidelineDirectory, name);
+            var to = Path.Combine(entry.Destination, name);
+            try
+            {
+                if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                failed.Add($"{name} ({exception.Message})");
+                continue;
+            }
+
+            // Sertleşmiş yana alma klasöründen gelen miras ACE'leri hedefe göre yeniden kurulur (bağlantılara girilmez).
+            foreach (var (failedPath, failure) in Support.ContentSideline.RestoreInheritance(to))
+            {
+                logger?.LogWarning(failure, "Restored item kept stale inherited permissions: {Path}", failedPath);
+            }
+        }
+
+        if (failed.Count > 0)
+        {
+            return Report(dataRoot, entry,
+                $"Interrupted install. {pending.Length - failed.Count} item(s) were put back; these could not be restored: {string.Join("; ", failed.Take(5))}. Nothing was deleted; they are in '{entry.SidelineDirectory}'.",
                 logger, blocked: true);
         }
 
@@ -202,7 +224,7 @@ internal static class AppInstallJournal
                 if (protectedPaths.Contains(item.FullName.TrimEnd(Path.DirectorySeparatorChar))) continue;
                 try
                 {
-                    if (item is DirectoryInfo directory) directory.Delete(recursive: true); else item.Delete();
+                    if (item is DirectoryInfo directory) Support.ContentSideline.DeleteTreeWithoutFollowingLinks(directory.FullName); else item.Delete();
                     removed++;
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

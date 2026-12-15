@@ -339,10 +339,27 @@ public sealed class SubscriptionResourceSuspender(
                 if (key.StartsWith(SitePrefix, StringComparison.Ordinal))
                 {
                     // GÜNCEL KAPSAM: askıdayken site başka bir müşteriye geçtiyse eski sahibin askısı onu BAŞLATMAZ
-                    // (yeni sahibin kendi askısı/durumu geçerli). Sahip okunamazsa ya da sahipsizse eski davranış sürer.
+                    // (yeni sahibin kendi askısı/durumu geçerli). Önce userId'nin KENDİ kapsamına bakılır (site hem bayinin hem
+                    // müşterinin kapsamındaysa "ilk kayıt" kimse onunla karıştırılmaz); yalnız kendi kapsamında yoksa VE başka bir
+                    // sahibi varsa atlanır. Kapsam/sahip OKUNAMAZSA başlatılır (ödeyen müşteri kapalı kalmasın) ve günlüğe yazılır.
                     var siteName = key[SitePrefix.Length..];
-                    var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
-                    if (owner is not null && owner != userId)
+                    Guid? owner = null;
+                    var inOwnScope = false;
+                    try
+                    {
+                        var assigned = await customerScopes.GetAssignedSitesAsync(userId, cancellationToken);
+                        inOwnScope = assigned.Any(item => string.Equals(item, siteName, StringComparison.OrdinalIgnoreCase));
+                        if (!inOwnScope)
+                        {
+                            owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+                        }
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        logger.LogWarning(exception, "Askı kaldırma: '{Site}' sahibi okunamadı; site yine de başlatılıyor.", siteName);
+                    }
+
+                    if (!inOwnScope && owner is not null && owner != userId)
                     {
                         logger.LogInformation("Askı kaldırma: '{Site}' artık başka bir müşterinin; başlatılmadı.", siteName);
                         state.OpenBefore.Remove(key);

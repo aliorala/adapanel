@@ -28,6 +28,9 @@ public sealed class AppInstallResultDto
     /// <summary>Site yedeğinin yeri (yedek hizmetinin kaydındaki yol ya da uzak adres).</summary>
     public string BackupPath { get; set; } = string.Empty;
 
+    /// <summary>Müşterinin eski web.config'inden yeni uygulamaya TAŞINMAYAN (yönlendirme/yeniden yazma) kuralların adları.</summary>
+    public string[] SkippedRules { get; set; } = [];
+
     /// <summary>PHP şablonu kuruldu ama sitede (miras dahil) ".php" işleyicisi bulunamadı: dosyalar açılmayabilir; ekran uyarır.</summary>
     public bool PhpNotEnabled { get; set; }
 

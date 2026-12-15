@@ -34,6 +34,7 @@ export type AppInstallResult = {
   adminPassword: string;
   previousEntryCount?: number;
   phpNotEnabled?: boolean;
+  skippedRules?: string[];
   backupId?: string;
   backupPath?: string;
   preservedFolder?: string;

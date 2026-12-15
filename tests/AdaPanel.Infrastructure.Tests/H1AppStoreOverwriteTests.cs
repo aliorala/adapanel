@@ -650,20 +650,23 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     [Fact]
     public void Laravel_icin_musterinin_WAF_kurali_ve_basligi_korunur_PHP_handleri_tasinmaz_ve_taşınan_klasor_gosterilir()
     {
+        var skipped = new List<string>();
         var target = Path.Combine(siteRoot, "web.config");
         File.WriteAllText(target, "<configuration><system.webServer><rewrite><rules><rule name=\"Laravel\" /></rules></rewrite></system.webServer></configuration>");
         AppStoreService.PreservedConfigFiles.MergeXml(System.Text.Encoding.UTF8.GetBytes("""
             <configuration><system.webServer>
               <handlers><add name="AdaPanel.Php.8" path="*.php" /></handlers>
-              <rewrite><rules><rule name="Waf" /></rules></rewrite>
+              <rewrite><rules><rule name="Waf"><match url="evil" /><action type="AbortRequest" /></rule><rule name="EskiYonlendirme"><match url="old" /><action type="Redirect" url="/new" /></rule></rules></rewrite>
               <httpProtocol><customHeaders><add name="X-Musteri" value="1" /></customHeaders></httpProtocol>
             </system.webServer></configuration>
-            """), target, includeHandlers: false);
+            """), target, includeHandlers: false, blockingRulesOnly: true, skippedRules: skipped);
         var text = File.ReadAllText(target);
         Assert.Contains("name=\"Waf\"", text);
         Assert.Contains("X-Musteri", text);
         Assert.Contains("name=\"Laravel\"", text);
         Assert.DoesNotContain("AdaPanel.Php.8", text);
+        Assert.DoesNotContain("EskiYonlendirme", text); // engelleyici olmayan kural yeni uygulamanın önüne eklenmez
+        Assert.Equal(["EskiYonlendirme"], skipped);
 
         var shown = AppStoreService.ResultWithBackup("laravel", null, new AppStoreService.DestinationPreparation("C:/x/prev", [new SidelinedEntry("a", "C:/x/prev/a", false)]));
         Assert.Equal("C:/x/prev", shown.PreservedFolder);
@@ -742,5 +745,124 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         {
             Assert.Equal(sddl, Sddl(path));
         }
+    }
+
+    // ---------- bağlantı (junction) güvenliği ----------
+
+    private static void Junction(string link, string target)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo("powershell", $"-NoProfile -Command \"New-Item -ItemType Junction -Path '{link}' -Target '{target}' | Out-Null\"") { UseShellExecute = false, CreateNoWindow = true };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    /// <summary>Site DIŞINDA, eski miras izni taşıyan (bayat) bir dosya: yanlışlıkla yeniden miras ettirilirse SDDL'i DEĞİŞİR.</summary>
+    private (string Dir, string File, string Sddl) OutsideFile()
+    {
+        var guest = new SecurityIdentifier(WellKnownSidType.BuiltinGuestsSid, null);
+        var source = Path.Combine(kok, "dis-kaynak");
+        Directory.CreateDirectory(source);
+        var sourceSecurity = new DirectoryInfo(source).GetAccessControl();
+        sourceSecurity.AddAccessRule(new FileSystemAccessRule(guest, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(source).SetAccessControl(sourceSecurity);
+        var staging = Path.Combine(source, "dis.txt");
+        File.WriteAllText(staging, "DIS-ICERIK");
+        var outside = Path.Combine(kok, "dis");
+        Directory.CreateDirectory(outside);
+        var file = Path.Combine(outside, "dis.txt");
+        File.Move(staging, file); // bayat Guests miras izni TAŞINIR
+        var sddl = Sddl(file);
+        Assert.Contains(";;;BG)", sddl);
+        return (outside, file, sddl);
+    }
+
+    [Fact]
+    public void Miras_yenileme_junction_icinden_site_disina_cikmaz_dis_dosyanin_SDDL_ve_icerigi_degismez()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (outside, file, sddl) = OutsideFile();
+        var site = Path.Combine(kok, "junctionsite");
+        Directory.CreateDirectory(site);
+        File.WriteAllText(Path.Combine(site, "a.txt"), "a");
+        Junction(Path.Combine(site, "link"), outside);
+        var failures = ContentSideline.RestoreInheritance(site);
+        Assert.Empty(failures);
+        Assert.Equal(sddl, Sddl(file));
+        Assert.Equal("DIS-ICERIK", File.ReadAllText(file));
+        Assert.Equal("a", File.ReadAllText(Path.Combine(site, "a.txt")));
+    }
+
+    [Fact]
+    public void Hidden_ve_System_dosyalar_miras_yenilemede_atlanmaz_zip_de_baglantiya_girmez()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (outside, file, sddl) = OutsideFile();
+        var site = Path.Combine(kok, "gizlisite");
+        Directory.CreateDirectory(site);
+        var hidden = Path.Combine(site, ".env");
+        File.WriteAllText(hidden, "SIR");
+        File.SetAttributes(hidden, FileAttributes.Hidden | FileAttributes.System);
+        Junction(Path.Combine(site, "link"), outside);
+        Assert.Contains(ContentSideline.WalkWithoutLinks(site), item => item.Name == ".env");
+        Assert.DoesNotContain(ContentSideline.WalkWithoutLinks(site), item => item.Name == "link" || item.Name == "dis.txt");
+
+        var zip = Path.Combine(kok, "yedek.zip");
+        AppStoreService.ZipWithoutLinks(site, zip);
+        using (var archive = ZipFile.OpenRead(zip))
+        {
+            Assert.Contains(archive.Entries, entry => entry.FullName == ".env");
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("dis.txt"));
+        }
+
+        Assert.Equal(sddl, Sddl(file));
+    }
+
+    [Fact]
+    public void Sertlestirme_ve_saklama_temizligi_yana_alma_klasorundeki_baglantidan_disari_cikmaz()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (outside, file, sddl) = OutsideFile();
+        var previous = Path.Combine(kok, "app-install-previous");
+        var sideline = Path.Combine(previous, "eski");
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(previous);
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        Junction(Path.Combine(sideline, "link"), outside);
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline); // yayılım
+        Directory.SetLastWriteTimeUtc(sideline, DateTime.UtcNow.AddDays(-90));
+        var yeni = Path.Combine(previous, "yeni");
+        Directory.CreateDirectory(yeni);
+        var log = new CapLogger();
+        var removed = AppInstallJournal.CleanOld(kok, DateTime.UtcNow, 30, log);
+        Assert.True(removed == 1, string.Join(" | ", log.Messages));
+        Assert.False(Directory.Exists(sideline));
+        Assert.Equal("DIS-ICERIK", File.ReadAllText(file));
+        Assert.Equal(sddl, Sddl(file));
+    }
+
+    [Fact]
+    public void Kurtarma_tek_girdi_hata_verse_de_kalanlari_geri_koyar_hatalileri_bildirir()
+    {
+        var sideline = Path.Combine(kok, "app-install-previous", "kurtar");
+        AppInstallJournal.Begin(kok, siteRoot, sideline, ["a.txt", "b.txt", "c.txt"]);
+        Directory.CreateDirectory(sideline);
+        foreach (var name in new[] { "a.txt", "b.txt", "c.txt" }) File.WriteAllText(Path.Combine(sideline, name), name);
+        using var kilit = new FileStream(Path.Combine(sideline, "b.txt"), FileMode.Open, FileAccess.Read, FileShare.None); // b taşınamaz
+        var outcome = Assert.Single(AppInstallJournal.RecoverAll(kok));
+        Assert.False(outcome.Restored);
+        Assert.True(outcome.NeedsAdmin);
+        Assert.Contains("b.txt", outcome.Message);
+        Assert.True(File.Exists(Path.Combine(siteRoot, "a.txt")));
+        Assert.True(File.Exists(Path.Combine(siteRoot, "c.txt")));
+        Assert.True(File.Exists(Path.Combine(sideline, "b.txt")));
+    }
+
+    private sealed class CapLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception) + " " + exception?.Message);
     }
 }
