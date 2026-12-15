@@ -4944,6 +4944,7 @@
   "panel.backup.search": "Search",
   "panel.backup.searchPlaceholder": "Search by backup name, site, customer, status or path",
   "panel.backup.recordsFiltered": "{shown} / {total} records",
+  "panel.backup.databaseLinksUnreadable": "The site's linked databases could not be read; database backups may be missing from this list. The backups are still there. You can see all of them on the Backup screen.",
   "panel.backup.emptyFiltered": "No backup matches this search. Your backups are still there; only the filter did not match.",
   "panel.backup.day.count": "{count} backups",
   "panel.backup.day.partial": "{shown} of {total} on this page",

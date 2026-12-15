@@ -4944,6 +4944,7 @@
   "panel.backup.search": "Ara",
   "panel.backup.searchPlaceholder": "Yedek adı, site, müşteri, durum veya yol ara",
   "panel.backup.recordsFiltered": "{shown} / {total} kayıt",
+  "panel.backup.databaseLinksUnreadable": "Sitenin bağlı veritabanları okunamadı; bu listede veritabanı yedekleri eksik görünebilir. Yedekler duruyor. Yedekleme ekranından tümünü görebilirsiniz.",
   "panel.backup.emptyFiltered": "Bu aramaya uyan yedek yok. Yedekler duruyor; yalnızca süzgeç eşleşmedi.",
   "panel.backup.day.count": "{count} yedek",
   "panel.backup.day.partial": "bu sayfada {shown} / {total}",
