@@ -124,6 +124,47 @@ public sealed class BackupDeepVerificationTests
         Assert.DoesNotContain(son.Warnings, warning => warning.MessageKey is "backup.integrity_mismatch" or "backup.verify.unsound");
     }
 
+    [Theory]
+    [InlineData("create")]
+    [InlineData("")]
+    public async Task Unsound_stamp_from_creation_or_unknown_source_survives_a_later_clean_verification(string kaynak)
+    {
+        using var alan = new BulutAlani();
+        // Oluşturma anında bozuk ölçüldü; sonra dosya şifrelenip özeti alındı (şimdi sağlam görünüyor).
+        var kayit = await SifreliKayit(alan, "sonradan-sifrelenen");
+        kayit.IntegrityState = BackupIntegrity.Unsound;
+        kayit.IntegritySource = kaynak;
+        kayit.Warnings.Add(new BackupRestoreWarningDto { MessageKey = "backup.verify.unsound", Detail = "source=verify" });
+        await alan.KayitlariYazAsync(kayit);
+        var servis = alan.ServisKur(new SahteBulut());
+
+        await servis.VerifyBackupsAsync(alan.Iptal);
+
+        var son = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
+        Assert.Equal(BackupIntegrity.Unsound, son.IntegrityState);
+        Assert.Contains(son.Warnings, warning => warning.MessageKey == "backup.verify.unsound");
+    }
+
+    [Fact]
+    public async Task Verification_written_unsound_stamp_records_its_source_and_is_cleared_only_by_verification()
+    {
+        using var alan = new BulutAlani();
+        var kayit = await ZipKayit(alan, "kaynakli", withHash: true);
+        var orijinal = await File.ReadAllBytesAsync(kayit.Path, alan.Iptal);
+        FlipByteInsideEntryData(kayit.Path);
+        await alan.KayitlariYazAsync(kayit);
+        var servis = alan.ServisKur(new SahteBulut());
+        await servis.VerifyBackupsAsync(alan.Iptal);
+        Assert.Equal("verify", Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).IntegritySource);
+
+        await File.WriteAllBytesAsync(kayit.Path, orijinal, alan.Iptal);
+        await servis.VerifyBackupsAsync(alan.Iptal);
+
+        var son = Assert.Single(await servis.GetBackupsAsync(alan.Iptal));
+        Assert.Equal(BackupIntegrity.Sound, son.IntegrityState);
+        Assert.Equal(string.Empty, son.IntegritySource);
+    }
+
     [Fact]
     public async Task Decrypted_verification_copy_is_not_readable_by_iis_users_and_is_removed()
     {

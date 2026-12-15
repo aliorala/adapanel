@@ -195,6 +195,13 @@ public sealed class BackupRecordDto
     public string IntegrityState { get; set; } = BackupIntegrity.Unknown;
 
     /// <summary>
+    /// "Bozuk" damgasını KİM yazdı: "verify" (Yedekleri doğrula) ya da "create" (oluşturma anı ölçümü).
+    /// Boş = bilinmiyor (eski kayıt). Bozuk damgası yalnız onu yazan doğrulama düzelmiş görürse kalkar;
+    /// oluşturmada bozuk ölçülen ya da kaynağı bilinmeyen kayıt, sonradan şifrelenip özeti alınsa da KORUNUR.
+    /// </summary>
+    public string IntegritySource { get; set; } = string.Empty;
+
+    /// <summary>
     /// Arşivin oluşturma anındaki içerik damgası (<c>sha256:…</c>). Okuma anında doğrulanır.
     /// </summary>
     /// <remarks>

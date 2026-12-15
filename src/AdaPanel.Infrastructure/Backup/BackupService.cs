@@ -757,6 +757,7 @@ public sealed partial class BackupService(
             SubscriptionUserId = subscriptionUserId,
             ItemCount = itemCount,
             IntegrityState = butunluk.State,
+            IntegritySource = butunluk.State == BackupIntegrity.Unsound ? "create" : string.Empty,
             IncludedDatabases = includedDatabases?
                 .Select(db => new BackupDatabaseRef
                 {
@@ -5418,12 +5419,19 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
                 {
                     foreach (var item in existing)
                     {
-                        if (butunlukDurumu.TryGetValue(item.Id, out var butunluk))
+                        // Bozuk damgasını YALNIZ onu yazan doğrulama kaldırabilir. Oluşturmada bozuk ölçülen ya da
+                        // kaynağı bilinmeyen kayıt (sonradan şifrelenip özeti alınmış olsa bile) KORUNUR.
+                        var damgaSahibiDogrulama = item.IntegrityState == BackupIntegrity.Unsound
+                            && string.Equals(item.IntegritySource, "verify", StringComparison.Ordinal);
+                        var damgaKorunur = item.IntegrityState == BackupIntegrity.Unsound && !damgaSahibiDogrulama;
+                        if (butunlukDurumu.TryGetValue(item.Id, out var butunluk)
+                            && !(damgaKorunur && butunluk != BackupIntegrity.Unsound))
                         {
                             item.IntegrityState = butunluk;
+                            item.IntegritySource = butunluk == BackupIntegrity.Unsound ? "verify" : string.Empty;
                         }
 
-                        if (duzelenler.Contains(item.Id))
+                        if (duzelenler.Contains(item.Id) && !damgaKorunur)
                         {
                             item.Warnings.RemoveAll(warning =>
                                 warning.MessageKey is "backup.integrity_mismatch" or "backup.verify.unsound"
