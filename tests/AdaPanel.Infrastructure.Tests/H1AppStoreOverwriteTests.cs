@@ -38,6 +38,9 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false)
     {
         var backups = new List<BackupSiteRequest>();
+        // Panelin PHP sitesine yazdığı handler: "üstüne kur" sonunda .php ölçümü bunu arar.
+        var panelConfig = Path.Combine(siteRoot, "web.config");
+        if (!File.Exists(panelConfig)) File.WriteAllText(panelConfig, "<configuration><system.webServer><handlers><add name=\"AdaPanel.Php.8\" path=\"*.php\" verb=\"*\" modules=\"FastCgiModule\" /></handlers></system.webServer></configuration>");
         var iis = Make<IIisSiteService>((m, a) => m.Name == nameof(IIisSiteService.GetSiteAsync)
             ? Task.FromResult(new SiteDto { Name = "s.test", PhysicalPath = siteRoot, ApplicationRootPath = siteRoot })
             : throw new NotSupportedException(m.Name));
@@ -119,5 +122,64 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         var (service, _) = Kur();
         var error = await Assert.ThrowsAsync<AppException>(() => service.InstallAsync(Req(false)));
         Assert.Equal("store.site_has_content", error.MessageKey);
+    }
+
+    [Fact]
+    public async Task Kurulum_dusunce_tasinan_icerik_geri_konur_site_bos_kalmaz()
+    {
+        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "ONEMLI");
+        Directory.CreateDirectory(Path.Combine(siteRoot, "uploads"));
+        File.WriteAllText(Path.Combine(siteRoot, "uploads", "a.txt"), "A");
+        var (service, _) = Kur();
+        // grav: http istemcisi yok -> kurulum, icerik tasindiktan SONRA patlar
+        await Assert.ThrowsAnyAsync<Exception>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "grav", SiteName = "s.test", CleanInstall = true }));
+        Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(siteRoot, "musteri.php")));
+        Assert.Equal("A", File.ReadAllText(Path.Combine(siteRoot, "uploads", "a.txt")));
+        Assert.Empty(Directory.GetDirectories(kok, "*yedek*", SearchOption.TopDirectoryOnly));
+    }
+
+    [Fact]
+    public async Task Ustune_kur_web_config_ve_user_ini_yerinde_kalir_handler_ve_kurallar_korunur()
+    {
+        const string config = "<?xml version=\"1.0\"?><configuration><system.webServer><handlers><add name=\"php\" path=\"*.php\" verb=\"*\" modules=\"FastCgiModule\" scriptProcessor=\"C:\\php\\php-cgi.exe\" /></handlers><rewrite><rules><rule name=\"Waf\"><match url=\".*\" /><action type=\"None\" /></rule></rules></rewrite></system.webServer></configuration>";
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), config);
+        File.WriteAllText(Path.Combine(siteRoot, ".user.ini"), "post_max_size=100M");
+        File.WriteAllText(Path.Combine(siteRoot, "musteri.php"), "ONEMLI");
+        var (service, _) = Kur();
+        await service.InstallAsync(Req(true));
+        var text = File.ReadAllText(Path.Combine(siteRoot, "web.config"));
+        Assert.Contains("FastCgiModule", text);
+        Assert.Contains("name=\"Waf\"", text);
+        Assert.Equal("post_max_size=100M", File.ReadAllText(Path.Combine(siteRoot, ".user.ini")));
+        Assert.True(AppStoreService.HasPhpHandler(siteRoot));
+    }
+
+    [Fact]
+    public void Panel_isaretli_dosyalar_dolu_sayilmaz_musterinin_ayni_adli_dosyasi_sayilir()
+    {
+        File.WriteAllText(Path.Combine(siteRoot, "index.php"), "<?php /* adapanel-starter */");
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), "<configuration><!-- adapanel-starter --></configuration>");
+        Assert.Empty(AppStoreService.ListUserContent(siteRoot));
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"),
+            "<configuration><system.webServer><handlers><add name=\"AdaPanel.Php.8\" path=\"*.php\" /></handlers><defaultDocument><files><add value=\"index.php\" /></files></defaultDocument></system.webServer></configuration>");
+        Assert.Empty(AppStoreService.ListUserContent(siteRoot));
+        File.WriteAllText(Path.Combine(siteRoot, "index.php"), "<?php echo 'benim';");
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), "<configuration><system.webServer><rewrite /></system.webServer></configuration>");
+        Assert.Equal(["index.php", "web.config"], AppStoreService.ListUserContent(siteRoot).OrderBy(x => x).ToArray());
+    }
+
+    [Theory, InlineData("laravel"), InlineData("roundcube")]
+    public async Task Laravel_ve_Roundcube_da_ayni_409_ve_yedek_kapisindan_gecer(string template)
+    {
+        File.WriteAllText(Path.Combine(siteRoot, "index.php"), "<?php echo 'benim';");
+        var (service, backups) = Kur();
+        var error = await Assert.ThrowsAsync<AppException>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = template, SiteName = "s.test" }));
+        Assert.Equal("store.site_has_content", error.MessageKey);
+        Assert.Empty(backups);
+
+        var (failing, _) = Kur(backupFails: true);
+        var failure = await Assert.ThrowsAsync<AppException>(() => failing.InstallAsync(new InstallAppTemplateRequest { TemplateId = template, SiteName = "s.test", CleanInstall = true }));
+        Assert.Equal("store.backup_failed", failure.MessageKey);
+        Assert.Equal("<?php echo 'benim';", File.ReadAllText(Path.Combine(siteRoot, "index.php")));
     }
 }
