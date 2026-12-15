@@ -97,7 +97,7 @@ async function release(lock: DatabaseRestoreLock) {
 </script>
 
 <style scoped>
-.restore-locks { margin-bottom: 14px; border-left: 4px solid var(--warn, #d97706); }
+.restore-locks { margin-bottom: 14px; border-left: 4px solid var(--warn-1); }
 .lock-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
 .lock-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .lock-main { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
