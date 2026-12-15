@@ -287,6 +287,7 @@
   "update.download_not_found": "Güncelleme paketi uzak kaynakta bulunamadı.",
   "update.download_failed": "Güncelleme paketi indirilemedi. Sunucunun uzak indirme adresine HTTPS (443 portu) erişimini, güvenlik duvarı ve proxy ayarlarını kontrol edip tekrar deneyin.",
   "update.download_timeout": "Güncelleme indirmesi zaman aşımına uğradı. Sunucunun internet bağlantısını ve uzak indirme adresine HTTPS (443 portu) erişimini kontrol edip tekrar deneyin.",
+  "database.remote_listener_loopback": "MySQL yalnız yerel adresi (127.0.0.1) dinliyor: hesap ve güvenlik duvarı ayarı doğru olsa bile dışarıdan bağlanılamaz. Uzak erişim için my.ini içindeki bind-address değerini genişletip MySQL'i yeniden başlatmanız gerekir; panel bunu kendiliğinden yapmaz.",
   "settings.https_port_fixed": "HTTPS portu kurulumda belirlenir ve panel çalışırken değiştirilemez. Ayardaki port gerçek dinlenen portla aynı olmalıdır.",
   "update.download_cancelled": "Güncelleme indirmesi iptal edildi. Yarım dosya silindi; istediğinizde paketi yeniden indirebilirsiniz.",
   "update.download_not_running": "İptal edilecek bir indirme yok.",

@@ -116,6 +116,34 @@ internal sealed partial class RemoteDbAccessService(
         return await BuildEngineAsync(profile.EngineKey, profile.DisplayName, true, serverHost, state, cancellationToken);
     }
 
+    /// <summary>
+    /// my.ini'deki [mysqld] bind-address yerel (127.0.0.1/localhost/::1) mi. Dosya okunamıyorsa ya da satır yoksa false: ölçülemeyen "yerel" sayılmaz.
+    /// Yalnız OKUR; my.ini'ye ve servise dokunmaz (dinleme adresini değiştirmek kullanıcının kararıdır).
+    /// </summary>
+    internal static bool IsMySqlLoopbackOnly(string? installDir)
+    {
+        try
+        {
+            var ini = Path.Combine(installDir ?? string.Empty, "my.ini");
+            if (string.IsNullOrWhiteSpace(installDir) || !File.Exists(ini)) return false;
+            var inMysqld = false;
+            string? bind = null;
+            foreach (var line in File.ReadAllLines(ini))
+            {
+                var text = line.Trim();
+                if (text.StartsWith('[') && text.EndsWith(']')) { inMysqld = text.Equals("[mysqld]", StringComparison.OrdinalIgnoreCase); continue; }
+                if (inMysqld && System.Text.RegularExpressions.Regex.IsMatch(text, @"^bind[-_]address\s*=", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    bind = text[(text.IndexOf('=') + 1)..].Trim().Trim('"');
+            }
+            return bind is not null && (bind.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                (System.Net.IPAddress.TryParse(bind, out var address) && System.Net.IPAddress.IsLoopback(address)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private async Task<DatabaseRemoteAccessEngineDto> BuildEngineAsync(
         string engineKey,
         string displayName,
@@ -157,6 +185,9 @@ internal sealed partial class RemoteDbAccessService(
 
             var facts = await ReadFactsAsync(provider!, profile, userNames, cancellationToken);
             var firewall = await Firewall.ReadAsync(profile.Port, cancellationToken);
+            // MySQL yalnız 127.0.0.1 dinliyorsa hesap/güvenlik duvarı doğru olsa bile dışarıdan bağlanılamaz: başarı gibi görünmesin (madde 49).
+            var loopbackWarning = dbEngine == AdaPanel.Core.Enums.DbEngine.MySql && IsMySqlLoopbackOnly(profile.InstallDir)
+                ? "database.remote_listener_loopback" : string.Empty;
 
             return new DatabaseRemoteAccessEngineDto
             {
@@ -171,7 +202,9 @@ internal sealed partial class RemoteDbAccessService(
                 FirewallAllowedAddresses = firewall.Addresses,
                 WarningKey = firewall.WarningKey.Length > 0
                     ? firewall.WarningKey
-                    : facts.Values.Select(item => item.WarningKey).FirstOrDefault(key => key.Length > 0) ?? string.Empty,
+                    : facts.Values.Select(item => item.WarningKey).FirstOrDefault(key => key.Length > 0) is { Length: > 0 } engineWarning
+                        ? engineWarning
+                        : loopbackWarning,
                 Users = [.. userNames.Select(userName => BuildUser(engineKey, userName, facts, state))]
             };
         }

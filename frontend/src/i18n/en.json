@@ -3254,6 +3254,7 @@
   "update.download_not_found": "The update package was not found at the remote source.",
   "update.download_failed": "The update package could not be downloaded. Check the server's access to the remote download host over HTTPS (port 443), firewall and proxy settings, then try again.",
   "update.download_timeout": "The update download timed out. Check the server's internet connection and access to the remote download host over HTTPS (port 443), then try again.",
+  "database.remote_listener_loopback": "MySQL listens on the local address (127.0.0.1) only: even with the account and firewall set up, outside connections cannot work. To allow remote access, widen bind-address in my.ini and restart MySQL; the panel does not do this on its own.",
   "settings.https_port_fixed": "The HTTPS port is set at install time and cannot be changed while the panel runs. The submitted port must equal the port the panel actually listens on.",
   "update.download_cancelled": "The update download was cancelled. The partial file was removed; you can download the package again whenever you like.",
   "update.download_not_running": "There is no download to cancel.",
