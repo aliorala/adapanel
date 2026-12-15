@@ -488,6 +488,67 @@ add_action('init', function () {
         };
     }
 
+    /// <summary>Test için: yedek klasörünü kiracıya kapatan adım (varsayılan gerçek ACL sertleştirmesi).</summary>
+    internal Action<string> SecureBackupDirectory { get; init; } = Bootstrap.DataRootHardeningService.EnsureSecureDirectory;
+
+    public async Task<WordPressSearchReplaceResultDto> SearchReplaceAsync(
+        string siteName, WordPressSearchReplaceRequest request, CancellationToken cancellationToken = default)
+    {
+        // Değerler burada da doğrulanır: yedek gibi pahalı bir adım geçersiz girdi için boşuna çalışmasın.
+        Iis.SiteHostingSettingsService.ValidateSearchReplaceValues(request.Search, request.Replace);
+
+        if (request.DryRun)
+        {
+            var dry = await hostingSettings.RunWpSearchReplaceAsync(siteName, request.Search, request.Replace, dryRun: true, cancellationToken);
+            return new WordPressSearchReplaceResultDto { DryRun = true, ExitCode = dry.ExitCode, Output = dry.Output, Error = dry.Error };
+        }
+
+        var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+        var root = string.IsNullOrWhiteSpace(site.ApplicationRootPath) ? site.PhysicalPath : site.ApplicationRootPath;
+        var configPath = string.IsNullOrWhiteSpace(root) ? string.Empty : Path.Combine(root, "wp-config.php");
+        if (configPath.Length == 0 || !File.Exists(configPath))
+        {
+            throw new AppException("wpcli.not_wordpress", 409, 409);
+        }
+
+        var dbName = ReadDefine(await File.ReadAllTextAsync(configPath, cancellationToken), "DB_NAME");
+        if (dbName.Length == 0)
+        {
+            // Hangi veritabanını yedekleyeceğimizi bilmiyoruz: yedeksiz yıkıcı işlem YOK.
+            throw new AppException("wp.search_replace_backup_failed", 500, 500);
+        }
+
+        // YEDEK ÖNCE, KAPALI KLASÖRE: döküm müşteri verisidir (kullanıcı e-postaları, parola özetleri). Site kökünün
+        // İÇİNE yazılırsa web'den indirilebilirdi; klasör kiracıya kapalı ACL ile YAZMADAN ÖNCE kurulur.
+        // Yedek alınamazsa (ya da klasör güvenli kurulamazsa) bu noktada istisna çıkar ve ara-değiştir HİÇ başlamaz.
+        var parent = Path.GetDirectoryName(root.TrimEnd('\\', '/')) ?? root;
+        var backupDir = Path.Combine(parent, Path.GetFileName(root.TrimEnd('\\', '/')) + "_aradegistir_yedek_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+        string dumpPath;
+        try
+        {
+            SecureBackupDirectory(backupDir);
+            dumpPath = Path.Combine(backupDir, "db.sql");
+            var engine = await ResolveDbEngineAsync(cancellationToken);
+            await databaseService.ExportDumpAsync(new DatabaseDumpRequest { Engine = engine, DatabaseName = dbName, FilePath = dumpPath, SingleDatabase = true }, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogError(exception, "WordPress ara-degistir DURDURULDU: veritabani yedegi alinamadi ({Site}). Hicbir sey degistirilmedi.", siteName);
+            throw new AppException("wp.search_replace_backup_failed", 500, 500);
+        }
+
+        logger?.LogInformation("WordPress ara-degistir basliyor ({Site}); veritabani yedegi: {Yedek}", siteName, dumpPath);
+        var result = await hostingSettings.RunWpSearchReplaceAsync(siteName, request.Search, request.Replace, dryRun: false, cancellationToken);
+        return new WordPressSearchReplaceResultDto
+        {
+            DryRun = false,
+            ExitCode = result.ExitCode,
+            Output = result.Output,
+            Error = result.Error,
+            BackupPath = dumpPath
+        };
+    }
+
     // panel "Veri Kopyala": kaynak WP'nin dosya/DB'sini VAR OLAN hedefe taşır (staging→canlı). ÖNCE hedefi yedekler,
     // hedefin DB bağlantısını korur, URL arama-değiştir yapar. Motor admin'iyle dump/import (per-DB kullanıcı gerekmez).
     public async Task<WordPressCopyDataResultDto> CopyDataAsync(string sourceSiteName, CopyWordPressDataRequest request, CancellationToken cancellationToken = default)

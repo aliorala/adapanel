@@ -258,6 +258,34 @@ public sealed class WordPressController(
             : "wp.copy_done"));
     }
 
+    /// <summary>
+    /// Ara-değiştir. Yalnız yönetici/bayi (eski genel WP-CLI ucuyla aynı yetki; müşteriye AÇILMADI).
+    /// Gerçek çalıştırmada önce veritabanı yedeği alınır; deneme (dry-run) hiçbir şey yazmaz.
+    /// </summary>
+    [HttpPost("{siteName}/search-replace")]
+    [Authorize(Roles = "Administrator,Reseller")]
+    public async Task<ActionResult<ApiResponse<WordPressSearchReplaceResultDto>>> SearchReplaceAsync(
+        string siteName,
+        [FromBody] WordPressSearchReplaceRequest request,
+        CancellationToken cancellationToken)
+    {
+        await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        var result = await wordPressToolkitService.SearchReplaceAsync(siteName, request, cancellationToken);
+
+        // Kaydın içine aranan/yeni metin KONMAZ (içinde adres, hatta sır olabilir); yalnız uzunluk ve sonuç.
+        await WpAuditAsync(
+            request.DryRun ? "wordpress.search_replace_dry_run" : "wordpress.search_replace",
+            siteName,
+            request.DryRun
+                ? $"WordPress search-replace dry run (exit code {result.ExitCode})."
+                : $"WordPress search-replace run on all tables after a database backup (exit code {result.ExitCode}; backup: {result.BackupPath}).",
+            cancellationToken);
+
+        return Ok(ApiResponse<WordPressSearchReplaceResultDto>.Ok(
+            result,
+            result.ExitCode != 0 ? "wp.search_replace_failed" : request.DryRun ? "wp.search_replace_dry_run_done" : "wp.search_replace_done"));
+    }
+
     /// <summary>Sitedeki güncellenebilir öğeler (çekirdek + eklenti + tema).</summary>
     [HttpGet("{siteName}/updates")]
     public async Task<ActionResult<ApiResponse<WordPressUpdatesDto>>> GetUpdatesAsync(string siteName, CancellationToken cancellationToken)

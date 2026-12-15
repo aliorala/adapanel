@@ -129,6 +129,27 @@ export async function copyWordPressData(siteName: string, payload: { targetSiteN
   return { sonuc: response.data.data, mesajAnahtari: response.data.message ?? "" };
 }
 
+export type WordPressSearchReplaceResult = {
+  dryRun: boolean;
+  exitCode: number;
+  output: string;
+  error: string;
+  /** Gerçek çalıştırmadan ÖNCE alınan veritabanı yedeği (deneme için boş). */
+  backupPath: string;
+};
+
+/**
+ * Ara-değiştir. Aranan/yeni değer ayrı alanlardır (komut metni birleştirilmez). `dryRun: true` hiçbir şey yazmaz;
+ * gerçek çalıştırmada sunucu ÖNCE veritabanı yedeği alır, alamazsa işlemi hiç başlatmaz.
+ */
+export async function searchReplaceWordPress(siteName: string, payload: { search: string; replace: string; dryRun: boolean }) {
+  const response = await apiClient.post<ApiEnvelope<WordPressSearchReplaceResult>>(
+    `/wordpress/${encodeURIComponent(siteName)}/search-replace`,
+    payload
+  );
+  return response.data.data;
+}
+
 /** Güncellenebilir öğe (çekirdek, eklenti ya da tema). */
 export type WordPressUpdatable = {
   /** "core" | "plugin" | "theme" */
