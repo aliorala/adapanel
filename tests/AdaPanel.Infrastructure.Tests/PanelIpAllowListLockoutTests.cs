@@ -136,4 +136,17 @@ public sealed class PanelIpAllowListLockoutTests : IDisposable
         Assert.DoesNotContain("_", text);
         Assert.NotEqual("bilinmeyen sebep", text);
     }
+
+    [Fact]
+    public void CorruptionLog_IsWrittenAtMostOncePerMinute_PerValue()
+    {
+        var t0 = new DateTime(2026, 12, 15, 10, 0, 0, DateTimeKind.Utc);
+        var key = "bozuk-" + Guid.NewGuid();
+        Assert.True(PanelSecurityService.ShouldLogCorruption(key, t0));
+        Assert.False(PanelSecurityService.ShouldLogCorruption(key, t0.AddSeconds(30)));
+        Assert.False(PanelSecurityService.ShouldLogCorruption(key, t0.AddSeconds(59)));
+        Assert.True(PanelSecurityService.ShouldLogCorruption(key, t0.AddSeconds(61)));
+        // Başka bozuk değer ayrı sayılır.
+        Assert.True(PanelSecurityService.ShouldLogCorruption(key + "-baska", t0.AddSeconds(5)));
+    }
 }

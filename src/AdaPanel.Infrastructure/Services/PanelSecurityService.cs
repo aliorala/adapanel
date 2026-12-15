@@ -87,6 +87,18 @@ public sealed partial class PanelSecurityService(
         return NormalizeSecurePath(configuredPath);
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> CorruptionLoggedAt = new();
+
+    /// <summary>Aynı bozuk değer için günlük EN ÇOK dakikada bir yazılır (her istekte yazılırsa günlük dolar).</summary>
+    internal static bool ShouldLogCorruption(string key, DateTime nowUtc)
+    {
+        var due = false;
+        CorruptionLoggedAt.AddOrUpdate(key,
+            _ => { due = true; return nowUtc; },
+            (_, last) => { if (nowUtc - last >= TimeSpan.FromMinutes(1)) { due = true; return nowUtc; } return last; });
+        return due;
+    }
+
     public async Task<bool> IsIpAllowedAsync(string? ipAddress, CancellationToken cancellationToken = default)
     {
         string[] allowedIpAddresses;
@@ -98,7 +110,7 @@ public sealed partial class PanelSecurityService(
         {
             // Saklı liste BOZUK (geçersiz adres). Her isteği 500'e düşürmek de, kısıtı sessizce kaldırmak da
             // yanlış: GÜVENLİ YÖNDE KAPALI kalırız (kimseyi içeri almayız) ve nedeni ile çıkış yolunu söyleriz.
-            if (logger is not null) Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, exception,
+            if (logger is not null && ShouldLogCorruption(exception.Message, DateTime.UtcNow)) Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, exception,
                 "Panel IP izin listesi bozuk (geçersiz adres): bütün adresler reddediliyor. Çıkış yolu: sunucuda " +
                 "'config\\recover-access.flag' dosyasını oluşturup servisi yeniden başlatın; bayrak izin listesini temizler.");
             return false;
