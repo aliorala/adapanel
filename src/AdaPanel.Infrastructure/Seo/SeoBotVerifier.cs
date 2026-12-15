@@ -23,6 +23,12 @@ public static class SeoBotVerdict
     /// <summary>Bu motor kimliğini ters DNS ile doğrulatmıyor (yayımlanmış IP listesi kullanır).</summary>
     public const string Unsupported = "unsupported";
 
+    /// <summary>
+    /// Adres bu makinenin kendisi (önde duran vekil, örn. panelin Nginx'i): günlükteki adres botun adresi DEĞİL, bu yüzden
+    /// ters DNS sorulmaz. "Sahte" hükmü de verilmez; gerçek adres X-Forwarded-For'dadır ve IIS günlüğüne yazılmaz.
+    /// </summary>
+    public const string BehindProxy = "behind_proxy";
+
     /// <summary>Doğrulama istenmedi ya da bütçe dolduğu için bu IP'ye sıra gelmedi.</summary>
     public const string NotChecked = "not_checked";
 }
@@ -145,6 +151,13 @@ public sealed class SeoBotVerifier(ISeoReverseDnsResolver resolver)
                 // gösterip bütçenin dolduğunu gizlemek olurdu.
                 belirsiz++;
                 hukumler.Add(Hukum(claim, SeoBotVerdict.NotChecked, string.Empty));
+                continue;
+            }
+
+            if (Statistics.ProxyHopAddress.IsLocal(claim.Ip))
+            {
+                belirsiz++;
+                hukumler.Add(Hukum(claim, SeoBotVerdict.BehindProxy, string.Empty));
                 continue;
             }
 

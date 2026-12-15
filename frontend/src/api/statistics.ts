@@ -28,6 +28,8 @@ export type WebStatistics = {
   uniqueVisitors: number;
   /** true ise sayı üst sınıra dayandı ve gerçek sayının ALTINDA; ekranda "+" ile gösterilir. */
   uniqueVisitorsApproximate: boolean;
+  /** true ise istekler önde duran vekilden geldi; ziyaretçi sayısı ölçülemiyor (0 değil). */
+  visitorsBehindProxy?: boolean;
   totalBytes: number;
   status2xx: number;
   status3xx: number;

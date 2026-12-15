@@ -42,6 +42,12 @@ public sealed class WebStatisticsDto
     /// </summary>
     public bool UniqueVisitorsApproximate { get; set; }
 
+    /// <summary>
+    /// İsteklerin çoğu makinenin kendi adresinden (önde duran Nginx vekili) geldi: günlükteki istemci adresi gerçek
+    /// ziyaretçi değildir, <see cref="UniqueVisitors"/> ÖLÇÜLEMEZ (0 "ziyaretçi yok" demek değildir).
+    /// </summary>
+    public bool VisitorsBehindProxy { get; set; }
+
     public long TotalBytes { get; set; }
 
     public long Status2xx { get; set; }

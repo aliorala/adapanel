@@ -58,10 +58,40 @@ public sealed class StatisticsScanLimitTests
         finally { directory.Delete(true); }
     }
 
-    private static async Task<string> WriteLog(string root, string name, int records)
+    [Fact]
+    public async Task Requests_from_the_proxy_address_do_not_count_as_one_visitor()
+    {
+        var directory = Directory.CreateTempSubdirectory("adapanel-stats-proxy-");
+        try
+        {
+            await WriteLog(directory.FullName, "proxy.log", 10, "127.0.0.1");
+            var behind = await WebStatisticsService.ReadLogsAsync("example.test", 7, directory.FullName, 100);
+            Assert.True(behind.VisitorsBehindProxy);
+            Assert.Equal(0, behind.UniqueVisitors);
+            Assert.Equal(10, behind.TotalRequests);
+
+            // Az sayıda yerel istek: sayı doğrudan gelenleri kapsar ve alt sınır diye işaretlenir.
+            await WriteLog(directory.FullName, "proxy.log", 1, "127.0.0.1");
+            await WriteLog(directory.FullName, "direct.log", 4, "203.0.113.9");
+            var mixed = await WebStatisticsService.ReadLogsAsync("example.test", 7, directory.FullName, 100);
+            Assert.False(mixed.VisitorsBehindProxy);
+            Assert.Equal(1, mixed.UniqueVisitors);
+            Assert.True(mixed.UniqueVisitorsApproximate);
+
+            // Vekil yoksa: bugünkü davranış.
+            File.Delete(Path.Combine(directory.FullName, "proxy.log"));
+            var plain = await WebStatisticsService.ReadLogsAsync("example.test", 7, directory.FullName, 100);
+            Assert.False(plain.VisitorsBehindProxy);
+            Assert.False(plain.UniqueVisitorsApproximate);
+            Assert.Equal(1, plain.UniqueVisitors);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    private static async Task<string> WriteLog(string root, string name, int records, string ip = "192.0.2.1")
     {
         var path = Path.Combine(root, name);
-        var row = $"{DateTime.UtcNow:yyyy-MM-dd} 12:00:00 192.0.2.1 GET / 200 10\n";
+        var row = $"{DateTime.UtcNow:yyyy-MM-dd} 12:00:00 {ip} GET / 200 10\n";
         await File.WriteAllTextAsync(path, "#Fields: date time c-ip cs-method cs-uri-stem sc-status sc-bytes\n" + string.Concat(Enumerable.Repeat(row, records)));
         return path;
     }

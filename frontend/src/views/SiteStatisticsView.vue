@@ -31,7 +31,8 @@
         </div>
         <div class="summary-item">
           <span>{{ t("panel.hosting.statsVisitors") }}</span>
-          <strong>{{ stats.uniqueVisitors.toLocaleString(getFormattingLocale()) }}{{ stats.uniqueVisitorsApproximate ? "+" : "" }}</strong>
+          <strong v-if="stats.visitorsBehindProxy" :title="t('panel.hosting.statsVisitorsBehindProxy')">{{ t("panel.hosting.statsVisitorsUnmeasurable") }}</strong>
+                  <strong v-else>{{ stats.uniqueVisitors.toLocaleString(getFormattingLocale()) }}{{ stats.uniqueVisitorsApproximate ? "+" : "" }}</strong>
         </div>
         <div class="summary-item">
           <span>{{ t("panel.hosting.statsBandwidth") }}</span>

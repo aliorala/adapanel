@@ -49,6 +49,24 @@ public sealed class SeoBotVerificationTests
     }
 
     /// <summary>
+    /// Y2: önde panelin Nginx'i varsa günlükteki adres makinenin kendisidir. Gerçek Googlebot'a "SAHTE" demek ya da
+    /// DNS'e boşuna sormak yanlıştır: hüküm verilmez, sebebi "vekil" olarak görünür.
+    /// </summary>
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.1")]
+    public async Task Makinenin_kendi_adresi_sahte_sayilmaz_ve_DNSe_sorulmaz(string ip)
+    {
+        var dns = new SahteDns { Ters = { [ip] = "benim-makine.example.net" } };
+
+        var sonuc = await new SeoBotVerifier(dns).VerifyAsync([Iddia(ip)], verify: true, CancellationToken.None);
+
+        Assert.Equal(0, sonuc.SpoofedIps);
+        Assert.Equal(SeoBotVerdict.BehindProxy, sonuc.Identities.Single().Verdict);
+    }
+
+    /// <summary>
     /// SAHTE BOT: ters DNS çözüldü ama Google'a ait değil. Hüküm ancak KANIT varken verilir.
     /// </summary>
     [Fact]
