@@ -34,7 +34,6 @@ public sealed class UserManagementService(
     IResellerQuotaService resellerQuotas,
     ILicenseService? licenseService = null,
     SubscriptionResourceSuspender? resourceSuspender = null,
-    // İSTEĞE BAĞLI: silinen aboneliğin yedek programını (uzak hedef parolası dahil) kaldırmak için.
     ISubscriptionBackupScheduleService? subscriptionBackupSchedules = null) : IUserManagementService
 {
     /// <summary>
