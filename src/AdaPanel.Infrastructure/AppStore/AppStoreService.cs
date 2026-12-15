@@ -320,6 +320,7 @@ public sealed class AppStoreService(
             (string Url, string User, string Password)? wordpressAdmin = null;
             // Kopyalamadan ÖNCE ölç: sitede PHP handler'ı vardı mı? (paket kök web.config'i yazıp ezebilir)
             var hadPhpHandler = HasPhpHandler(destination);
+            var phpNotEnabled = false;
             try
             {
                 CopyDirectory(stage, destination);
@@ -360,10 +361,17 @@ public sealed class AppStoreService(
                 Iis.WebAppPublisher.EnsurePhpEntry(destination);
 
                 preserved?.MergeBack(destination);
-                if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase) && (backupInfo is not null || hadPhpHandler))
+                var enforcePhp = template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase) && (backupInfo is not null || hadPhpHandler);
+                if (enforcePhp)
                 {
                     // Handler'lı (ya da üstüne kurulan) her PHP sitesinin kurulum sonunda ".php çalışır mı" ÖLÇÜLÜR (yoksa PHP yeniden atanır).
                     await EnsurePhpHandlerAsync(request, destination, cancellationToken);
+                }
+                else if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Engelleyici DEĞİL (handler'ı hiç olmayan site eskiden de böyle kurulurdu) ama sessiz de değil:
+                    // efektif (applicationHost mirası dahil) yapılandırmada .php işleyicisi YOKSA sonuç ve ekran uyarır.
+                    phpNotEnabled = await IsPhpMissingAsync(request, destination, cancellationToken);
                 }
             }
             catch (Exception installFailure) when (backupInfo is not null)
@@ -383,6 +391,7 @@ public sealed class AppStoreService(
                 AdminUrl = wordpressAdmin?.Url ?? string.Empty,
                 AdminUser = wordpressAdmin?.User ?? string.Empty,
                 AdminPassword = wordpressAdmin?.Password ?? string.Empty,
+                PhpNotEnabled = phpNotEnabled,
                 PreviousEntryCount = backupInfo?.EntryCount ?? 0,
                 BackupId = backupInfo?.BackupId ?? string.Empty,
                 BackupPath = backupInfo?.BackupPath ?? string.Empty,
@@ -595,6 +604,25 @@ public sealed class AppStoreService(
         if (!HasPhpHandler(destination))
         {
             throw new AppException("store.php_handler_missing", 500, 500);
+        }
+    }
+
+    /// <summary>true = ölçüldü ve ".php" işleyicisi YOK. Dosyada olmayan işleyici sunucu geneli (applicationHost) mirasından gelebilir; ölçüm efektif yapılandırmadandır.</summary>
+    private async Task<bool> IsPhpMissingAsync(InstallAppTemplateRequest request, string destination, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.SiteName) || !string.IsNullOrWhiteSpace(request.TargetPath) || HasPhpHandler(destination))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await phpService.SiteHasEffectivePhpHandlerAsync(request.SiteName.Trim(), cancellationToken) == false;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Etkin PHP işleyicisi ölçülemedi, uyarı verilmedi: {Site}", request.SiteName);
+            return false;
         }
     }
 

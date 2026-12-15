@@ -3055,6 +3055,7 @@
   "panel.appStore.install": "Kur",
   "panel.appStore.cleanInstallConfirm": "Hedef klasör boş değil. Mevcut dosyalar bir yedek klasöre taşınıp klasör temizlenerek kurulum yapılsın mı?",
   "panel.appStore.installed": "Şablon kurulumu tamamlandı.",
+  "panel.appStore.phpNotEnabled": "PHP bu sitede etkin değil; .php dosyaları açılmayabilir. Sitenin PHP ayarları sayfasından bir PHP sürümü atayarak etkinleştirin.",
   "panel.appStore.backupTaken": "Eski içerik ({count} öğe) yedeklendi. Site yedeği: {backup}. Taşınan klasör: {folder}.",
   "panel.appStore.existingContentCount": "Hedefteki mevcut öğe sayısı: {count}",
   "panel.appStore.manualSetupRequired": "Dosyalar kuruldu ancak WordPress otomatik kurulumu doğrulanamadı. Siteyi açıp kurulumu elle tamamlayın veya mevcut kurulumu kontrol edin.",

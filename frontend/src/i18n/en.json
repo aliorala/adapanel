@@ -3055,6 +3055,7 @@
   "panel.appStore.install": "Install",
   "panel.appStore.cleanInstallConfirm": "The target folder is not empty. Move the existing files to a backup folder, clear the folder, and proceed with the installation?",
   "panel.appStore.installed": "Template installation completed.",
+  "panel.appStore.phpNotEnabled": "PHP is not enabled on this site; .php files may not open. Enable it by assigning a PHP version on the site's PHP settings page.",
   "panel.appStore.backupTaken": "The previous content ({count} items) was backed up. Site backup: {backup}. Moved to folder: {folder}.",
   "panel.appStore.existingContentCount": "Existing items in the target: {count}",
   "panel.appStore.manualSetupRequired": "Files were installed, but automatic WordPress setup could not be confirmed. Open the site to finish setup manually or check the existing installation.",

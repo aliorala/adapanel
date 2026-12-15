@@ -28,6 +28,9 @@ public sealed class AppInstallResultDto
     /// <summary>Site yedeğinin yeri (yedek hizmetinin kaydındaki yol ya da uzak adres).</summary>
     public string BackupPath { get; set; } = string.Empty;
 
+    /// <summary>PHP şablonu kuruldu ama sitede (miras dahil) ".php" işleyicisi bulunamadı: dosyalar açılmayabilir; ekran uyarır.</summary>
+    public bool PhpNotEnabled { get; set; }
+
     /// <summary>Eski içeriğin taşındığı kardeş klasör.</summary>
     public string PreservedFolder { get; set; } = string.Empty;
 }

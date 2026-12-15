@@ -500,6 +500,25 @@ public sealed partial class PhpService(
         }
     }
 
+    public Task<bool?> SiteHasEffectivePhpHandlerAsync(string siteName, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            // GetWebConfiguration(site) BİRLEŞİK (efektif) yapılandırmayı verir: sitenin web.config'i + applicationHost'tan miras.
+            using var serverManager = SiteAssignmentManagerFactory();
+            var snapshots = IisAccess.SnapshotHandlers(IisAccess.GetHandlersCollection(serverManager, siteName));
+            return Task.FromResult<bool?>(HasPhpPathHandler(snapshots));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Etkin PHP işleyicisi ölçülemedi: {Site}", siteName);
+            return Task.FromResult<bool?>(null);
+        }
+    }
+
+    internal static bool HasPhpPathHandler(IEnumerable<HandlerSnapshot> snapshots)
+        => snapshots.Any(item => string.Equals((item.Path ?? string.Empty).Trim(), "*.php", StringComparison.OrdinalIgnoreCase));
+
     public async Task<SitePhpSettingsDto> GetSitePhpSettingsAsync(string siteName, CancellationToken cancellationToken = default)
     {
         var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);

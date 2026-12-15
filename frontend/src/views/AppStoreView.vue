@@ -406,8 +406,9 @@ async function install(templateId: string) {
     const backupNote = (result.previousEntryCount ?? 0) > 0
       ? `\n\n${t("panel.appStore.backupTaken", { count: result.previousEntryCount, backup: result.backupPath || result.backupId || "-", folder: result.preservedFolder || "-" })}`
       : "";
-    const installationMessage = t(result.requiresManualSetup ? "panel.appStore.manualSetupRequired" : "panel.appStore.installed") + backupNote;
-    showNotice(installationMessage, result.requiresManualSetup === true);
+    const phpNote = result.phpNotEnabled === true ? `\n\n${t("panel.appStore.phpNotEnabled")}` : "";
+    const installationMessage = t(result.requiresManualSetup ? "panel.appStore.manualSetupRequired" : "panel.appStore.installed") + backupNote + phpNote;
+    showNotice(installationMessage, result.requiresManualSetup === true || result.phpNotEnabled === true);
     try {
       await sitesStore.fetchSites();
     } catch (error) {

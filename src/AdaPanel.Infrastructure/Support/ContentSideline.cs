@@ -182,6 +182,11 @@ public static class ContentSideline
             if (item is DirectoryInfo directory)
             {
                 var security = directory.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                if (security.AreAccessRulesProtected)
+                {
+                    return; // yöneticinin bilerek kıstığı (korumalı) girdi OLDUĞU GİBİ kalır
+                }
+
                 // Önce korumalı + miras ACE'leri sil (açıklar kalır), sonra korumayı kaldır: sistem ebeveynden yeniden miras ettirir.
                 security.SetAccessRuleProtection(true, false);
                 security.SetAccessRuleProtection(false, false);
@@ -190,6 +195,11 @@ public static class ContentSideline
             else if (item is FileInfo file)
             {
                 var security = file.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                if (security.AreAccessRulesProtected)
+                {
+                    return;
+                }
+
                 security.SetAccessRuleProtection(true, false);
                 security.SetAccessRuleProtection(false, false);
                 file.SetAccessControl(security);

@@ -40,7 +40,7 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
     private static T Make<T>(Func<MethodInfo, object?[]?, object?> h) where T : class
     { var p = DispatchProxy.Create<T, Fake>(); ((Fake)(object)p).Handler = h; return p; }
 
-    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false, IHttpClientFactory? http = null, Func<string, CancellationToken, Task>? wordpress = null, Func<string, long>? freeSpace = null)
+    private (AppStoreService Service, List<BackupSiteRequest> Backups) Kur(bool backupFails = false, bool noBackupService = false, IHttpClientFactory? http = null, Func<string, CancellationToken, Task>? wordpress = null, Func<string, long>? freeSpace = null, Func<bool?>? phpEffective = null)
     {
         var backups = new List<BackupSiteRequest>();
         // Panelin PHP sitesine yazdığı handler: "üstüne kur" sonunda .php ölçümü bunu arar.
@@ -56,7 +56,10 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
             if (backupFails) throw new IOException("disk dolu");
             return Task.FromResult(new BackupRecordDto { Id = "b1", Path = Path.Combine(kok, "b1.zip"), Status = "created" });
         });
-        var service = new AppStoreService(iis, http!, null!, null!, null!, null!,
+        var php = phpEffective is null ? null! : Make<IPhpService>((m, a) => m.Name == nameof(IPhpService.SiteHasEffectivePhpHandlerAsync)
+            ? Task.FromResult(phpEffective())
+            : throw new NotSupportedException(m.Name));
+        var service = new AppStoreService(iis, http!, null!, php, null!, null!,
             Microsoft.Extensions.Options.Options.Create(new PanelRuntimeOptions { DataRoot = kok }),
             NullLogger<AppStoreService>.Instance, backup) { PrepareWordPressFiles = wordpress, FreeSpaceProvider = freeSpace };
         return (service, backups);
@@ -665,5 +668,79 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         var shown = AppStoreService.ResultWithBackup("laravel", null, new AppStoreService.DestinationPreparation("C:/x/prev", [new SidelinedEntry("a", "C:/x/prev/a", false)]));
         Assert.Equal("C:/x/prev", shown.PreservedFolder);
         Assert.Equal(1, shown.PreviousEntryCount);
+    }
+
+    private async Task<AppInstallResultDto> PhpKur(Func<bool?>? effective)
+    {
+        File.WriteAllText(Path.Combine(siteRoot, "web.config"), "<configuration><system.webServer /></configuration>"); // handler YOK
+        var (service, _) = Kur(wordpress: (stage, _) => { File.WriteAllText(Path.Combine(stage, "index.php"), "<?php"); return Task.CompletedTask; }, phpEffective: effective);
+        return await service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "wordpress", SiteName = "s.test" });
+    }
+
+    [Fact]
+    public async Task Handler_hic_yoksa_sonuc_PHP_etkin_degil_uyarisi_tasir_kurulum_basarili_kalir()
+    {
+        var result = await PhpKur(() => false);
+        Assert.True(result.PhpNotEnabled);
+        Assert.True(File.Exists(Path.Combine(siteRoot, "index.php")));
+    }
+
+    [Fact]
+    public async Task Handler_sunucu_genelinden_miras_aliniyorsa_ya_da_olculemediyse_uyari_verilmez()
+    {
+        Assert.False((await PhpKur(() => true)).PhpNotEnabled);
+        foreach (var path in Directory.GetFileSystemEntries(siteRoot)) File.Delete(path); // ikinci kurulum temiz siteye
+        Assert.False((await PhpKur(() => null)).PhpNotEnabled);
+    }
+
+    [Fact]
+    public void Etkin_yapilandirma_olcumu_yalniz_php_yolunu_sayar()
+    {
+        Assert.True(AdaPanel.Infrastructure.Php.PhpService.HasPhpPathHandler([new("StaticFile", "*"), new("AdaPanel.Php.8", "*.php")]));
+        Assert.True(AdaPanel.Infrastructure.Php.PhpService.HasPhpPathHandler([new("PHP_via_FastCGI", "*.PHP")]));
+        Assert.False(AdaPanel.Infrastructure.Php.PhpService.HasPhpPathHandler([new("StaticFile", "*"), new("ASPClassic", "*.asp")]));
+    }
+
+    private static string Sddl(string path)
+        => (Directory.Exists(path) ? (NativeObjectSecurity)new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access) : new FileInfo(path).GetAccessControl(AccessControlSections.Access))
+            .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+
+    [Fact]
+    public void Korumali_dosya_ve_klasor_tasi_sertlestir_geri_koy_sonrasi_ayni_SDDL_de_kalir()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (site, file, pool) = AclSite();
+        var me = WindowsIdentity.GetCurrent().User!;
+        void Lock(FileSystemSecurity security)
+        {
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(me, FileSystemRights.FullControl, AccessControlType.Allow));
+        }
+        var env = Path.Combine(site, ".env");
+        File.WriteAllText(env, "SIR");
+        var envSecurity = new FileInfo(env).GetAccessControl(); Lock(envSecurity); new FileInfo(env).SetAccessControl(envSecurity);
+        var secret = Path.Combine(site, "secret");
+        Directory.CreateDirectory(secret);
+        var dirSecurity = new DirectoryInfo(secret).GetAccessControl();
+        dirSecurity.SetAccessRuleProtection(true, false);
+        dirSecurity.AddAccessRule(new FileSystemAccessRule(me, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(secret).SetAccessControl(dirSecurity);
+        var child = Path.Combine(secret, "inner.txt");
+        File.WriteAllText(child, "x");
+        var innerSecret = Path.Combine(secret, "deep");
+        Directory.CreateDirectory(innerSecret);
+        var deepSecurity = new DirectoryInfo(innerSecret).GetAccessControl(); Lock(deepSecurity); new DirectoryInfo(innerSecret).SetAccessControl(deepSecurity);
+
+        var before = new[] { env, secret, child, innerSecret }.ToDictionary(path => path, Sddl);
+        var sideline = Path.Combine(kok, "app-install-previous", "prot");
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(Path.Combine(kok, "app-install-previous"));
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        var moved = ContentSideline.MoveAside(site, sideline);
+        AdaPanel.Infrastructure.Bootstrap.DataRootHardeningService.EnsureSecureDirectory(sideline);
+        ContentSideline.MoveBack(site, moved);
+        foreach (var (path, sddl) in before)
+        {
+            Assert.Equal(sddl, Sddl(path));
+        }
     }
 }
