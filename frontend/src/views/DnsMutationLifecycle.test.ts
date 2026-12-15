@@ -119,6 +119,22 @@ it("keeps a new zone draft while displaying the submitted save result", async ()
   expect(state.nameServersText).toBe("ns3.a.test"); expect(state.zone?.nameServers).toEqual(["ns2.a.test"]);
   expect(state.notice).toBe("panel.dns.savedWithDraft");
 });
+it("does not report a plain success when the server ignored the customer's name-server change (item 40)", async () => {
+  const { state } = await mount("Customer");
+  state.nameServersText = "ns9.evil.test";
+  writeReply = async config => ({ ...reply(config, zone()), data: { success: true, data: zone(), message: "dns.zone_saved_restricted_ignored", code: 200 } });
+  await state.saveZone();
+  expect(writes()).toHaveLength(1);
+  expect(state.noticeError).toBe(true);
+  expect(state.notice).toBe("dns.zone_saved_restricted_ignored");
+  expect(state.nameServersText).toBe("ns1.a.test");   // ekran sunucudaki gerçek değere döner
+});
+it("still reports a plain success for an ordinary zone save", async () => {
+  const { state } = await mount("Customer");
+  await state.saveZone();
+  expect(state.noticeError).toBe(false);
+  expect(state.notice).toBe("panel.dns.zoneSaved");
+});
 it("does not erase unsaved zone settings when deleting an unrelated record", async () => {
   const { state } = await mount(); state.nameServersText = "ns2.a.test"; state.masterServersText = "192.0.2.53";
   await state.removeRecord("one"); expect(state.nameServersText).toBe("ns2.a.test"); expect(state.masterServersText).toBe("192.0.2.53");

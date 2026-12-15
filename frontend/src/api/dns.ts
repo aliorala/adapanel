@@ -37,6 +37,8 @@ export type DnsZone = {
   statusMessage: string;
   isDnssecSigned: boolean;
   dnssecDsRecords: string[];
+  /** Sunucu, rolün değiştiremediği alanları (ad sunucuları / aktarım IP'leri) yok saydı: "kaydedildi" tek başına yanıltıcıdır. */
+  restrictedIgnored?: boolean;
 };
 
 export type UpsertDnsRecordPayload = {
@@ -55,7 +57,9 @@ export async function getDnsZone(siteName: string) {
 
 export async function updateDnsZone(siteName: string, payload: { zoneName: string; nameServers: string[]; zoneTransferIps: string[] }) {
   const response = await apiClient.put<ApiEnvelope<DnsZone>>(`/sites/${encodeURIComponent(siteName)}/dns/zone`, payload);
-  return measuredZone(response.data, siteName);
+  const zone = measuredZone(response.data, siteName);
+  // Müşteri ad sunucusu/aktarım IP'si gönderdiyse sunucu bunları yok sayar ve bunu zarf mesajında bildirir (madde 40).
+  return response.data.message === "dns.zone_saved_restricted_ignored" ? { ...zone, restrictedIgnored: true } : zone;
 }
 
 /**
