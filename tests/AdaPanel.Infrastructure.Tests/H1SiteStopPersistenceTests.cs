@@ -197,4 +197,22 @@ public sealed class H1SiteStopPersistenceTests : IDisposable
         Assert.True(s.PersistedAutoStart);
         Assert.Equal("Started", s.Running);
     }
+
+    [Fact]
+    public async Task Askidayken_baska_musteriye_gecen_site_eski_sahibin_aski_kalkinca_baslatilmaz()
+    {
+        var (k, scope, s) = Kur();
+        var eski = Guid.NewGuid();
+        var yeni = Guid.NewGuid();
+        await scope.SetScopeAsync(eski, ["a.test", "devir.test"], 5, 1024);
+        s.Map["a.test"] = ("Started", true);
+        s.Map["devir.test"] = ("Started", true);
+        await k.CloseAsync(eski, ["a.test", "devir.test"], default);
+        await scope.SetScopeAsync(eski, ["a.test"], 5, 1024); // site eski sahibin kapsamından çıktı
+        await scope.SetScopeAsync(yeni, ["devir.test"], 5, 1024);
+        s.Calls.Clear();
+        await k.RestoreAsync(eski, default);
+        Assert.Contains("start:a.test", s.Calls);
+        Assert.DoesNotContain("start:devir.test", s.Calls);
+    }
 }

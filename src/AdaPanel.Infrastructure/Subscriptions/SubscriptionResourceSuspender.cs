@@ -338,8 +338,20 @@ public sealed class SubscriptionResourceSuspender(
             {
                 if (key.StartsWith(SitePrefix, StringComparison.Ordinal))
                 {
+                    // GÜNCEL KAPSAM: askıdayken site başka bir müşteriye geçtiyse eski sahibin askısı onu BAŞLATMAZ
+                    // (yeni sahibin kendi askısı/durumu geçerli). Sahip okunamazsa ya da sahipsizse eski davranış sürer.
+                    var siteName = key[SitePrefix.Length..];
+                    var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+                    if (owner is not null && owner != userId)
+                    {
+                        logger.LogInformation("Askı kaldırma: '{Site}' artık başka bir müşterinin; başlatılmadı.", siteName);
+                        state.OpenBefore.Remove(key);
+                        state.PendingRestore.Remove(key);
+                        continue;
+                    }
+
                     siteRequested++;
-                    await iisSiteService.StartSiteAsync(key[SitePrefix.Length..], cancellationToken);
+                    await iisSiteService.StartSiteAsync(siteName, cancellationToken);
                     restoredSites++;
                 }
                 else if (key.StartsWith(FtpPrefix, StringComparison.Ordinal) && ftpService is not null)
