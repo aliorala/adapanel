@@ -587,6 +587,21 @@ static async Task ApplyAccessRecoveryFlagAsync(
             logger.LogWarning(firewallException, "Erişim kurtarma: engelleme kuralları temizlenemedi.");
         }
 
+        // Engeller ekranından eklenen IP engelleri ("AdaPanel IpBlock <id>") de kaldırılır (madde 56): yönetici kendi
+        // ağını engellediyse bayrak onu da açmalı. YALNIZ panelin kuralları; kaldırılamayan kayıtta kalır ve adıyla yazılır.
+        var ipBlocksCleared = AdaPanel.Core.Dtos.Firewall.FirewallBlockCleanupReport.Olculemedi;
+        try
+        {
+            ipBlocksCleared = await AdaPanel.Infrastructure.Firewall.IpBlockRecovery.ClearAsync(
+                Path.Combine(dataRoot, "config", "ip-blocklist.json"),
+                new AdaPanel.Infrastructure.Firewall.PowerShellIpBlockRuleWriter(),
+                logger);
+        }
+        catch (Exception ipBlockException)
+        {
+            logger.LogWarning(ipBlockException, "Erişim kurtarma: panel IP engelleri temizlenemedi.");
+        }
+
         // IP izin listesi de temizlenir: yanlış kaydedilmiş bir liste yöneticiyi dışarıda bırakıp
         // paneli her adrese kapatabilir ve başka çıkış yolu yoktur. Denetim kaydı aynı SaveChanges'te yazılır.
         // Hata yutulmaz: temizlenemezse bayrak SİLİNMEZ (dış catch günlüğe yazar), sonraki açılışta yeniden denenir.
@@ -599,11 +614,12 @@ static async Task ApplyAccessRecoveryFlagAsync(
         // ADIYLA yazilir, guvenlik duvari okunamadiysa "olculemedi" denir. Eskiden burada
         // kaldirmadan ONCE bulunan sayi yaziliyordu ve kural yerinde kalsa da ayni cumle cikardi.
         logger.LogWarning(
-            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, panel IP izin listesinden temizlenen adres={AllowList}, {BlockRules}. Bayrak dosyası silindi.",
+            "ERİŞİM KURTARMA uygulandı (recover-access.flag): {Count} kullanıcının giriş kilidi temizlendi, IP engelleri temizlendi={Bans}, panel IP izin listesinden temizlenen adres={AllowList}, {BlockRules}, panel IP engelleri: {IpBlocks}. Bayrak dosyası silindi.",
             locked.Count,
             bansCleared,
             allowListCleared,
-            blockRulesCleared.Describe());
+            blockRulesCleared.Describe(),
+            ipBlocksCleared.Describe());
     }
     catch (Exception exception)
     {
