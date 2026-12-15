@@ -149,19 +149,29 @@ public sealed partial class BackupService
         SubscriptionUserId = source.SubscriptionUserId
     };
 
+    /// <summary>Yazma sırasında disk doldu mu (ERROR_DISK_FULL 112, ERROR_HANDLE_DISK_FULL 39).</summary>
+    internal static bool IsDiskFull(IOException exception) => (exception.HResult & 0xFFFF) is 112 or 39;
+
     /// <summary>
     /// Çözme/açma öncesi geçici klasörün diskinde yer var mı: şifre çözme dosya boyu kadar, sıkıştırma
     /// açma yaklaşık 4 katı yazar. Yer yoksa yarım dosya bırakmadan anlaşılır hata verilir.
     /// </summary>
+    /// <summary>Yalnız testler: boş alanı sabitler (AsyncLocal, paralel testleri etkilemez).</summary>
+    internal static readonly AsyncLocal<long?> FreeSpaceOverrideForTests = new();
+
     internal static void EnsureTempSpace(long sourceBytes, bool compressed)
     {
-        var need = sourceBytes * (compressed ? 4 : 1) + 64L * 1024 * 1024;
+        // KESİN ALT SINIR: açılan kopya en az kaynak kadardır. 4 kat gibi bir TAHMİN, sığacak bir geri
+        // yüklemeyi gereksiz reddederdi; gerçek açılmış boyut bilinmez, taşma yazma anında yakalanır
+        // (disk dolu -> backup.restore_insufficient_disk, bkz. IsDiskFull).
+        var need = sourceBytes + 16L * 1024 * 1024;
         try
         {
-            var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()))!);
-            if (drive.AvailableFreeSpace < need)
+            var free = FreeSpaceOverrideForTests.Value
+                ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()))!).AvailableFreeSpace;
+            if (free < need)
                 throw new AppException("backup.restore_insufficient_disk", 507, 507,
-                    $"required_bytes={need}; free_bytes={drive.AvailableFreeSpace}");
+                    $"required_bytes={need}; free_bytes={free}");
         }
         catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
         {
@@ -174,8 +184,8 @@ public sealed partial class BackupService
     {
         long need = 0;
         foreach (var record in records)
-            need += record.Size * (record.Encrypted || record.Compressed ? 3 : 1);
-        need += 64L * 1024 * 1024;
+            need += record.Size * (record.Encrypted ? 2 : 1);
+        need += 16L * 1024 * 1024;
         try
         {
             var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()))!);

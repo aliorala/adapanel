@@ -92,7 +92,7 @@ internal static class BackupDeepVerifier
                     return new Result(Verdict.Unverifiable, "content_hash=missing; encrypted=true; password=unavailable");
 
                 var decrypted = SecureTempFile.BuildPath("adabk-verify", ".tmp");
-                BackupService.EnsureTempSpace(new FileInfo(current).Length, compressed: false);
+                if (NoTempSpace(current, compressed: false, out var yerYok)) return yerYok;
                 temporary.Add(decrypted);
                 try
                 {
@@ -117,7 +117,7 @@ internal static class BackupDeepVerifier
             if (BackupDumpCompression.IsCompressedFile(current))
             {
                 var decompressed = SecureTempFile.BuildPath("adabk-verify", ".tmp");
-                BackupService.EnsureTempSpace(new FileInfo(current).Length, compressed: true);
+                if (NoTempSpace(current, compressed: true, out var yerYok2)) return yerYok2;
                 temporary.Add(decompressed);
                 try
                 {
@@ -155,6 +155,25 @@ internal static class BackupDeepVerifier
             {
                 try { if (File.Exists(file)) File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
+        }
+    }
+
+    /// <summary>
+    /// Geçici alan yetmiyorsa o kayıt DOĞRULANAMADI sayılır (sağlam da bozuk da denmez); doğrulama döngüsü sürer.
+    /// İptal ve diğer hatalar dışarı çıkar.
+    /// </summary>
+    private static bool NoTempSpace(string path, bool compressed, out Result result)
+    {
+        try
+        {
+            BackupService.EnsureTempSpace(new FileInfo(path).Length, compressed);
+            result = default;
+            return false;
+        }
+        catch (AppException exception) when (exception.MessageKey == "backup.restore_insufficient_disk")
+        {
+            result = new Result(Verdict.Unverifiable, $"content_hash=missing; temp_space=insufficient; {exception.Details}");
+            return true;
         }
     }
 

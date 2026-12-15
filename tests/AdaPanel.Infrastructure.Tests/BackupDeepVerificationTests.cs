@@ -166,6 +166,42 @@ public sealed class BackupDeepVerificationTests
     }
 
     [Fact]
+    public async Task Insufficient_temp_space_makes_only_that_record_unverifiable_and_the_run_continues()
+    {
+        using var alan = new BulutAlani();
+        // Sıkıştırılmış döküm (parola gerekmez): açma öncesi boş alan denetimine GERÇEKTEN girer.
+        var ham = Path.Combine(alan.Kok, "yer-yok.sql");
+        await File.WriteAllTextAsync(ham, string.Join('\n', Enumerable.Repeat("INSERT INTO t VALUES (1);", 200)), alan.Iptal);
+        var sikisik = Path.Combine(alan.Kok, "yer-yok.sql.zst");
+        await BackupDumpCompression.CompressFileAsync(ham, sikisik, alan.Iptal);
+        File.Delete(ham);
+        var sifreli = Kayit("yer-yok", sikisik, "sql", string.Empty);
+        sifreli.Compressed = true;
+        var duz = await ZipKayit(alan, "yer-var", withHash: true);
+        await alan.KayitlariYazAsync(sifreli, duz);
+        var servis = alan.ServisKur(new SahteBulut());
+
+        BackupService.FreeSpaceOverrideForTests.Value = 1;
+        BackupVerificationResultDto sonuc;
+        try { sonuc = await servis.VerifyBackupsAsync(alan.Iptal); }
+        finally { BackupService.FreeSpaceOverrideForTests.Value = null; }
+
+        Assert.Equal(1, sonuc.Unverifiable);
+        Assert.Equal(0, sonuc.Unsound);
+        Assert.Contains(sonuc.Issues, issue => issue.BackupId == "yer-yok" && issue.MessageKey == "backup.verify.unverifiable");
+    }
+
+    [Fact]
+    public async Task Cancellation_still_escapes_the_verification_loop()
+    {
+        using var alan = new BulutAlani();
+        await alan.KayitlariYazAsync(await ZipKayit(alan, "iptal-yer", withHash: true));
+        using var kaynak = new CancellationTokenSource();
+        await kaynak.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => alan.ServisKur(new SahteBulut()).VerifyBackupsAsync(kaynak.Token));
+    }
+
+    [Fact]
     public async Task Decrypted_verification_copy_is_not_readable_by_iis_users_and_is_removed()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -1161,6 +1161,15 @@ public sealed partial class BackupService(
 
             return new BackupContent(currentPath, temporaryPaths);
         }
+        catch (IOException exception) when (IsDiskFull(exception))
+        {
+            foreach (var temporaryPath in temporaryPaths)
+            {
+                TryDeleteFile(temporaryPath);
+            }
+
+            throw new AppException("backup.restore_insufficient_disk", 507, 507, "disk_full_while_unpacking");
+        }
         catch
         {
             // Yarım kalan geçici kopyalar %TEMP%'te ÇÖZÜLMÜŞ müşteri verisi olarak kalmaz.
