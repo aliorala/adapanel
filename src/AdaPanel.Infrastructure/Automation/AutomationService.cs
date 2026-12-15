@@ -54,6 +54,12 @@ public sealed class AutomationService(
     private const string AlertCooldownPath = "config/automation-alerts.json";
     private const string SslStatePath = "config/ssl.json";
     private static readonly TimeSpan AlertCooldown = TimeSpan.FromHours(24);
+
+    // Başarısız ZAMANLANMIŞ yedek "çalıştı" sayılmaz (denetim 1/6): bir dönemde en çok bu kadar deneme,
+    // sonra vazgeçilir ve dönem tüketilir. Aralıklar: 1. hatadan sonra 15 dk, sonrakilerden sonra 60 dk.
+    internal const int MaxBackupAttemptsPerPeriod = 3;
+    internal static TimeSpan BackupRetryDelay(int failedAttempts) =>
+        failedAttempts <= 1 ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(60);
     private static readonly TimeSpan WatchdogInterval = TimeSpan.FromMinutes(5);
     // NOT: burada `DefaultEngines = ["mysql"]` diye sabit bir liste vardı ve KALDIRILDI.
     // Motorlar artık kurulu olanlardan türetiliyor (bkz. ResolveInstalledEnginesAsync).
@@ -123,6 +129,12 @@ public sealed class AutomationService(
 
             state.UpdateCheckEnabled = request.UpdateCheckEnabled;
             state.AutoApplyComponentUpdates = request.AutoApplyComponentUpdates;
+
+            // Program/hedef/kapsam değişti olabilir: eski dönemin sayacı ve "tamamlananlar" listesi yeni ayara taşınmaz.
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupRetryDone = [];
 
             state.AlertsEnabled = request.AlertsEnabled;
             state.DiskUsageThresholdPercent = Math.Clamp(request.DiskUsageThresholdPercent, 50, 99);
@@ -236,7 +248,18 @@ public sealed class AutomationService(
     {
         // Süresi dolmuş brute-force engellerini temizle. Paylaşılan kilit reentrant
         // olmadığından bu çağrı exclusive bloğun dışında kalmalı.
-        await bruteForceProtection.CleanupExpiredBansAsync(cancellationToken);
+        //
+        // HATA KORUMALI: nöbetçinin İLK adımıydı ve korumasızdı; burada fırlayan tek bir hata (kilitli
+        // veritabanı vb.) turun GERİSİNİ (hata bildirimi, izleme örneği, bütün uyarılar, DNS nöbetçisi)
+        // hiç çalıştırmıyordu ve her dakika aynı şekilde tekrarlanıyordu.
+        try
+        {
+            await bruteForceProtection.CleanupExpiredBansAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Suresi dolan brute-force engelleri temizlenemedi; nobetci turu devam ediyor.");
+        }
 
         // Bekleyen hata bildirimlerini gönder ve eskileri temizle. Exclusive bloğun DIŞINDA:
         // ağ çağrısı içeriyor ve paylaşılan kilit reentrant değil — kilidi ağ beklerken tutmak
@@ -337,6 +360,7 @@ public sealed class AutomationService(
             // dilimi her turda yeniden okunur — yönetici sunucunun dilimini değiştirdiğinde
             // "03:00" yeni dilimde de 03:00 olsun diye (bkz. BackupSchedule notları).
             if (state.AutoBackupEnabled &&
+                (state.BackupRetryNextUtc is null || now >= state.BackupRetryNextUtc) &&
                 BackupSchedule.ZamaniGeldi(BuildSchedulePlan(state), state.LastBackupRunUtc, now, ServerTimeZone()))
             {
                 IAsyncDisposable? job = null;
@@ -353,7 +377,7 @@ public sealed class AutomationService(
                 {
                     await using (job)
                     {
-                        await RunBackupAsync(state, cancellationToken);
+                        await RunBackupAsync(state, cancellationToken, scheduled: true);
                         changed = true;
                     }
                 }
@@ -403,8 +427,28 @@ public sealed class AutomationService(
     }
 
     private async Task RunBackupAsync(AutomationStateRecord state, CancellationToken cancellationToken,
-        BackupExecutionApproval? approval = null)
+        BackupExecutionApproval? approval = null, bool scheduled = false)
     {
+        // DÖNEM: zamanlanmış turun hangi plan anına ait olduğu. Dönem değişirse (ikinci saat geldi, ertesi gün)
+        // sayaç ve "tamamlananlar" SIFIRLANIR: yeni dönemin ilk hatası da bildirimli ve tam denemeli olsun.
+        DateTime? slot = null;
+        if (scheduled)
+        {
+            var schedulePlan = BuildSchedulePlan(state);
+            slot = schedulePlan.Takvimli
+                ? BackupSchedule.OncekiZaman(schedulePlan, DateTime.UtcNow, ServerTimeZone())
+                : state.LastBackupRunUtc ?? DateTime.UnixEpoch;
+            if (state.BackupRetrySlotUtc != slot)
+            {
+                state.BackupFailedAttempts = 0;
+                state.BackupRetryNextUtc = null;
+                state.BackupRetryDone = [];
+                state.BackupRetrySlotUtc = null;
+            }
+        }
+
+        // Aynı dönemin önceki denemesinde BAŞARILI olan kaynaklar tekrar yedeklenmez (kısmen başarılı tur).
+        var done = new HashSet<string>(scheduled ? state.BackupRetryDone ?? [] : [], StringComparer.Ordinal);
         var summary = new StringBuilder();
         var hasError = false;
         var siteCount = 0;
@@ -415,6 +459,8 @@ public sealed class AutomationService(
         var siteIcindeYedeklenen = new HashSet<string>(StringComparer.Ordinal);
         var bagimsizDenenen = new HashSet<string>(StringComparer.Ordinal);
         var prePruned = new BackupPruneResultDto();
+        foreach (var item in done.Where(item => item.StartsWith("dbinsite:", StringComparison.Ordinal)))
+            siteIcindeYedeklenen.Add(item["dbinsite:".Length..]);
 
         async Task<BackupPruneResultDto> PrunePhaseAsync()
         {
@@ -448,6 +494,35 @@ public sealed class AutomationService(
                 logger.LogWarning(exception, "Yedek oncesi budama basarisiz; yedek uretimi devam edecek.");
             }
 
+            // Önceki denemede arşivi üretilmiş ama FTP'ye yüklenememiş kaynaklar: yalnız YÜKLEME yinelenir (mevcut yol).
+            foreach (var entry in done.Where(item => item.StartsWith("upload:", StringComparison.Ordinal)).ToArray())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var separator = entry.IndexOf('=');
+                if (separator < 0) continue;
+                var marker = entry[(separator + 1)..];
+                try
+                {
+                    var uploaded = await backupService.RetryRemoteUploadAsync(entry["upload:".Length..separator], state.BackupRemoteUrl, cancellationToken);
+                    if (uploaded.Status == "created_remote_synced" &&
+                        (uploaded.Warnings ?? []).All(warning => warning.MessageKey is "backup.remote_unencrypted" or "backup.compression_failed"))
+                    {
+                        done.Remove(entry);
+                        done.Remove($"inc:{marker}");
+                        done.Add(marker);
+                    }
+                    else
+                    {
+                        summary.AppendLine($"{marker}: yukleme yeniden denendi, durum={uploaded.Status}.");
+                    }
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
+                {
+                    summary.AppendLine($"{marker}: yukleme yeniden denenemedi: {exception.Message}");
+                    logger.LogWarning(exception, "Yedek yuklemesi yeniden denenemedi: {Marker}", marker);
+                }
+            }
+
             if (state.BackupSites)
             {
                 var sites = await iisSiteService.GetSitesAsync(cancellationToken);
@@ -462,6 +537,12 @@ public sealed class AutomationService(
                 foreach (var site in sites)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (SkipAlreadyArchived(done, $"site:{site.Name}", $"site {site.Name}", summary, ref hasError))
+                    {
+                        if (done.Contains($"site:{site.Name}")) siteCount++;
+                        continue;
+                    }
+
                     try
                     {
                         // TEK ARŞİV, İÇİNDE AYRI AYRI: files/ + config/ + databases/ + mail/.
@@ -493,7 +574,13 @@ public sealed class AutomationService(
 
                         var outcome = EvaluateBackupResult(record, "site", site.Name, dbler);
                         siteIcindeYedeklenen.UnionWith(outcome.IncludedDatabases);
-                        if (outcome.Complete) siteCount++;
+                        RememberProducedArchive(done, $"site:{site.Name}", outcome);
+                        if (outcome.ArchiveProduced || outcome.Complete)
+                            foreach (var included in outcome.IncludedDatabases) done.Add($"dbinsite:{included}");
+                        if (outcome.Complete)
+                        {
+                            siteCount++;
+                        }
                         else
                         {
                             hasError = true;
@@ -561,6 +648,12 @@ public sealed class AutomationService(
                                 continue;
                             }
 
+                            if (SkipAlreadyArchived(done, $"db:{identity}", $"db {engine}/{database.Name}", summary, ref hasError))
+                            {
+                                if (done.Contains($"db:{identity}")) bagimsizYedeklenen.Add(identity);
+                                continue;
+                            }
+
                             try
                             {
                                 var request = new BackupDatabaseRequest
@@ -579,6 +672,7 @@ public sealed class AutomationService(
                                 var outcome = EvaluateBackupResult(record, "database", $"{engine}:{database.Name}",
                                     [new BackupDatabaseRef { Engine = engine, DatabaseName = database.Name }]);
                                 bagimsizYedeklenen.UnionWith(outcome.IncludedDatabases);
+                                RememberProducedArchive(done, $"db:{identity}", outcome);
                                 if (!outcome.Complete)
                                 {
                                     hasError = true;
@@ -602,7 +696,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupMail)
+            if (state.BackupMail && !SkipAlreadyArchived(done, "mail", "mail", summary, ref hasError))
             {
                 try
                 {
@@ -619,6 +713,7 @@ public sealed class AutomationService(
                         : await backupService.BackupMailAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "mail", null, []);
                     hasError |= !outcome.Complete;
+                    RememberProducedArchive(done, "mail", outcome);
                     summary.AppendLine(outcome.Complete ? "mail: yedeklendi" : $"mail: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -629,7 +724,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupPanelConfig)
+            if (state.BackupPanelConfig && !SkipAlreadyArchived(done, "panel", "panel", summary, ref hasError))
             {
                 try
                 {
@@ -646,6 +741,7 @@ public sealed class AutomationService(
                         : await backupService.BackupPanelAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "panel", "panel", []);
                     hasError |= !outcome.Complete;
+                    RememberProducedArchive(done, "panel", outcome);
                     summary.AppendLine(outcome.Complete ? "panel: yedeklendi" : $"panel: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -667,8 +763,9 @@ public sealed class AutomationService(
                 summary.AppendLine(satir);
             }
 
-            state.LastBackupRunUtc = DateTime.UtcNow;
             state.LastBackupStatus = ResolveBackupStatus(hasError, budama);
+            if (scheduled) state.BackupRetryDone = [.. done];
+            ApplyBackupRunResult(state, scheduled, slot, DateTime.UtcNow);
             var dbCount = siteIcindeYedeklenen.Union(bagimsizYedeklenen, StringComparer.Ordinal).Count();
             state.LastBackupDetails = BuildDetails(
                 $"{siteCount} site, {dbCount} veritabanı kopyası doğrulandı " +
@@ -681,8 +778,9 @@ public sealed class AutomationService(
         }
         catch (Exception exception) when (approval?.Rejected(exception) != true)
         {
-            state.LastBackupRunUtc = DateTime.UtcNow;
             state.LastBackupStatus = "failed";
+            if (scheduled) state.BackupRetryDone = [.. done];
+            ApplyBackupRunResult(state, scheduled, slot, DateTime.UtcNow);
             var preSummary = SummarizePrune(prePruned);
             state.LastBackupDetails = BuildDetails(exception.Message,
                 summary + $"pre-prune: {preSummary.Sentence}.\n" + string.Join('\n', preSummary.TechnicalLines));
@@ -690,7 +788,56 @@ public sealed class AutomationService(
         }
     }
 
-    private sealed record BackupOutcome(bool Complete, HashSet<string> IncludedDatabases, string Detail);
+    /// <summary>
+    /// Tur sonucunu işler. BAŞARISIZ tur dönemi TÜKETMEZ (<c>LastBackupRunUtc</c> ilerlemez): eskiden hata da
+    /// "çalıştı" sayılıp ertesi plana kadar yeniden denenmiyordu. Zamanlanmış turda sınırlı yeniden deneme
+    /// (en çok <see cref="MaxBackupAttemptsPerPeriod"/>, 15/60 dk); vazgeçilince dönem tüketilir. Elle turda
+    /// yalnız kısa bir bekleme penceresi açılır (hemen ardından işçi aynı hatayı tekrarlamasın).
+    /// Bildirim, mevcut "backup-health" uyarısıyla gider; anahtarı dönemi taşıdığı için yeni dönemin ilk
+    /// hatası 24 saatlik bekleme süresine takılmaz.
+    /// </summary>
+    private static void ApplyBackupRunResult(AutomationStateRecord state, bool scheduled, DateTime? slot, DateTime now)
+    {
+        state.LastBackupAttemptUtc = now;
+        var failed = state.LastBackupStatus is "failed" or "completed_with_errors";
+        if (!failed)
+        {
+            state.LastBackupRunUtc = now;
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupFailurePeriodUtc = null;
+            state.BackupRetryDone = [];
+            return;
+        }
+
+        if (!scheduled)
+        {
+            state.BackupRetryNextUtc = now + BackupRetryDelay(1);
+            return;
+        }
+
+        state.BackupRetrySlotUtc = slot;
+        state.BackupFailurePeriodUtc = slot;
+        state.BackupFailedAttempts++;
+        if (state.BackupFailedAttempts >= MaxBackupAttemptsPerPeriod)
+        {
+            // Vazgeç: dönem tüketilir (sonsuz döngü yok); uyarı anahtarı (FailurePeriod) kalır.
+            state.LastBackupRunUtc = now;
+            state.BackupFailedAttempts = 0;
+            state.BackupRetryNextUtc = null;
+            state.BackupRetrySlotUtc = null;
+            state.BackupRetryDone = [];
+            return;
+        }
+
+        state.BackupRetryNextUtc = now + BackupRetryDelay(state.BackupFailedAttempts);
+    }
+
+    // ArchiveProduced: bu çalışmada kaynağın arşivi GERÇEKTEN üretildi (yerel ya da uzak kopya var) — eksik/yüklenememiş
+    // olsa bile. UploadRetryId: arşiv yerelde duruyor, yalnız FTP yüklemesi başarısız (yalnız yükleme yinelenebilir).
+    private sealed record BackupOutcome(bool Complete, HashSet<string> IncludedDatabases, string Detail,
+        bool ArchiveProduced = false, string? UploadRetryId = null);
 
     internal static BackupPruneResultDto CombinePrunePhases(BackupPruneResultDto before, BackupPruneResultDto after) => new()
     {
@@ -760,7 +907,31 @@ public sealed class AutomationService(
             detail += $"; databases_unconfirmed={string.Join(",", missing)}";
         foreach (var warning in warnings)
             detail += $"; {warning.MessageKey} ({warning.Target}) {warning.Detail}";
-        return new(complete, included, detail);
+        var archiveProduced = correctContext && knownStatus && !string.IsNullOrWhiteSpace(record.Id) &&
+            record.Size > 0 && !record.AllCopiesMissing && (localCopy || remoteCopy);
+        var uploadRetryId = archiveProduced && localCopy && record.Status == "created_remote_failed" &&
+            string.Equals(record.TargetType, "ftp", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(record.RemoteUri)
+            ? record.Id : null;
+        return new(complete, included, detail, archiveProduced, uploadRetryId);
+    }
+
+    /// <summary>Eksik ama arşivi üretilmiş kaynağın "yeniden arşivleme" işaretleri (denetim 2/1).</summary>
+    private static void RememberProducedArchive(HashSet<string> done, string marker, BackupOutcome outcome)
+    {
+        if (outcome.Complete) { done.Add(marker); return; }
+        if (!outcome.ArchiveProduced) return;
+        done.Add($"inc:{marker}");
+        if (outcome.UploadRetryId is { } id) done.Add($"upload:{id}={marker}");
+    }
+
+    /// <summary>İşaretli kaynak bu dönemde zaten arşivlendi (tam ya da eksik): yeniden arşivlenmez; eksikse hata sürer.</summary>
+    private static bool SkipAlreadyArchived(HashSet<string> done, string marker, string label, StringBuilder summary, ref bool hasError)
+    {
+        if (done.Contains(marker)) return true;
+        if (!done.Contains($"inc:{marker}")) return false;
+        hasError = true;
+        summary.AppendLine($"{label}: arsiv bu donemde uretildi ama eksik/yuklenemedi; yeniden arsivlenmedi (diski doldurmamak icin).");
+        return true;
     }
 
     private static bool DatabaseSourceMatches(string? actual, string expected)
@@ -986,12 +1157,18 @@ public sealed class AutomationService(
                 ? $" DIKKAT: bu yedek saklama suresinden ({state.BackupRetentionDays} gun) de eski."
                 : string.Empty;
 
-            var runText = state.LastBackupRunUtc is null
+            var lastAttempt = state.LastBackupAttemptUtc ?? state.LastBackupRunUtc;
+            var runText = lastAttempt is null
                 ? "Otomatik yedekleme HIC calismadi."
-                : $"Son calisma: {state.LastBackupStatus} ({state.LastBackupRunUtc.Value:yyyy-MM-dd HH:mm} UTC).";
+                : $"Son calisma: {state.LastBackupStatus} ({lastAttempt.Value:yyyy-MM-dd HH:mm} UTC).";
 
+            // Anahtar DÖNEMİ taşır: yeni dönemin ilk hatası, önceki dönemin 24 saatlik bekleme süresine takılıp
+            // bildirimsiz geçmesin; aynı dönemin yeniden denemeleri ise tek bildirimde kalır (yağmur yok).
+            var alertKey = runFailed && state.BackupFailurePeriodUtc is { } failurePeriod
+                ? $"backup-health:{failurePeriod:yyyyMMddHHmm}"
+                : "backup-health";
             alerts.Add((
-                "backup-health",
+                alertKey,
                 "AdaPanel uyari: otomatik yedekleme saglikli degil",
                 $"{runText}\r\n{state.LastBackupDetails}\r\n\r\n{lastSuccessText}{retentionNote}\r\n\r\n" +
                 "Pozitif saklama suresini dolduran yedekler yeni kopya olmasa da silinir; " +
@@ -1016,7 +1193,7 @@ public sealed class AutomationService(
 
     private static bool IsHealthyBackupCopy(BackupRecordDto record) =>
         !string.IsNullOrWhiteSpace(record.Id) && record.Size > 0 &&
-        (record.Status is "created" or "created_remote_synced") &&
+        (BackupReplacementPolicy.ArchiveStatus(record) is "created" or "created_remote_synced") &&
         record.IntegrityState == BackupIntegrity.Sound && BackupReplacementPolicy.HasCompleteContent(record) &&
         !record.AllCopiesMissing && !record.RemoteMissing && !record.OffsiteCopyLost &&
         ((!string.IsNullOrWhiteSpace(record.Path) && !record.LocalMissing) ||
@@ -1054,6 +1231,12 @@ public sealed class AutomationService(
             if (expectedBackupContext is not null && BackupContext(current) != expectedBackupContext)
                 throw new AppException("backup.schedule_changed", 409, 409);
             current.LastBackupRunUtc = state.LastBackupRunUtc;
+            current.LastBackupAttemptUtc = state.LastBackupAttemptUtc;
+            current.BackupFailedAttempts = state.BackupFailedAttempts;
+            current.BackupRetryNextUtc = state.BackupRetryNextUtc;
+            current.BackupRetrySlotUtc = state.BackupRetrySlotUtc;
+            current.BackupFailurePeriodUtc = state.BackupFailurePeriodUtc;
+            current.BackupRetryDone = state.BackupRetryDone;
             current.LastBackupStatus = state.LastBackupStatus;
             current.LastBackupDetails = state.LastBackupDetails;
             current.LastSslRunUtc = state.LastSslRunUtc;
@@ -1329,11 +1512,13 @@ public sealed class AutomationService(
                 UpdateCheckEnabled = state.UpdateCheckEnabled,
                 AutoApplyComponentUpdates = state.AutoApplyComponentUpdates
             },
-            LastBackupRunUtc = state.LastBackupRunUtc,
+            LastBackupRunUtc = state.LastBackupAttemptUtc ?? state.LastBackupRunUtc,
             LastBackupStatus = state.LastBackupStatus,
             LastBackupDetails = state.LastBackupDetails,
             NextBackupRunUtc = state.AutoBackupEnabled
-                ? BackupSchedule.SonrakiZaman(plan, state.LastBackupRunUtc, now, zone)
+                ? state.BackupRetryNextUtc is { } retryAt && retryAt > now
+                    ? retryAt
+                    : BackupSchedule.SonrakiZaman(plan, state.LastBackupRunUtc, now, zone)
                 : null,
             LastSslRunUtc = state.LastSslRunUtc,
             LastSslStatus = state.LastSslStatus,
@@ -1424,8 +1609,25 @@ public sealed class AutomationService(
 
         // Disk doluluk
         var threshold = Math.Clamp(state.DiskUsageThresholdPercent, 50, 99);
-        var overview = await systemMonitoringService.GetOverviewAsync(cancellationToken);
-        foreach (var disk in overview.Disks.Where(SystemMetricValidity.Disk))
+        // İZLEME VERİSİ OKUNAMAZSA bütün uyarılar susmaz: yalnız disk/RAM uyarıları üretilemez. Bu "disk
+        // dolu değil" DEMEK DEĞİLDİR (ölçülemedi ≠ sağlam): ayrıca açık bir uyarı üretilir.
+        AdaPanel.Core.Dtos.System.SystemOverviewDto? overview = null;
+        try
+        {
+            overview = await systemMonitoringService.GetOverviewAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Izleme verisi okunamadi; disk/RAM uyarilari bu turda uretilemedi.");
+            alerts.Add((
+                "monitoring-unreadable",
+                "AdaPanel uyari: izleme verisi okunamiyor",
+                "Sunucu izleme verisi okunamadi; disk ve RAM doluluk uyarilari uretilemiyor (diger uyarilar calismaya devam eder). " +
+                "Bu 'disk/RAM sorunsuz' anlamina GELMEZ. Izleme ekranini kontrol edin. Hata: " +
+                SecretRedactor.Redact(exception.Message)));
+        }
+
+        foreach (var disk in (overview?.Disks ?? []).Where(SystemMetricValidity.Disk))
         {
             if (disk.UsagePercent >= threshold)
             {
@@ -1439,7 +1641,7 @@ public sealed class AutomationService(
 
         // RAM (bellek) doluluk
         var memoryThreshold = Math.Clamp(state.MemoryUsageThresholdPercent, 50, 99);
-        if (SystemMetricValidity.Memory(overview) && overview.MemoryUsagePercent >= memoryThreshold)
+        if (overview is not null && SystemMetricValidity.Memory(overview) && overview.MemoryUsagePercent >= memoryThreshold)
         {
             alerts.Add((
                 "memory",
@@ -1830,6 +2032,13 @@ public sealed class AutomationService(
         public bool ServiceDownAlertsEnabled { get; set; } = true;
 
         public DateTime? LastBackupRunUtc { get; set; }
+        // Son DENEME (başarısız olsa da); LastBackupRunUtc yalnız dönemi tüketen turu gösterir.
+        public DateTime? LastBackupAttemptUtc { get; set; }
+        public int BackupFailedAttempts { get; set; }
+        public DateTime? BackupRetryNextUtc { get; set; }
+        public DateTime? BackupRetrySlotUtc { get; set; }
+        public DateTime? BackupFailurePeriodUtc { get; set; }
+        public List<string> BackupRetryDone { get; set; } = [];
         public string LastBackupStatus { get; set; } = string.Empty;
         public string LastBackupDetails { get; set; } = string.Empty;
         public DateTime? LastSslRunUtc { get; set; }

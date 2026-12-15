@@ -1,3 +1,4 @@
+using AdaPanel.Core.Dtos.Backup;
 using System.Security.Claims;
 using AdaPanel.Api.Controllers;
 using AdaPanel.Core.Common;
@@ -41,6 +42,52 @@ namespace AdaPanel.Infrastructure.Tests;
 /// </remarks>
 public sealed class UserDeletionHonestyTests
 {
+    // Madde 57: silinen aboneliğin yedek programı (uzak hedef parolası dahil) kalmasın; yedek dosyalarına dokunulmasın.
+    [Fact]
+    public async Task DeletingACustomerRemovesTheSubscriptionBackupSchedule()
+    {
+        var program = new SahteYedekProgrami();
+        using var fixture = Duzenek.Kur(program);
+
+        var sonuc = await fixture.Servis.DeleteUserAsync(fixture.MusteriId, YoneticiId, removeSites: false, ipAddress: null);
+
+        Assert.True(sonuc.UserDeleted);
+        Assert.Equal([fixture.MusteriId], program.Silinenler);
+        Assert.DoesNotContain(sonuc.Leftovers, item => item.Name.StartsWith("subscription-backup-schedule", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WhenTheScheduleCannotBeRemovedTheLeftoverIsReportedNotSwallowed()
+    {
+        var program = new SahteYedekProgrami { Patlat = true };
+        using var fixture = Duzenek.Kur(program);
+
+        var sonuc = await fixture.Servis.DeleteUserAsync(fixture.MusteriId, YoneticiId, removeSites: false, ipAddress: null);
+
+        Assert.True(sonuc.UserDeleted);
+        Assert.Contains(sonuc.Leftovers, item => item.Name.StartsWith("subscription-backup-schedule", StringComparison.Ordinal) && !item.Deliberate);
+    }
+
+    private sealed class SahteYedekProgrami : ISubscriptionBackupScheduleService
+    {
+        public List<Guid> Silinenler { get; } = [];
+        public bool Patlat { get; set; }
+
+        public Task RemoveScheduleAsync(Guid userId, CancellationToken cancellationToken = default)
+        {
+            if (Patlat) throw new IOException("store locked");
+            Silinenler.Add(userId);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyCollection<SubscriptionBackupScheduleDto>> GetSchedulesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<SubscriptionBackupScheduleDto> GetScheduleAsync(Guid userId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<SubscriptionBackupScheduleDto> UpdateScheduleAsync(Guid userId, UpdateSubscriptionBackupScheduleRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<SubscriptionBackupScheduleDto> RunNowAsync(Guid userId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<SubscriptionBackupScheduleDto> RunNowAsync(Guid userId, Func<CancellationToken, Task> beforeMutation, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task RunDueAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task DatabaseOwnershipChangedAfterSnapshotIsNotRemovedWithOldUser()
     {
@@ -567,7 +614,7 @@ public sealed class UserDeletionHonestyTests
         public RecordingAuditService Denetim { get; }
         public Guid MusteriId { get; }
 
-        public static Duzenek Kur()
+        public static Duzenek Kur(ISubscriptionBackupScheduleService? yedekProgrami = null)
         {
             var baglanti = new SqliteConnection("Filename=:memory:");
             baglanti.Open();
@@ -614,7 +661,8 @@ public sealed class UserDeletionHonestyTests
                 new BosZamanlayici(),
                 cascade,
                 new ThrowingApiTokenService(),
-                new SahipsizSunucuSahibiServisi(), null!);
+                new SahipsizSunucuSahibiServisi(), null!,
+                subscriptionBackupSchedules: yedekProgrami);
 
             return new Duzenek(baglanti, dbContext, servis, kapsam, cascade, dbSahiplik, denetim, musteri.Id);
         }

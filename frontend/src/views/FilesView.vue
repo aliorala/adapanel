@@ -674,6 +674,9 @@
       <p v-else class="empty-state">
         {{ backups.length ? t("panel.backup.emptyFiltered") : t("panel.backup.empty") }}
       </p>
+      <p v-if="selectedSiteName && siteDatabasesUnreadable" class="field-hint" role="status">
+        {{ t("panel.backup.databaseLinksUnreadable") }}
+      </p>
     </section>
   </section>
 </template>
@@ -682,6 +685,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { backupDatabase, backupSite, getBackups, type BackupRecord } from "../api/backup";
+import { getSiteDatabases, type SiteDatabaseRef } from "../api/sites";
+import { backupBelongsToSite } from "../utils/siteBackupList";
 import { getSessionEpoch } from "../api/client";
 import {
   compressPath,
@@ -908,8 +913,32 @@ const backupsLoaded = ref(false);
  */
 const gorunenYedekler = computed(() =>
   selectedSiteName.value
-    ? backups.value.filter((record) => record.type === "site" && record.source === selectedSiteName.value)
+    ? backups.value.filter((record) => backupBelongsToSite(record, selectedSiteName.value, siteDatabases.value))
     : backups.value);
+
+// Sitenin bağlı veritabanları: veritabanı yedeklerinin hangi siteye ait olduğunu bu bağ söyler.
+// Okunamazsa liste "veritabanı yok" gibi sessizce eksik kalmaz: `siteDatabasesUnreadable` ile söylenir.
+const siteDatabases = ref<SiteDatabaseRef[]>([]);
+const siteDatabasesUnreadable = ref(false);
+let siteDatabasesRequest = 0;
+async function loadSiteDatabases(siteName: string) {
+  const request = ++siteDatabasesRequest;
+  if (!siteName) {
+    siteDatabases.value = [];
+    siteDatabasesUnreadable.value = false;
+    return;
+  }
+  try {
+    const result = await getSiteDatabases(siteName);
+    if (request !== siteDatabasesRequest) return;
+    siteDatabases.value = result.linked;
+    siteDatabasesUnreadable.value = false;
+  } catch {
+    if (request !== siteDatabasesRequest) return;
+    siteDatabases.value = [];
+    siteDatabasesUnreadable.value = true;
+  }
+}
 
 const backupSiteName = ref("");
 const backupEngine = ref("mariadb");
@@ -967,6 +996,8 @@ const selectedSiteName = computed({
   set: (value: string) => sitesStore.selectSite(value)
 });
 const siteRootPath = computed(() => selectedSiteName.value ? `sites/${selectedSiteName.value}` : "");
+watch(selectedSiteName, (siteName) => { void loadSiteDatabases(siteName); }, { immediate: true });
+onBeforeUnmount(() => { siteDatabasesRequest++; });
 const canGoUp = computed(() =>
   Boolean(workspace.value?.parentPath) &&
   Boolean(siteRootPath.value) &&

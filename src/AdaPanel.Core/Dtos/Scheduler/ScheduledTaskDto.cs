@@ -33,6 +33,12 @@ public sealed class ScheduledTaskDto
     /// </summary>
     public bool CapturesOutput { get; set; }
 
+    /// <summary>
+    /// Görev hâlâ eski <c>curl.exe --retry</c> kalıbıyla duruyor: hata alınca adres 3 kez çağrılabilir (yan etkili
+    /// adreslerde istenmez). Düzenleyip kaydetmek görevi yeniden denemeyen yeni biçime çevirir.
+    /// </summary>
+    public bool LegacyCurlRetry { get; set; }
+
     // Aşağıdakiler DÜZENLEME içindir.
     //
     // Bu alanlar okunmadan bir görevi düzenlemek, dokunulmayan her ayarı SESSİZCE varsayılana

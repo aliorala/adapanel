@@ -21,6 +21,8 @@ export type ScheduledTask = {
   lastTaskResult: number | null;
   // Çıktı yakalama eklenmeden önce kaydedilmiş görevlerde false olur.
   capturesOutput: boolean;
+  // Eski curl --retry kalıbı: hata alınca adres 3 kez çağrılabilir; düzenleyip kaydetmek yeni biçime çevirir.
+  legacyCurlRetry?: boolean;
   // Aşağıdakiler DÜZENLEME içindir: tabloda görünmezler ama okunmazlarsa düzenleme sırasında
   // sessizce varsayılana döner ve kullanıcı farkında olmadan görevi baştan tanımlamış olur.
   interval: number;

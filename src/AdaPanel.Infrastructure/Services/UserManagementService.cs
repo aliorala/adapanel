@@ -34,7 +34,8 @@ public sealed class UserManagementService(
     IResellerQuotaService resellerQuotas,
     ILicenseService? licenseService = null,
     SubscriptionResourceSuspender? resourceSuspender = null,
-    IServicePlanService? servicePlans = null) : IUserManagementService
+    IServicePlanService? servicePlans = null,
+    ISubscriptionBackupScheduleService? subscriptionBackupSchedules = null) : IUserManagementService
 {
     /// <summary>
     /// Kullanıcı satırı + denetim kaydı TEK İŞLEMDE (G4 bakiyesi).
@@ -1110,6 +1111,29 @@ public sealed class UserManagementService(
                 Name = user.UserName,
                 Reason = $"kullanici silindi ama kapsam kaydi kaldirilamadi (yetim kayit) - {exception.Message}"
             });
+        }
+
+        // ABONELİĞİN YEDEK PROGRAMI (uzak hedef parolası dahil) kullanıcıyla birlikte kalkar. Eskiden hiçbir
+        // yer silmiyordu: program ve KORUNMUŞ UZAK PAROLA config/subscription-backups.json'da sahipsiz
+        // duruyor (arayüzde görünmüyor, işçi kapsamı bulamayıp hata yazıyordu). VAR OLAN YEDEK DOSYALARINA
+        // DOKUNULMAZ: onlar kayıt altında kalır, silmek ayrı ve bilinçli bir karardır.
+        // Kullanıcı satırı commit edildikten SONRA: commit düşseydi kullanıcı kalır, programı da kalırdı.
+        if (user.Role == UserRole.Customer && subscriptionBackupSchedules is not null)
+        {
+            try
+            {
+                await subscriptionBackupSchedules.RemoveScheduleAsync(userId, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogError(exception, "Kullanici silindi ama abonelik yedek programi kaldirilamadi: {UserId}", userId);
+                rapor.Leftovers.Add(new UserDeletionLeftoverDto
+                {
+                    Kind = SiteLeftoverKinds.Other,
+                    Name = $"subscription-backup-schedule:{user.UserName}",
+                    Reason = $"kullanici silindi ama abonelik yedek programi (uzak hedef parolasi dahil) kaldirilamadi - {exception.Message}"
+                });
+            }
         }
 
         rapor.UserDeleted = true;

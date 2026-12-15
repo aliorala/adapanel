@@ -235,6 +235,9 @@ $tasks | ConvertTo-Json -Depth 5";
                 task.CapturesOutput = true;
             }
 
+            // Eski curl --retry kalıbı (cmd.exe /c ile sarılı olsa da yukarıda çözüldü): ekranda uyarılır.
+            task.LegacyCurlRetry = IsLegacyCurlRetry(task.Command, task.Arguments);
+
             // Görev tipini kayıtlı eylemden türet (URL panel yürütülebiliri --cron-url ile ya da
             // ESKİ görevlerde curl.exe ile; PHP php.exe ile çalışır). İki biçimin de tanınması
             // ZORUNLU: yalnız yenisi tanınsaydı güncelleme öncesi kurulmuş görevler listede
@@ -334,30 +337,25 @@ $tasks | ConvertTo-Json -Depth 5";
         return silinen;
     }
 
-    public async Task<int> RepairTaskSettingsAsync(CancellationToken cancellationToken = default)
-    {
-        // Yalnizca GERCEKTEN yanlis olanlara dokunulur ve KAC TANESI duzeltildigi geri dondurulur.
-        // "Hepsini yeniden yaz, tamam de" demek, panelin bu oturumda defalarca ayikladigimiz
-        // aliskanligi olurdu: kendi niyetini olcum yerine koymak.
-        //
-        // Set-ScheduledTask kullanilir, Register degil: tetikleyici, eylem ve principal oldugu gibi
-        // kalir -- yalnizca ayarlar degisir. Kullanicinin gorev tanimina dokunulmaz.
-        var script = $@"$duzeltilen = 0
+    /// <summary>
+    /// Açılış onarımının PowerShell betiği. SÜRE SINIRINA (<c>ExecutionTimeLimit</c>) HİÇ DOKUNMAZ.
+    /// </summary>
+    /// <remarks>
+    /// Eskiden <c>PT4H</c> görülen her görevin sınırı <c>PT0S</c> (SINIRSIZ) yapılıyordu: 0.2.66-0.2.74'ün
+    /// dayattığı 4 saati geri almak içindi. Ama süre sınırı artık kullanıcının seçimidir ve "4 saat" meşru
+    /// bir seçimdir; onarım hem o seçimi her panel açılışında ezip takılan bir görevi SONSUZA kadar
+    /// çalışır hâle getiriyor hem de kullanıcının ayarını sessizce değiştiriyordu. Onarım yalnız panelin
+    /// kendi klasöründeki (<see cref="TaskPath"/>) görevlerde pil ve kaçan-tur ayarlarını düzeltir;
+    /// mevcut sınır olduğu gibi kalır. Eski dayatmadan kalan 4 saatlik görevi sınırsız yapmak isteyen
+    /// görevi düzenleyip süreyi 0 yapar.
+    /// </remarks>
+    internal static string BuildRepairSettingsScript() => $@"$duzeltilen = 0
 foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction SilentlyContinue)) {{
   $s = $gorev.Settings
-  # Sure siniri artik KULLANICININ karari; onarim pasi genelde ona DOKUNMAZ.
-  #
-  # TEK ISTISNA, PANELIN KENDI DAYATTIGI 4 SAAT: 0.2.66-0.2.74 arasinda her gorev sorulmadan
-  # PT4H ile kaydedildi ve kullanicinin secme sansi hic olmadi. Yani bir gorevde PT4H gormek,
-  # kullanicinin tercihi degil BIZIM birakigimiz izdir; onu geri almak kullanicinin ayarini
-  # ezmek olmaz, tersine kendi hatamizi temizlemektir. Kullanicinin bilerek sectigi baska her
-  # deger (PT1H, P1D, PT0S...) oldugu gibi kalir.
-  $adaSureDuzeltilecek = ($s.ExecutionTimeLimit -eq 'PT4H')
-  if ($s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries -or -not $s.StartWhenAvailable -or $adaSureDuzeltilecek) {{
+  if ($s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries -or -not $s.StartWhenAvailable) {{
     $s.DisallowStartIfOnBatteries = $false
     $s.StopIfGoingOnBatteries = $false
     $s.StartWhenAvailable = $true
-    if ($adaSureDuzeltilecek) {{ $s.ExecutionTimeLimit = 'PT0S' }}
     try {{
       Set-ScheduledTask -TaskPath $gorev.TaskPath -TaskName $gorev.TaskName -Settings $s -ErrorAction Stop | Out-Null
       $duzeltilen++
@@ -367,6 +365,153 @@ foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction Silent
   }}
 }}
 [Console]::Out.WriteLine('ADAPANEL-DUZELTILEN=' + $duzeltilen)";
+
+    // ESKİ URL GÖREVLERİ (denetim 7): panelin ESKİ sürümleri URL görevini `curl.exe ... --retry 2` olarak kurdu.
+    // curl --retry 5xx/zaman aşımında YAN ETKİLİ bir adresi (ödeme, e-posta tetikleyen cron) yeniden çağırır; yeni
+    // taşıyıcı (UrlTaskRunner) çağırmaz. Yalnız panelin KENDİ ürettiği iki kalıptan BİREBİR biri olan görevler
+    // yeni biçime çevrilir; kullanıcının elle yazdığı ya da değiştirdiği curl komutuna DOKUNULMAZ.
+    private static readonly Regex LegacyCurlArguments = new(
+        @"^-fsSL (?:--proto ""=http,https"" --proto-redir ""=http,https"" --max-redirs 5 )?--max-time 300 --retry 2 ""(?<url>[^""\r\n]+)""$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Görevin eylemi panelin eski curl kalıbının BİREBİR aynısıysa yeni (denetlenen taşıyıcı) eylemini döner;
+    /// değilse ya da adres geçersizse <c>null</c> (dokunulmaz).
+    /// </summary>
+    internal static (string Execute, string Arguments)? TryConvertLegacyCurlAction(
+        string? execute, string? arguments, string? panelExecutable = null)
+    {
+        if (!string.Equals(execute?.Trim(), "curl.exe", StringComparison.OrdinalIgnoreCase)) return null;
+        var match = LegacyCurlArguments.Match(arguments ?? string.Empty);
+        if (!match.Success) return null;
+        try
+        {
+            return UrlTaskRunner.BuildAction(match.Groups["url"].Value, panelExecutable);
+        }
+        catch (AppException)
+        {
+            return null; // geçersiz adres: görev olduğu gibi kalır
+        }
+    }
+
+    /// <summary>
+    /// <see cref="TryConvertLegacyCurlAction"/> + YENİ TAŞIYICININ KENDİ adres denetimi (ikinci kural yazılmadı:
+    /// <see cref="OutboundAddressGuard.InspectAsync"/>, taşıyıcının bağlantı anında kullandığıyla aynı gövde).
+    /// Yeni taşıyıcının reddedeceği (iç ağ/geri döngü/meta veri) ya da adı ÇÖZÜLEMEYEN görev ÇEVRİLMEZ: eskiden
+    /// çalışan yerel cron çıkış koduyla (93) durmasın.
+    /// </summary>
+    internal static async Task<(string Execute, string Arguments)?> TryConvertLegacyCurlActionAsync(
+        string? execute, string? arguments, OutboundTargetPolicy policy,
+        OutboundAddressGuard.OutboundHostResolver resolver, string? panelExecutable, CancellationToken cancellationToken)
+    {
+        if (TryConvertLegacyCurlAction(execute, arguments, panelExecutable) is not { } action) return null;
+        var url = LegacyCurlArguments.Match(arguments ?? string.Empty).Groups["url"].Value;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var inspection = await OutboundAddressGuard.InspectAsync(uri.DnsSafeHost, resolver, policy, cancellationToken);
+        if (inspection.BlockedTarget is not null || inspection.Addresses.Length == 0) return null;
+        return action;
+    }
+
+    /// <summary>Görev (sarmalanmışsa çözülmüş eylemiyle) hâlâ <c>curl.exe --retry N</c> mi.</summary>
+    internal static bool IsLegacyCurlRetry(string? command, string? arguments) =>
+        (command ?? string.Empty).EndsWith("curl.exe", StringComparison.OrdinalIgnoreCase) &&
+        Regex.IsMatch(arguments ?? string.Empty, @"(^|\s)--retry\s+[1-9]");
+
+    private static string Base64Literal(string value) =>
+        $"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value))}'))";
+
+    internal static string BuildListSingleActionTasksScript() => $@"foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction SilentlyContinue)) {{
+  $a = @($gorev.Actions)
+  if ($a.Count -eq 1) {{
+    $b = {{ param($t) [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$t)) }}
+    [Console]::Out.WriteLine('ADAPANEL-EYLEM=' + (& $b $gorev.TaskName) + '|' + (& $b $a[0].Execute) + '|' + (& $b $a[0].Arguments))
+  }}
+}}";
+
+    /// <summary>Yalnız eylemi değiştirir (tetikleyici, hesap, süre sınırı, etkin/kapalı AYNI kalır) ve eylem hâlâ beklenen eskisiyse.</summary>
+    internal static string BuildReplaceActionScript(string taskName, string oldExecute, string oldArguments, string newExecute, string newArguments) => $@"$ad = {Base64Literal(taskName)}
+$eskiExe = {Base64Literal(oldExecute)}
+$eskiArg = {Base64Literal(oldArguments)}
+$yeniExe = {Base64Literal(newExecute)}
+$yeniArg = {Base64Literal(newArguments)}
+try {{
+  $gorev = Get-ScheduledTask -TaskPath '{TaskPath}' -TaskName $ad -ErrorAction Stop
+  $a = @($gorev.Actions)
+  if ($a.Count -ne 1 -or $a[0].Execute -ne $eskiExe -or $a[0].Arguments -ne $eskiArg) {{
+    [Console]::Out.WriteLine('ADAPANEL-ATLANDI')
+    return
+  }}
+  if ([string]::IsNullOrEmpty($a[0].WorkingDirectory)) {{
+    $yeni = New-ScheduledTaskAction -Execute $yeniExe -Argument $yeniArg
+  }} else {{
+    $yeni = New-ScheduledTaskAction -Execute $yeniExe -Argument $yeniArg -WorkingDirectory $a[0].WorkingDirectory
+  }}
+  Set-ScheduledTask -TaskPath '{TaskPath}' -TaskName $ad -Action $yeni -ErrorAction Stop | Out-Null
+  [Console]::Out.WriteLine('ADAPANEL-CEVRILDI')
+}} catch {{
+  [Console]::Out.WriteLine('ADAPANEL-UYARI: ' + $_.Exception.Message)
+}}";
+
+    private async Task<int> ConvertLegacyCurlTasksAsync(CancellationToken cancellationToken)
+    {
+        var converted = 0;
+        try
+        {
+            var list = await ProcessRunner.RunPowerShellAsync(BuildListSingleActionTasksScript(), cancellationToken);
+            foreach (var line in (list.StandardOutput ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var trimmed = line.Trim();
+                if (!trimmed.StartsWith("ADAPANEL-EYLEM=", StringComparison.Ordinal)) continue;
+                var parts = trimmed["ADAPANEL-EYLEM=".Length..].Split('|');
+                if (parts.Length != 3) continue;
+                string name, execute, arguments;
+                try
+                {
+                    name = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+                    execute = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
+                    arguments = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+
+                if (await TryConvertLegacyCurlActionAsync(execute, arguments,
+                        OutboundTargetPolicy.Connecting(runtimeOptions.Value.AllowInternalOutboundTargets),
+                        outboundResolver ?? OutboundAddressGuard.SystemResolver, null, cancellationToken) is not { } action) continue;
+                var result = await ProcessRunner.RunPowerShellAsync(
+                    BuildReplaceActionScript(name, execute, arguments, action.Execute, action.Arguments), cancellationToken);
+                var output = result.StandardOutput ?? string.Empty;
+                if (output.Contains("ADAPANEL-CEVRILDI", StringComparison.Ordinal))
+                {
+                    converted++;
+                    logger.LogInformation("Eski curl URL gorevi yeni tasiyiciya cevrildi: {TaskName}", name);
+                }
+                else if (output.Contains("ADAPANEL-UYARI", StringComparison.Ordinal))
+                {
+                    logger.LogWarning("Eski curl URL gorevi cevrilemedi, oldugu gibi birakildi: {TaskName}: {Output}", name, output.Trim());
+                }
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Eski curl URL gorevleri taranamadi; gorevler oldugu gibi kaldi.");
+        }
+
+        return converted;
+    }
+
+    public async Task<int> RepairTaskSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        await ConvertLegacyCurlTasksAsync(cancellationToken);
+
+        // Yalnizca GERCEKTEN yanlis olanlara dokunulur ve KAC TANESI duzeltildigi geri dondurulur.
+        // "Hepsini yeniden yaz, tamam de" demek, panelin bu oturumda defalarca ayikladigimiz
+        // aliskanligi olurdu: kendi niyetini olcum yerine koymak.
+        //
+        // Set-ScheduledTask kullanilir, Register degil: tetikleyici, eylem ve principal oldugu gibi
+        // kalir -- yalnizca ayarlar degisir. Kullanicinin gorev tanimina dokunulmaz.
+        var script = BuildRepairSettingsScript();
 
         try
         {

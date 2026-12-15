@@ -70,8 +70,31 @@ public static class SecureTempFile
     /// kopyalarını siler. YALNIZ panelin kendi adlandırdığı dosyalar (önek + 32 onaltılık + uzantı) ve
     /// yalnız <paramref name="olderThan"/>'dan eski olanlar silinir; başkasının dosyasına dokunulmaz.
     /// </summary>
-    public static int SweepStale(string directory, TimeSpan olderThan)
+    public static int SweepStale(string directory, TimeSpan olderThan) =>
+        SweepOlderThan(directory, DateTime.UtcNow - olderThan);
+
+    /// <summary>
+    /// AÇILIŞ TEMİZLİĞİ: bu SÜRECİN başlamasından ÖNCE yazılmış panel artıklarını yaş eşiği beklemeden siler.
+    /// Kanıt: bu süreç o dosyaları oluşturamazdı (henüz yoktu), yani çalışan bir işin dosyası değildir; eski
+    /// süreçten kalmıştır. Bu sürecin açılıştan sonra başlattığı işlerin dosyaları başlangıçtan YENİDİR.
+    /// Eski sürecin hâlâ açık tuttuğu dosya (kilitli) silinemez, atlanır.
+    /// </summary>
+    public static int SweepBeforeProcessStart(string directory)
     {
+        DateTime start;
+        try { start = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(); }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return 0; // başlangıç ölçülemedi: eşiksiz silmeyiz
+        }
+
+        return SweepOlderThan(directory, start);
+    }
+
+    /// <summary>Son yazılma anı <paramref name="cutoffUtc"/>'den ESKİ olan panel artıklarını siler (yalnız panelin adlandırması).</summary>
+    public static int SweepOlderThan(string directory, DateTime cutoffUtc)
+    {
+        var olderThan = DateTime.UtcNow - cutoffUtc;
         var removed = 0;
         if (!Directory.Exists(directory)) return 0;
         foreach (var folder in Directory.EnumerateDirectories(directory, "ada-mail*"))
@@ -79,6 +102,8 @@ public static class SecureTempFile
             try
             {
                 if (!OwnedDirectory.IsMatch(Path.GetFileName(folder))) continue;
+                // Bağlantı (junction/symlink) İZLENMEZ ve silinmez: hedefi panelin dışında olabilir.
+                if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) continue;
                 if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(folder) < olderThan) continue;
                 Directory.Delete(folder, recursive: true);
                 removed++;
@@ -93,6 +118,7 @@ public static class SecureTempFile
             try
             {
                 if (!OwnedName.IsMatch(Path.GetFileName(file))) continue;
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
                 if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < olderThan) continue;
                 File.Delete(file);
                 removed++;
