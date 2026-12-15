@@ -367,6 +367,8 @@ public sealed class ComponentRecoveryTests : IDisposable
         Assert.Equal("software.update_rollback_failed", error.MessageKey);
         Assert.False(outcome.PreviousRunning);
         Assert.Contains("measure-strict", fake.Log);
+        // Dosyalar geri kondu ama servis doğrulanamadı: günlük SİLİNMEZ, sonraki açılış servisi geri getirmeyi sürdürür.
+        Assert.Contains("files-restored", File.ReadAllText(Directory.GetFiles(SwapJournals, "*.json").Single()));
         Assert.Equal("OLD binary", File.ReadAllText(Path.Combine(Install, "bin", "redis-server.exe")));
     }
 
