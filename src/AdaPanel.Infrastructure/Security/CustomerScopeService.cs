@@ -774,7 +774,7 @@ public sealed class CustomerScopeService(
                 // güncellendiğinde müşterinin bitiş tarihi ileri kayar ve süre fiilen işlemezdi.
                 if (plan.ValidityDays > 0 && entry.ExpiresAtUtc is null)
                 {
-                    entry.ExpiresAtUtc = DateTime.UtcNow.Date.AddDays(plan.ValidityDays);
+                    entry.ExpiresAtUtc = SubscriptionExpiry.TodayStoredValue(DateTime.UtcNow).AddDays(plan.ValidityDays);
                 }
             }
 

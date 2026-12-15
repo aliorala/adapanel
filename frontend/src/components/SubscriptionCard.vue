@@ -121,6 +121,7 @@ import { getServicePlans, type ServicePlan } from "../api/servicePlans";
 import { extractApiDetails, extractApiMessage } from "../stores/auth";
 import { useConfirm } from "./ConfirmDialog.vue";
 import { formatBytes as sharedFormatBytes } from "../utils/bytes";
+import { expiryDay, expiryStoredValue } from "../utils/subscriptionExpiry";
 
 const props = withDefaults(
   defineProps<{
@@ -198,8 +199,10 @@ function formatMib(value: number) {
 }
 
 function formatDate(iso: string) {
-  const tarih = new Date(iso);
-  return Number.isNaN(tarih.getTime()) ? iso : tarih.toLocaleDateString(getFormattingLocale());
+  // Gün Türkiye takviminden okunur (sunucudaki kuralla aynı); yerel saat dilimi günü kaydırmaz.
+  const gun = expiryDay(iso);
+  if (!gun) return iso;
+  return new Date(`${gun}T12:00:00Z`).toLocaleDateString(getFormattingLocale(), { timeZone: "UTC" });
 }
 
 function resolveApiMessage(err: unknown) {
@@ -216,7 +219,7 @@ async function load() {
     usage.value = props.userId ? await getSubscription(props.userId) : await getMySubscription();
     selectedPlanId.value = usage.value.planId;
     // <input type="date"> yalnız yyyy-MM-dd kabul eder.
-    expiryInput.value = usage.value.expiresAtUtc ? usage.value.expiresAtUtc.slice(0, 10) : "";
+    expiryInput.value = expiryDay(usage.value.expiresAtUtc);
 
     if (props.manageable && plans.value.length === 0) {
       // HATA YUTULMUYOR. Boş liste "tanımlı plan yok" demektir; istek başarısız olduğunda da
@@ -242,7 +245,7 @@ async function calistir(islem: () => Promise<SubscriptionUsage>) {
   try {
     usage.value = await islem();
     selectedPlanId.value = usage.value.planId;
-    expiryInput.value = usage.value.expiresAtUtc ? usage.value.expiresAtUtc.slice(0, 10) : "";
+    expiryInput.value = expiryDay(usage.value.expiresAtUtc);
   } catch (err) {
     error.value = resolveApiMessage(err);
     // Başarısız işlemde seçim GERİ ALINIR: aksi halde ekran, sunucuda olmayan bir durumu gösterirdi.
@@ -256,7 +259,7 @@ async function calistir(islem: () => Promise<SubscriptionUsage>) {
 
 const savePlan = () => calistir(() => setSubscriptionPlan(props.userId, selectedPlanId.value));
 const saveExpiry = () =>
-  calistir(() => setSubscriptionExpiry(props.userId, expiryInput.value ? new Date(expiryInput.value).toISOString() : null));
+  calistir(() => setSubscriptionExpiry(props.userId, expiryStoredValue(expiryInput.value)));
 /**
  * Askıya alma MÜŞTERİNİN SİTELERİNİ DURDURUR (ziyaretçi siteye ulaşamaz). Onaysız yapılmaz;
  * onay metni sonucun ne olduğunu açıkça söyler. Geri alınabilir olduğu için `requireText` yok.

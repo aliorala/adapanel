@@ -4573,7 +4573,7 @@
   "panel.subscription.plan": "Servis planı",
   "panel.subscription.planHint": "Plan bir kopya değil bağdır: planı düzenlemek ona bağlı bütün müşterileri anında etkiler.",
   "panel.subscription.customLimits": "Plansız (özel limitler)",
-  "panel.subscription.expiryHint": "Boş bırakılırsa abonelik süresizdir.",
+  "panel.subscription.expiryHint": "Abonelik, seçilen günün sonuna (Türkiye saati, 23:59) kadar açık kalır. Boş bırakılırsa süresizdir.",
   "panel.subscription.suspendAction": "Askıya al",
   "panel.subscription.resumeAction": "Askıyı kaldır",
   "subscription.plan_saved": "Servis planı kaydedildi.",

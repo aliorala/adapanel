@@ -4573,7 +4573,7 @@
   "panel.subscription.plan": "Service plan",
   "panel.subscription.planHint": "A plan is a link, not a copy: editing it affects every customer bound to it immediately.",
   "panel.subscription.customLimits": "No plan (custom limits)",
-  "panel.subscription.expiryHint": "Leave empty for no expiry.",
+  "panel.subscription.expiryHint": "The subscription stays active until the end of the selected day (Turkey time, 23:59). Leave empty for no expiry.",
   "panel.subscription.suspendAction": "Suspend",
   "panel.subscription.resumeAction": "Resume",
   "subscription.plan_saved": "The service plan was saved.",

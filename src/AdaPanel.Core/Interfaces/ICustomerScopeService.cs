@@ -27,8 +27,11 @@ public sealed record CustomerScope(
     /// <summary>Abonelik şu an askıda mı (askı, giriş engelinden AYRI bir durumdur).</summary>
     public bool IsSuspended => SuspendedAtUtc is not null;
 
-    /// <summary>Süresi dolmuş mu (süresiz aboneliklerde daima false).</summary>
-    public bool IsExpired => ExpiresAtUtc is { } bitis && bitis <= DateTime.UtcNow;
+    /// <summary>
+    /// Süresi dolmuş mu (süresiz aboneliklerde daima false). Bitiş GÜNÜNÜN sonunda (Türkiye saati)
+    /// dolar — kural tek kaynakta: <see cref="Common.SubscriptionExpiry"/>.
+    /// </summary>
+    public bool IsExpired => Common.SubscriptionExpiry.IsExpired(ExpiresAtUtc, DateTime.UtcNow);
 }
 
 /// <summary>
