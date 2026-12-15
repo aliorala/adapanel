@@ -111,7 +111,8 @@ public static class ContentSideline
     public static void MoveBack(
         string root,
         IEnumerable<SidelinedEntry> entries,
-        Action<SidelinedEntry, Exception>? onFailure = null)
+        Action<SidelinedEntry, Exception>? onFailure = null,
+        Action<SidelinedEntry, Exception>? onInheritanceFailure = null)
     {
         Directory.CreateDirectory(root);
         foreach (var entry in entries)
@@ -143,7 +144,70 @@ public static class ContentSideline
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 onFailure?.Invoke(entry, exception);
+                continue;
             }
+
+            // Yana alma klasörü sertleşmiş olabilir: taşınan girdinin MİRAS ACE'leri o klasörden gelmiştir.
+            // Geri konunca hedef klasörden yeniden kurulur (havuz/IIS izni geri gelir); açık ACE'ler korunur.
+            try
+            {
+                RestoreInheritance(target);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                onInheritanceFailure?.Invoke(entry, exception);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Girdinin (ve altındakilerin) MİRAS ACE'lerini bulunduğu klasörden YENİDEN kurar; AÇIK (explicit) ACE'ler korunur.
+    /// Taşıma, girdinin eski miras ACE'lerini olduğu gibi taşır; yana alma klasörü sertleştirilmişse bunlar yalnız
+    /// SYSTEM/Administrators'tır ve geri konan sitenin havuz kimliği dosyaya erişemez.
+    /// </summary>
+    public static void RestoreInheritance(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        void Reinherit(FileSystemInfo item)
+        {
+            if (item.LinkTarget is not null)
+            {
+                return; // bağlantıların hedefine dokunma
+            }
+
+            if (item is DirectoryInfo directory)
+            {
+                var security = directory.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                // Önce korumalı + miras ACE'leri sil (açıklar kalır), sonra korumayı kaldır: sistem ebeveynden yeniden miras ettirir.
+                security.SetAccessRuleProtection(true, false);
+                security.SetAccessRuleProtection(false, false);
+                directory.SetAccessControl(security);
+            }
+            else if (item is FileInfo file)
+            {
+                var security = file.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                security.SetAccessRuleProtection(true, false);
+                security.SetAccessRuleProtection(false, false);
+                file.SetAccessControl(security);
+            }
+        }
+
+        if (Directory.Exists(path))
+        {
+            var root = new DirectoryInfo(path);
+            Reinherit(root);
+            foreach (var item in root.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+            {
+                Reinherit(item);
+            }
+        }
+        else if (File.Exists(path))
+        {
+            Reinherit(new FileInfo(path));
         }
     }
 
