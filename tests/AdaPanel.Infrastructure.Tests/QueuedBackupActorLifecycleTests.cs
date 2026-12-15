@@ -273,7 +273,8 @@ public sealed partial class QueuedBackupActorLifecycleTests
                 Fake<IResellerQuotaService>((method, _) => method.Name == "GetQuotaAsync"
                     ? Task.FromResult<ResellerQuotaDto?>(null) : throw new NotSupportedException(method.Name)), sites);
             Scopes.SetScopeAsync(Customer, [Site], 0, 0).GetAwaiter().GetResult();
-            Scopes.SetScopeAsync(Other, [Site], 0, 0).GetAwaiter().GetResult();
+            // Site TEK sahiplidir (Customer): iki kardeş abonelikte birden durursa site yedeği sahip doğrulanamadığı için baştan
+            // reddedilir (backup.ownership_unconfirmed) ve kaynak kilidi beklemesine hiç ulaşılmaz. Other yalnız başka bir abonelik kimliğidir.
             Scopes.SetParentSubscriptionAsync(Child, Customer).GetAwaiter().GetResult();
             var preferences = stopAtProducerBoundary
                 ? Fake<IPanelPreferencesService>((method, _) =>

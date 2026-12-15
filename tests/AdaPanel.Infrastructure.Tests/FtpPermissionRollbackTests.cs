@@ -122,6 +122,7 @@ public sealed class FtpPermissionRollbackTests
         Assert.Equal(FileSystemRights.Modify, f.ExplicitCurrentAllow() & FileSystemRights.Modify);
         Assert.Equal(0, f.HomeCleanupCalls);
         Assert.Equal(f.OutsideBefore, f.OutsideAcl());
+        Assert.Equal(1, f.PasswordChanges); // izin ve ana dizin tamamlandıktan sonra, tek kez
     }
 
     private sealed class Fixture : IAsyncDisposable
@@ -142,6 +143,7 @@ public sealed class FtpPermissionRollbackTests
         internal readonly string[] OutsideBefore;
         internal bool FailConfiguration = true, CancelAtConfiguration;
         internal int HomeCleanupCalls;
+        internal int PasswordChanges;
         internal Func<Task>? AtConfiguration;
         internal string ReplacementSentinel => Target == inside ? Target : Path.Combine(Target, "replacement.txt");
 
@@ -256,6 +258,14 @@ public sealed class FtpPermissionRollbackTests
 
         private async Task<CommandResult> NativeCommand(string executable, string arguments, CancellationToken token)
         {
+            // VAR OLAN hesabın yeni parolası izin/ana dizin adımlarından SONRA, tek ve tam bu komutla uygulanır (madde 38/39);
+            // süreç başlatılmaz, ACL komut sayımına girmez. Başka her net.exe komutu hâlâ reddedilir.
+            if (executable == "net.exe")
+            {
+                Assert.Equal($"user \"{UserName}\" \"FixturePassword123!\" /y", arguments);
+                PasswordChanges++;
+                return new CommandResult { ExitCode = 0 };
+            }
             Assert.Equal("icacls.exe", executable); ValidateOwnedRoot();
             Assert.StartsWith("\"", arguments, StringComparison.Ordinal);
             var end = arguments.IndexOf('"', 1); Assert.True(end > 1);
