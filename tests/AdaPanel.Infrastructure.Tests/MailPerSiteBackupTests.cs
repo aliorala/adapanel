@@ -158,10 +158,10 @@ public sealed class MailPerSiteBackupTests
         arsivleyici.GeriYuklemeler.Clear();
         await servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal);
 
+        // Sahiplik denetimi: siteyle ilgisiz (başka müşterinin) alan adı GERİ YAZILMAZ; her çağrı yalnız kendi dosyalarını alır.
         var cagrilar = arsivleyici.GeriYuklemeler.ToDictionary(cagri => cagri.Alan, cagri => cagri.Dosyalar);
-        Assert.Equal([Site, "komsu.com"], cagrilar.Keys.OrderByDescending(ad => ad));
+        Assert.Equal([Site], cagrilar.Keys.ToArray());
         Assert.Equal([$"kutu@{Site}.sqlite"], cagrilar[Site]);
-        Assert.Equal(["kutu@komsu.com.sqlite"], cagrilar["komsu.com"]);
     }
 
     /// <summary>
@@ -348,6 +348,102 @@ public sealed class MailPerSiteBackupTests
         Assert.Empty(kayit.Warnings);
     }
 
+    // ===========================================================================================
+    // E4: posta alan adı sahipliği (iki müşteri)
+    // ===========================================================================================
+
+    private static readonly Guid MusteriA = Guid.Parse("aaaaaaaa-0000-0000-0000-000000000001");
+    private static readonly Guid MusteriB = Guid.Parse("bbbbbbbb-0000-0000-0000-000000000002");
+
+    private static ICustomerScopeService Kapsam(Func<string, Guid?> siteSahibi, Func<Guid, string[]> izinliPosta, bool okunamaz = false)
+    {
+        var proxy = System.Reflection.DispatchProxy.Create<ICustomerScopeService, KapsamProxy>();
+        var p = (KapsamProxy)(object)proxy;
+        p.SiteSahibi = siteSahibi; p.IzinliPosta = izinliPosta; p.Okunamaz = okunamaz;
+        return proxy;
+    }
+
+    public class KapsamProxy : System.Reflection.DispatchProxy
+    {
+        internal Func<string, Guid?> SiteSahibi = _ => null;
+        internal Func<Guid, string[]> IzinliPosta = _ => [];
+        internal bool Okunamaz;
+        protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
+        {
+            if (m!.Name == "GetAllowedMailDomainsAsync" && Okunamaz)
+                return Task.FromException<IReadOnlyCollection<string>>(new InvalidOperationException("kapsam okunamadi"));
+            if (m.Name == "GetSiteOwnerUserIdAsync") return Task.FromResult(SiteSahibi((string)args![0]!));
+            if (m.Name == "GetAllowedMailDomainsAsync") return Task.FromResult<IReadOnlyCollection<string>>(IzinliPosta((Guid)args![0]!));
+            var donus = m.ReturnType;
+            if (donus == typeof(Task)) return Task.CompletedTask;
+            if (donus.IsGenericType && donus.GetGenericTypeDefinition() == typeof(Task<>))
+                return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(donus.GetGenericArguments()[0]).Invoke(null, [null]);
+            return null;
+        }
+    }
+
+    [Fact]
+    public async Task Another_customers_parent_mail_domain_is_never_taken_into_a_site_backup()
+    {
+        using var alan = new PostaAlani();
+        // Müşteri B'nin sitesi "app.musteri-a.com"; "musteri-a.com" posta alan adı müşteri A'nındır.
+        var kapsam = Kapsam(_ => MusteriB, kullanici => kullanici == MusteriA ? ["musteri-a.com"] : ["musteri-b.com"]);
+        var arsivleyici = SahteArsivleyici.Basarili(["kutu@musteri-a.com"]);
+        var servis = alan.ServisKur(arsivleyici, postaDomainleri: ["musteri-a.com"], kapsam: kapsam);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi("app.musteri-a.com"), alan.Iptal);
+
+        Assert.Empty(alan.PostaGirdileri(kayit));
+        Assert.DoesNotContain("mail/musteri-a.com.json", alan.Girdiler(kayit));
+    }
+
+    [Fact]
+    public async Task Parent_mail_domain_is_taken_when_the_same_known_customer_owns_both()
+    {
+        using var alan = new PostaAlani();
+        var kapsam = Kapsam(_ => MusteriA, kullanici => ["musteri-a.com"]);
+        var servis = alan.ServisKur(SahteArsivleyici.Basarili(["kutu@musteri-a.com"]), postaDomainleri: ["musteri-a.com"], kapsam: kapsam);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi("app.musteri-a.com"), alan.Iptal);
+
+        Assert.Contains("mail/musteri-a.com.json", alan.Girdiler(kayit));
+        Assert.Single(alan.PostaGirdileri(kayit));
+    }
+
+    [Fact]
+    public async Task Unreadable_owner_means_the_parent_domain_is_not_taken_and_a_warning_says_so()
+    {
+        using var alan = new PostaAlani();
+        var kapsam = Kapsam(_ => MusteriA, _ => ["musteri-a.com"], okunamaz: true);
+        var servis = alan.ServisKur(SahteArsivleyici.Basarili(["kutu@musteri-a.com"]), postaDomainleri: ["musteri-a.com"], kapsam: kapsam);
+
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi("app.musteri-a.com"), alan.Iptal);
+
+        Assert.Empty(alan.PostaGirdileri(kayit));
+        var uyari = Assert.Single(kayit.Warnings, w => w.MessageKey == "backup.mail_domain_failed");
+        Assert.Equal("musteri-a.com", uyari.Target);
+        Assert.Contains("owner=unverified", uyari.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Restore_skips_foreign_domains_already_inside_an_old_archive_and_says_so()
+    {
+        using var alan = new PostaAlani();
+        var arsivleyici = SahteArsivleyici.Basarili(["kutu@" + Site]);
+        var servis = alan.ServisKur(arsivleyici);
+        var kayit = await servis.BackupSiteAsync(alan.SiteIstegi(), alan.Iptal);
+        alan.ArsiveEkle(kayit, "mail-messages/komsu.com/kutu@komsu.com.sqlite");   // bu hatayla önceden alınmış arşiv
+        arsivleyici.GeriYuklemeler.Clear();
+
+        var sonuc = await servis.RestoreAsync(new RestoreBackupRequest { BackupId = kayit.Id }, alan.Iptal);
+
+        Assert.DoesNotContain(arsivleyici.GeriYuklemeler, cagri => cagri.Alan == "komsu.com");
+        Assert.Contains(arsivleyici.GeriYuklemeler, cagri => cagri.Alan == Site);
+        var uyari = Assert.Single(sonuc.Warnings, w => w.Target == "komsu.com");
+        Assert.Equal("backup.mail_account_failed", uyari.MessageKey);
+        Assert.Contains("mail=not_restored", uyari.Detail, StringComparison.Ordinal);
+    }
+
     private sealed class SahteBildirim : INotificationService
     {
         public List<string> Epostalar { get; } = [];
@@ -389,7 +485,7 @@ public sealed class MailPerSiteBackupTests
         public CancellationToken Iptal => _iptal.Token;
 
         public BackupService ServisKur(IMailAccountArchiver? arsivleyici, string[]? postaDomainleri = null,
-            INotificationService? bildirim = null, bool postaKurulu = true) =>
+            INotificationService? bildirim = null, bool postaKurulu = true, ICustomerScopeService? kapsam = null) =>
             new(new SahteSiteServisi(SiteKoku),
                 null!,
                 new SahtePostaServisi(postaDomainleri ?? [Site], postaKurulu),
@@ -399,7 +495,7 @@ public sealed class MailPerSiteBackupTests
                 new SahteIstemciFabrikasi(),
                 encryptionStore: null,
                 logger: null,
-                customerScopes: null,
+                customerScopes: kapsam,
                 databaseOwnership: null,
                 mailArchiver: arsivleyici,
                 notificationService: bildirim);

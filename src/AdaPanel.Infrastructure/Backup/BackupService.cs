@@ -1539,17 +1539,62 @@ public sealed partial class BackupService(
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         var secilen = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var host in hosts)
+        var adaylar = new SortedSet<string>(StringComparer.Ordinal);   // üst alan adı adayları (sahiplik sorulur)
+        foreach (var ad in workspace.Domains.Select(domain => domain.Name.Trim().TrimEnd('.').ToLowerInvariant()).Where(ad => ad.Length > 0))
         {
-            var eslesen = workspace.Domains
-                .Select(domain => domain.Name.Trim().TrimEnd('.').ToLowerInvariant())
-                .Where(ad => ad.Length > 0 && (host == ad || host.EndsWith("." + ad, StringComparison.Ordinal)))
-                .OrderByDescending(ad => ad.Length)
-                .FirstOrDefault();
-            if (eslesen is not null) secilen.Add(eslesen);
+            foreach (var host in hosts)
+            {
+                if (IsExactOrWwwMailMatch(host, ad)) secilen.Add(ad);
+                else if (host.EndsWith("." + ad, StringComparison.Ordinal)) adaylar.Add(ad);
+            }
+        }
+
+        // ÜST ALAN ADI SAHİPLİK İSTER (başka müşterinin postası bu sitenin yedeğine GİRMEZ): site ile posta alan
+        // adının sahibi AYNI ve BELİRLİ olmalı. Sahip okunamıyorsa alınmaz ve uyarı yazılır.
+        foreach (var aday in adaylar.Where(ad => !secilen.Contains(ad)))
+        {
+            var karar = await DecideSuffixMailDomainAsync(site.Name, aday, cancellationToken);
+            if (karar == SuffixMailDecision.Accept) secilen.Add(aday);
+            else if (karar == SuffixMailDecision.Unverifiable)
+                warnings.Add(new BackupRestoreWarningDto
+                {
+                    MessageKey = "backup.mail_domain_failed",
+                    Target = aday,
+                    Detail = $"site={site.Name}; owner=unverified; mail=not_included"
+                });
         }
 
         return secilen.ToArray();
+    }
+
+    internal enum SuffixMailDecision { Accept, Skip, Unverifiable }
+
+    /// <summary>Posta alan adı siteyle TAM aynı ad ya da "www." ön ekli aynı ad mı?</summary>
+    internal static bool IsExactOrWwwMailMatch(string host, string mailDomain) =>
+        host == mailDomain || host == "www." + mailDomain;
+
+    /// <summary>
+    /// Site adı posta alan adının ALT alanıysa (ör. shop.ornek.com / ornek.com) posta ancak ikisinin sahibi AYNI ve
+    /// BELİRLİ müşteriyse alınır. Sahip okunamıyor ya da sitenin sahibi yoksa <see cref="SuffixMailDecision.Unverifiable"/>
+    /// (alınmaz, uyarı); sahip belli ama alan adı onun değilse <see cref="SuffixMailDecision.Skip"/> (başkasının postası).
+    /// </summary>
+    internal async Task<SuffixMailDecision> DecideSuffixMailDomainAsync(string siteName, string mailDomain, CancellationToken cancellationToken)
+    {
+        if (customerScopes is null) return SuffixMailDecision.Unverifiable;
+        try
+        {
+            var owner = await customerScopes.GetSiteOwnerUserIdAsync(siteName, cancellationToken);
+            if (owner is null || owner == Guid.Empty) return SuffixMailDecision.Unverifiable;
+            var allowed = await customerScopes.GetAllowedMailDomainsAsync(owner.Value, cancellationToken);
+            return allowed.Any(ad => string.Equals((ad ?? string.Empty).Trim().TrimEnd('.'), mailDomain, StringComparison.OrdinalIgnoreCase))
+                ? SuffixMailDecision.Accept
+                : SuffixMailDecision.Skip;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning(exception, "Posta alan adi sahipligi okunamadi: {Site}/{Domain}", siteName, mailDomain);
+            return SuffixMailDecision.Unverifiable;
+        }
     }
 
     /// <summary>Posta uyarısı olan yedek için yöneticiye e-posta/webhook gönderir (ayar varsa). Hata yutulmaz, günlüğe yazılır.</summary>
@@ -6710,7 +6755,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
 
                     // POSTA da YALNIZ SON HALKADAN: hesap arşivleri her halkada TAM'dır (artımsal
                     // değildir), sırayla uygulamak aynı kutuyu n kez yazmak olurdu.
-                    await RestoreMailMessagesFromArchiveAsync(archive, warnings, cancellationToken);
+                    await RestoreMailMessagesFromArchiveAsync(archive, record.Source, warnings, cancellationToken);
                 }
             }
         }
@@ -6733,6 +6778,7 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
     /// </remarks>
     private async Task RestoreMailMessagesFromArchiveAsync(
         ZipArchive archive,
+        string siteName,
         List<BackupRestoreWarningDto> warnings,
         CancellationToken cancellationToken)
     {
@@ -6796,6 +6842,22 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         foreach (var (alan, girdiler) in alanlar)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            // SAHİPLİK DENETİMİ (bu hatayla ÖNCEDEN alınmış arşivler dahil): arşivde başka müşterinin posta alan adı
+            // olabilir. Yalnız tam ad/www. ya da sahibi AYNI ve belirli üst alan adı geri yazılır.
+            var alanKucuk = alan.Trim().TrimEnd('.').ToLowerInvariant();
+            var siteKucuk = (siteName ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
+            if (!IsExactOrWwwMailMatch(siteKucuk, alanKucuk)
+                && await DecideSuffixMailDomainAsync(siteKucuk, alanKucuk, cancellationToken) != SuffixMailDecision.Accept)
+            {
+                warnings.Add(new BackupRestoreWarningDto
+                {
+                    MessageKey = "backup.mail_account_failed",
+                    Target = alan,
+                    Detail = $"site={siteName}; owner=mismatch_or_unverified; mail=not_restored"
+                });
+                continue;
+            }
 
             var temp = Path.Combine(Path.GetTempPath(), "ada-mailrestore-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
