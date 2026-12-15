@@ -1,5 +1,5 @@
 {
-  "tag_name": "0.8.157",
-  "name": "0.8.157 — Arka planda güncelleme indirmesi",
-  "body": "## 0.8.157\n\nBu sürüm, panel güncelleme paketinin indirilme biçimini düzeltir.\n\n### Değişiklikler\n\n- **Güncelleme paketi artık sunucuda arka planda indirilir.** Sayfa yenilenir ya da kapatılırsa indirme yarıda kalmaz.\n- **Ekranda ilerleme yüzdesi görünür.** İndirme yarıda kalırsa açık bir hata gösterilir.\n- **İndirme sürerken kurulum başlatılamaz.**\n- **İndirmenin sonucu denetim kaydına yazılır.** Kayıtta sürüm ve SHA256 değeri de bulunur.\n\n### Not\n\nBu iyileştirme, 0.8.157 kurulduktan sonraki güncellemelerde etkili olur.\n\n---\n\nWindows x64 kurulumu: **AdaPanelSetup.exe**."
+  "tag_name": "0.8.158",
+  "name": "0.8.158 — Yenilenen sertifikanın siteye bağlanması",
+  "body": "## 0.8.158\n\nBu sürüm, SSL sertifikası yenilemesinin siteye ulaşmasını düzeltir.\n\n### Değişiklikler\n\n- **Yenilenen SSL sertifikası artık siteye otomatik bağlanır.** Eski kayıtlarda sertifika yenileniyordu ama site eski sertifikada kalıyordu. Elle kurulmuş sertifikalara dokunulmaz.\n- **Sertifikası bağlanamayan site artık \"tamamlandı\" görünmez.** Nedeni yazılır ve uyarı gönderilir.\n- **Bir yenileme duraklatılınca diğer eski kayıtların yenilenmemesi düzeltildi.**\n- **Sertifikasız tek bir bağlama yüzünden SSL onarımının bütün sitelerde durması düzeltildi.**\n\n---\n\nWindows x64 kurulumu: **AdaPanelSetup.exe**."
 }
