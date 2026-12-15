@@ -137,6 +137,20 @@ public sealed class DomainClaimTests
         Assert.Equal("sites.host_name_taken", hata.MessageKey);
     }
 
+    [Theory]
+    [InlineData("kurban.com\u3002")]       // sonda ideografik nokta
+    [InlineData("kurban.com\uFF0E")]       // sonda tam genişlik nokta
+    [InlineData("kurban.com\uFF61")]       // sonda yarım genişlik ideografik nokta
+    [InlineData("blog\u3002kurban.com")]   // ortada
+    [InlineData("blog\uFF0Ekurban.com")]
+    [InlineData("blog\uFF61kurban.com")]
+    [InlineData("www\u3002kurban\u3002com\uFF61")]
+    public async Task Uzak_Dogu_noktalari_denetimi_atlatamaz(string iddia)
+    {
+        var hata = await Assert.ThrowsAsync<AppException>(() => Calistir(iddia));
+        Assert.Equal("sites.host_name_taken", hata.MessageKey);
+    }
+
     [Fact]
     public async Task Punycode_esdegeri_farkli_alana_dokunmaz()
     {

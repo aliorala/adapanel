@@ -80,9 +80,10 @@ public static class DomainNames
         var ad = (host ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant();
         if (ad.Length == 0) yield break;
         yield return ad;
-        var ascii = ToAscii(ad);
-        if (ascii != ad) yield return ascii;
-        var unicode = ToUnicode(ad);
-        if (unicode != ad) yield return unicode;
+        // IdnMapping U+3002/U+FF0E/U+FF61 noktalarını normal noktaya çevirir; sondaki nokta dönüşümden SONRA da atılmalı.
+        var ascii = ToAscii(ad).TrimEnd('.');
+        if (ascii.Length > 0 && ascii != ad) yield return ascii;
+        var unicode = ToUnicode(ad).TrimEnd('.');
+        if (unicode.Length > 0 && unicode != ad) yield return unicode;
     }
 }
