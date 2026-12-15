@@ -2855,7 +2855,7 @@
   "panel.backup.autoRetention": "Saklama süresi (gün, 0 = süresiz)",
   "panel.backup.autoRetentionSubscriptionNote": "Bu süre abonelik yedeklerine UYGULANMAZ: abonelik yedeğini yalnız aboneliğin kendi saklama kuralı siler. Aboneliği ya da programı silinmiş (sahipsiz) abonelik yedekleri hiçbir kuralla kendiliğinden silinmez ve disk kaplamaya devam eder; listeden elle silin.",
   "panel.backup.orphanedBadge": "Sahipsiz",
-  "panel.backup.orphanedHint": "Bu abonelik yedeğinin aboneliği ya da saklama programı yok. Hiçbir saklama kuralı bunu kendiliğinden silmez; disk alanı kaplamaya devam eder, gerekirse elle silin."
+  "panel.backup.orphanedHint": "Bu abonelik yedeğinin aboneliği ya da saklama programı yok. Hiçbir saklama kuralı bunu kendiliğinden silmez; disk alanı kaplamaya devam eder, gerekirse elle silin.",
   "panel.backup.autoRuns": "Son çalışma: {last} • Sonraki: {next}.",
   "panel.backup.autoAdvancedHint": "Kapsam (siteler/veritabanları/posta) ve uzak hedef gibi gelişmiş ayarlar: Araçlar > Otomasyon.",
   "panel.backup.autoSave": "Programı kaydet",
