@@ -32,11 +32,14 @@ internal static class BackupRemoteAddress
     /// Ayardaki adres + sonuçta yazılan (sorgusuz) adresten tek yönlü, kısaltılmış parmak izi.
     /// Sorgu (ör. ?user=a) farkı parmak izini değiştirir; sır geri çıkarılamaz.
     /// </summary>
-    public static string Fingerprint(Uri configured, string resultingRemoteUri)
+    public static string Fingerprint(Uri configured, string resultingRemoteUri, string targetType)
     {
+        // SORGU yalnız http/webdav izine girer (?user=a ile ?user=b farklı nesne). s3/azure'da sorgu
+        // imza/SAS/jeton taşır ve her yenilemede değişir: izine girse aynı nesne farklı görünürdü.
+        var query = targetType is "http" or "webdav" ? configured.Query : string.Empty;
         var bytes = System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes("adapanel-remote-object|" + configured.GetLeftPart(UriPartial.Path)
-                + "|" + configured.Query + "|" + resultingRemoteUri));
+                + "|" + query + "|" + resultingRemoteUri));
         return "fp1:" + Convert.ToHexString(bytes, 0, 8).ToLowerInvariant();
     }
 

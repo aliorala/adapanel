@@ -32,6 +32,9 @@ public sealed class BackupRecordDto
     /// </summary>
     public string RemoteObjectKey { get; set; } = string.Empty;
 
+    /// <summary>http/webdav adresi sorgu içeriyordu (RemoteUri sorguyu saklamaz): uzak silme denenmez, söylenir.</summary>
+    public bool RemoteUriHadQuery { get; set; }
+
     /// <summary>
     /// Yedek dosyası AES-256-GCM ile şifreli mi (dosya adı <c>.enc</c> ile biter).
     /// <para>

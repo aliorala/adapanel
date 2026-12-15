@@ -214,6 +214,57 @@ public sealed class BackupRemoteSingleObjectTests
         Assert.EndsWith("?user=a", delete.Url, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Renewed_signature_on_the_same_object_still_protects_the_newer_backups_only_remote_copy()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+        // Presigned S3: imza her yenilemede değişir ama nesne aynıdır.
+        var ilk = await servis.BackupSiteAsync(Istek("s3", "https://kova.s3.example.test/yedek.zip?X-Amz-Signature=aaa"), alan.Iptal);
+        var yeni = await servis.BackupSiteAsync(Istek("s3", "https://kova.s3.example.test/yedek.zip?X-Amz-Signature=bbb"), alan.Iptal);
+
+        var kayitlar = (await servis.GetBackupsAsync(alan.Iptal)).ToDictionary(item => item.Id);
+        Assert.Equal(kayitlar[ilk.Id].RemoteObjectKey, kayitlar[yeni.Id].RemoteObjectKey);
+        Assert.Equal(BackupPresence.Missing, kayitlar[ilk.Id].RemoteState);
+
+        await servis.DeleteBackupAsync(ilk.Id, alan.Iptal);
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method == "DELETE");
+    }
+
+    [Fact]
+    public async Task Pruning_never_deletes_the_newer_backups_object_when_only_the_query_differs()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+        var eski = await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/yedek?user=a"), alan.Iptal);
+        await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/yedek?user=b"), alan.Iptal);
+
+        await servis.DeleteBackupAsync(eski.Id, alan.Iptal);
+
+        // Sorgulu http kaydında DELETE hiç atılmaz (yeni yedeğin nesnesi de korunur).
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method == "DELETE");
+    }
+
+    [Fact]
+    public async Task Query_bearing_http_record_is_never_deleted_remotely_and_the_user_is_told()
+    {
+        using var alan = new BulutAlani();
+        var bulut = new SahteBulut();
+        var servis = alan.ServisKur(bulut);
+        await alan.UzakHedefiYazAsync("http", "https://depo.example.test/yukle/{file}?user=a", "", "");
+        var kayit = await servis.BackupSiteAsync(Istek("http", "https://depo.example.test/yukle/{file}?user=a"), alan.Iptal);
+        Assert.True((await servis.GetBackupsAsync(alan.Iptal)).Single().RemoteUriHadQuery);
+
+        var hata = await Assert.ThrowsAsync<AdaPanel.Core.Common.AppException>(() => servis.DeleteBackupAsync(kayit.Id, alan.Iptal));
+
+        Assert.Equal("backup.remote_delete_failed", hata.MessageKey);
+        Assert.DoesNotContain(bulut.Istekler, item => item.Method == "DELETE");
+        // Sessiz başarı yok: kayıt "uzak silme başarısız" olarak KALIR.
+        Assert.Equal("deleted_remote_failed", Assert.Single(await servis.GetBackupsAsync(alan.Iptal)).Status);
+    }
+
     private static BackupRecordDto KeyiSil(BackupRecordDto record)
     {
         record.RemoteObjectKey = string.Empty;

@@ -744,8 +744,9 @@ public sealed partial class BackupService(
             Status = DescribeDestinationStatus(remoteUri, remoteFailure),
             TargetType = target.Type,
             RemoteUri = remoteUri,
+            RemoteUriHadQuery = target.Uri is { Query.Length: > 0 } && target.Type is "http" or "webdav",
             RemoteObjectKey = string.IsNullOrWhiteSpace(remoteUri) || target.Uri is null
-                ? string.Empty : BackupRemoteAddress.Fingerprint(target.Uri, remoteUri),
+                ? string.Empty : BackupRemoteAddress.Fingerprint(target.Uri, remoteUri, target.Type),
             Encrypted = encrypted,
             Compressed = compressed,
             PortableDefiners = portableDefiners,
@@ -4708,6 +4709,13 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
             return $"Kayittaki uzak adres cozulemedi: {record.RemoteUri}";
         }
 
+        // Sorgulu http/webdav adresi: kayıt sorguyu (kimlik/jeton) SAKLAMAZ; sorgusuz DELETE başka bir
+        // nesneye/yola giderdi. Silme HİÇ denenmez ve söylenir (uzak kopya elle silinmeli).
+        if (record.RemoteUriHadQuery && record.TargetType is "http" or "webdav")
+        {
+            return "Uzak adres sorgu (?...) iceriyor; kayit sorguyu saklamadigi icin uzak kopya silinemedi, elle silin.";
+        }
+
         try
         {
             switch (record.TargetType)
@@ -5107,13 +5115,11 @@ Register-ScheduledTask -TaskName '{PowerShellQuoting.Escape(ad)}' -TaskPath '\Ad
         && string.Equals(left.RemoteObjectKey, right.RemoteObjectKey, StringComparison.Ordinal);
 
     /// <summary>
-    /// SİLME güvenliği için TUTUCU karar: aynı sorgusuz adres ve parmak izleri çelişmiyorsa (biri boşsa da)
-    /// "paylaşılıyor" sayılır; yanlış pozitif yalnız bir silmeyi erteler, yanlış negatif veri kaybıdır.
+    /// SİLME güvenliği için TUTUCU karar: YALNIZ sorgusuz adrese bakılır (parmak izine DEĞİL: SAS/?token
+    /// yenilenince aynı nesne farklı görünür ve budama yeni yedeğin tek uzak kopyasını silerdi); yanlış pozitif yalnız bir silmeyi erteler, yanlış negatif veri kaybıdır.
     /// </summary>
     private static bool MaybeSameRemoteObject(BackupRecordDto left, BackupRecordDto right) =>
-        SameRemoteAddress(left, right)
-        && (string.IsNullOrWhiteSpace(left.RemoteObjectKey) || string.IsNullOrWhiteSpace(right.RemoteObjectKey)
-            || string.Equals(left.RemoteObjectKey, right.RemoteObjectKey, StringComparison.Ordinal));
+        SameRemoteAddress(left, right);
 
     private static bool SameRemoteAddress(BackupRecordDto left, BackupRecordDto right) =>
         !string.IsNullOrWhiteSpace(left.RemoteUri)
