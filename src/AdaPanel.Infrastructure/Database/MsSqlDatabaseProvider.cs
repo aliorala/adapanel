@@ -109,10 +109,30 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
     {
         _ = allowedHost;
         await using var connection = await OpenConnectionAsync(profile, databaseName, cancellationToken);
+        var sql = BuildGrantAccessSql(userName, privileges);
+
+        await ExecuteAsync(connection, sql, cancellationToken);
+    }
+
+    /// <summary>
+    /// Veritabanı kullanıcısını oluşturur ve yetkiyi verir.
+    /// <para>
+    /// <b>YETİM KULLANICI:</b> sunucu LOGIN'i silinince veritabanındaki USER silinmez (eski SID'e bağlı kalır). Aynı adla
+    /// LOGIN yeniden açılınca eskiden "kullanıcı zaten var" diye CREATE USER atlanıyor, yetki yeni LOGIN'e DEĞİL yetim
+    /// kullanıcıya veriliyordu: panel "yetkili" gösteriyor ama giriş "Cannot open database" ile düşüyordu.
+    /// Artık SID'i farklı kullanıcı yeni LOGIN'e yeniden bağlanır (<c>ALTER USER ... WITH LOGIN</c>).
+    /// </para>
+    /// </summary>
+    internal static string BuildGrantAccessSql(string userName, IReadOnlyCollection<string> privileges)
+    {
         var userIdentifier = QuoteIdentifier(userName);
+        var literal = EscapeLiteral(userName);
         var sql = $"""
-            IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'{EscapeLiteral(userName)}')
+            IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'{literal}')
                 CREATE USER {userIdentifier} FOR LOGIN {userIdentifier};
+            ELSE IF EXISTS (SELECT 1 FROM sys.database_principals dp
+                            WHERE dp.name = N'{literal}' AND dp.sid <> SUSER_SID(N'{literal}'))
+                ALTER USER {userIdentifier} WITH LOGIN = {userIdentifier};
             """;
 
         if (privileges.Count == 0 || privileges.Contains("ALL PRIVILEGES", StringComparer.OrdinalIgnoreCase))
@@ -126,7 +146,7 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
                 privileges.Select(privilege => BuildGrant(privilege, userIdentifier)));
         }
 
-        await ExecuteAsync(connection, sql, cancellationToken);
+        return sql;
     }
 
     private static async Task<SqlConnection> OpenConnectionAsync(
