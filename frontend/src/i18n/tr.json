@@ -719,7 +719,7 @@
   "wp.copy_config_unreadable": "wp-config.php okunamadı (DB adı bulunamadı).",
   "wp.copy_backup_failed": "Hedefin yedeği alınamadı; veri kopyalama YAPILMADI. Hedef site olduğu gibi duruyor.",
   "wp.search_replace_backup_failed": "Veritabanı yedeği alınamadı; ara-değiştir YAPILMADI. Hiçbir şey değiştirilmedi.",
-  "wpcli.search_replace_use_toolkit": "Ara-değiştir bu genel komut ekranından yedeksiz çalıştırılamaz. WordPress Araç Seti > Ara-değiştir kullanın (önce deneme yapar, onay ister ve veritabanı yedeği alır). "--dry-run" ile deneme burada serbest.",
+  "wpcli.search_replace_use_toolkit": "Ara-değiştir bu genel komut ekranından yedeksiz çalıştırılamaz. WordPress Araç Seti > Ara-değiştir kullanın (önce deneme yapar, onay ister ve veritabanı yedeği alır). ‘--dry-run’ ile deneme burada serbest.",
   "wp.search_replace_busy": "Bu sitede başka bir ara-değiştir işlemi sürüyor; ikincisi başlatılmadı.",
   "wp.db_engine_unresolved": "WordPress veritabanının hangi sunucuda olduğu kesin belirlenemedi (uzak sunucu, soket ya da aynı portu paylaşan birden çok motor). Yedek yanlış sunucudan alınmasın diye işlem BAŞLATILMADI.",
   "wp.search_replace_failed": "Ara-değiştir hata ile bitti. Çıktıya bakın; işlemden önce alınan veritabanı yedeği duruyor.",

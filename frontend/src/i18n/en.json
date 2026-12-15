@@ -719,7 +719,7 @@
   "wp.copy_config_unreadable": "wp-config.php could not be read (DB name not found).",
   "wp.copy_backup_failed": "The target could not be backed up, so the data copy was NOT performed. The target site is untouched.",
   "wp.search_replace_backup_failed": "The database backup could not be taken; search-replace was NOT run. Nothing was changed.",
-  "wpcli.search_replace_use_toolkit": "Search-replace cannot be run without a backup from this generic command screen. Use WordPress Toolkit > Search-replace (it does a dry run, asks for confirmation and takes a database backup). A "--dry-run" is allowed here.",
+  "wpcli.search_replace_use_toolkit": "Search-replace cannot be run without a backup from this generic command screen. Use WordPress Toolkit > Search-replace (it does a dry run, asks for confirmation and takes a database backup). A ‘--dry-run’ is allowed here.",
   "wp.search_replace_busy": "Another search-replace is already running on this site; the second one was not started.",
   "wp.db_engine_unresolved": "Could not determine with certainty which database server the WordPress database lives on (remote server, socket, or several engines on the same port). Nothing was started so a backup is not taken from the wrong server.",
   "wp.search_replace_failed": "Search-replace ended with an error. See the output; the database backup taken beforehand is still there.",
