@@ -184,6 +184,77 @@ public sealed class SubscriptionEnforcementTests : IDisposable
         Assert.Equal(string.Empty, kullanim.DiskUsageTruncatedReasonKey);
     }
 
+    // --- Madde 15: ölçülemeyen trafik ---
+
+    private SubscriptionEnforcementService TrafikServisi(SahteAbonelik kapsam, SiteTrafficDto trafik, SahteSiteKontrol? siteler = null)
+        => new(
+            kapsam,
+            new SahteTrafikIstatistik(trafik),
+            siteler ?? new SahteSiteKontrol(),
+            new RecordingAuditService(),
+            dbContext,
+            NullLogger<SubscriptionEnforcementService>.Instance);
+
+    [Fact]
+    public async Task Eksik_olcumde_ALT_SINIR_kotayi_asiyorsa_kota_UYGULANIR()
+    {
+        // Okunabilen kısım zaten 3 GB; okunamayan kısım bunu azaltamaz.
+        var kapsam = new SahteAbonelik(trafikGb: 2);
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 3L * 1024 * 1024 * 1024, Measured = false, Reasons = ["file_unreadable"] });
+
+        var degisim = Assert.Single(await servis.EnforceAllAsync());
+        Assert.Equal("suspended", degisim.Action);
+        Assert.Equal("traffic", degisim.Reason);
+        Assert.True(kapsam.Askida);
+    }
+
+    [Fact]
+    public async Task Eksik_olcumde_alt_sinir_asmiyorsa_ASKIYA_ALINMAZ_ama_yonetici_uyarisi_konur()
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 2);
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 1024, Measured = false, Reasons = ["bytes_field_missing"] });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.False(kapsam.Askida);
+        // "aşılmadı" denmez: ölçülemedi bayrağı yazılır, sebebiyle.
+        Assert.NotNull(kapsam.OlculemediBayragi);
+        Assert.Equal("bytes_field_missing", kapsam.OlculemediBayragi!.Reasons);
+        Assert.Equal(1024, kapsam.OlculemediBayragi.LowerBoundBytes);
+    }
+
+    [Fact]
+    public async Task Olcum_duzelince_ölculemedi_bayragi_KALDIRILIR()
+    {
+        var kapsam = new SahteAbonelik(trafikGb: 2)
+        {
+            OlculemediBayragi = new TrafficUnmeasuredState { DetectedAtUtc = DateTime.UtcNow, Reasons = "bytes_field_missing" }
+        };
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 1024, Measured = true });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.Null(kapsam.OlculemediBayragi);
+    }
+
+    [Fact]
+    public async Task Eksik_olcumde_trafikten_askiya_alinmis_abonelik_GERI_ACILMAZ()
+    {
+        // Okunamayan kısım yüzünden "kota altına indi" sonucu çıkarılamaz.
+        var kapsam = new SahteAbonelik(trafikGb: 2) { Askida = true, Sebep = "traffic" };
+        var servis = TrafikServisi(kapsam, new SiteTrafficDto { Bytes = 10, Measured = false, Reasons = ["file_unreadable"] });
+
+        Assert.Empty(await servis.EnforceAllAsync());
+        Assert.True(kapsam.Askida);
+    }
+
+    private sealed class SahteTrafikIstatistik(SiteTrafficDto trafik) : IWebStatisticsService
+    {
+        public Task<WebStatisticsDto> GetSiteStatisticsAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("Kota artık satır sınırlı istatistiği değil trafik toplamını okur.");
+
+        public Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+            => Task.FromResult(trafik);
+    }
+
     // --- düzenek ---
 
     private SubscriptionEnforcementService Servis(
@@ -204,6 +275,20 @@ public sealed class SubscriptionEnforcementTests : IDisposable
     {
         public bool Askida { get; set; }
         public string Sebep { get; set; } = string.Empty;
+
+        /// <summary>"Trafik ölçülemedi" bayrağı (yazılan değer; null = yok).</summary>
+        public TrafficUnmeasuredState? OlculemediBayragi { get; set; }
+
+        public Task SetTrafficUnmeasuredAsync(Guid userId, TrafficUnmeasuredState? state, CancellationToken cancellationToken = default)
+        {
+            OlculemediBayragi = state;
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyCollection<SubscriptionAttentionState>> GetAttentionStatesAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyCollection<SubscriptionAttentionState>>(OlculemediBayragi is null
+                ? []
+                : [new SubscriptionAttentionState(Musteri, [], [], [], null, OlculemediBayragi)]);
 
         public Task<IReadOnlyCollection<Guid>> GetSubscriptionUserIdsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyCollection<Guid>>([Musteri]);

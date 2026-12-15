@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getSiteDeletionPlan = vi.fn();
@@ -51,8 +50,9 @@ describe("site deletion impact", () => {
   });
 
   it("iki ekran da aynı modülü kullanır ve plan okunamazsa onayı açmaz", () => {
-    for (const file of ["../views/SitesView.vue", "../views/WebsiteWorkspaceView.vue"]) {
-      const source = readFileSync(new URL(file, import.meta.url), "utf-8");
+    const sources = import.meta.glob("../views/{SitesView,WebsiteWorkspaceView}.vue", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+    expect(Object.keys(sources)).toHaveLength(2);
+    for (const source of Object.values(sources)) {
       expect(source).toContain("loadSiteDeletionImpact");
       expect(source).toContain("panel.sites.deletePlan.unavailableBlocked");
     }

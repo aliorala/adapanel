@@ -29,6 +29,13 @@ public interface IIisSiteService
 
     Task<SiteDto> StopSiteAsync(string siteName, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// VAR OLAN sitenin IIS günlüğüne <c>sc-bytes</c> alanını ekler (trafik kotası bu alanın toplamıdır).
+    /// Yalnız yönetici onarım düğmesinden çağrılır; kendiliğinden çağrılmaz.
+    /// </summary>
+    Task<SiteLogFieldRepairResult> EnableTrafficLogFieldAsync(string siteName, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("IIS log field configuration is required.");
+
     Task<SiteDto> AddBindingAsync(string siteName, SiteBindingRequest request, CancellationToken cancellationToken = default);
 
     Task<SiteDto> RemoveBindingAsync(string siteName, RemoveSiteBindingRequest request, CancellationToken cancellationToken = default);

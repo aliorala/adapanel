@@ -25,6 +25,128 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         return await ReadLogsAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), MaxLinesScanned, cancellationToken);
     }
 
+    /// <inheritdoc cref="IWebStatisticsService.GetSiteTrafficAsync"/>
+    public async Task<SiteTrafficDto> GetSiteTrafficAsync(string siteName, int days, CancellationToken cancellationToken = default)
+    {
+        var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+        return await ReadTrafficAsync(siteName, days, IisLogPaths.ResolveSiteDirectory(site.Id), cancellationToken);
+    }
+
+    /// <summary>
+    /// Kota için trafik toplamı. İstatistikten FARKLARI (hepsi bilinçli):
+    /// <list type="bullet">
+    /// <item>Satırlar belleğe ALINMAZ ve satır sınırı YOKTUR: dosyalar satır satır akar, yalnız tek bir sayaç tutulur.
+    /// (Eski yol 2 milyon satırda kesiyor ve yine de "ölçüldü" sayıyordu; yoğun bir sitede ay ortasında kota sessizce işlemez oldu.)</item>
+    /// <item>Okunamayan dosya, başlığı (<c>#Fields</c>) olmayan dosya ve <c>sc-bytes</c> alanı OLMAYAN günlük
+    /// "ölçülemedi"dir, sıfır DEĞİLDİR; toplam bu durumda okunabilen kısmın ALT SINIRIDIR.</item>
+    /// </list>
+    /// IIS günlük DİZİNİ hiç yoksa (site hiç istek almamış ya da günlük yazılmıyor) sonuç ölçülmüş sıfırdır;
+    /// ikisi bu katmandan ayırt edilemez, günlük ayarı ayrıca Danışman'da denetlenir.
+    /// </summary>
+    internal static async Task<SiteTrafficDto> ReadTrafficAsync(
+        string siteName, int days, string logsDirectory, CancellationToken cancellationToken = default)
+    {
+        var periodDays = Math.Clamp(days, 1, 365);
+        var cutoff = DateTime.UtcNow.Date.AddDays(-(periodDays - 1));
+        var cutoffText = cutoff.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var result = new SiteTrafficDto { SiteName = siteName };
+
+        FileInfo[] files;
+        try
+        {
+            files = new DirectoryInfo(logsDirectory).GetFiles("*.log*", SearchOption.TopDirectoryOnly)
+                .Where(file => file.LastWriteTimeUtc.Date >= cutoff)
+                .ToArray();
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return result;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            result.Measured = false;
+            result.Reasons = [SiteTrafficDto.ReasonCodes.FileUnreadable];
+            return result;
+        }
+
+        var reasons = new HashSet<string>(StringComparer.Ordinal);
+        long total = 0;
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                total += await SumFileBytesAsync(file.FullName, cutoffText, reasons, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.FileUnreadable);
+            }
+        }
+
+        result.Bytes = total;
+        result.Measured = reasons.Count == 0;
+        result.Reasons = reasons.OrderBy(reason => reason, StringComparer.Ordinal).ToArray();
+        return result;
+    }
+
+    private static async Task<long> SumFileBytesAsync(
+        string path, string cutoffText, HashSet<string> reasons, CancellationToken cancellationToken)
+    {
+        using var reader = Seo.SeoLogFileSet.OpenText(path);
+        W3cFieldIndex? fields = null;
+        long sum = 0;
+        string? line;
+        while ((line = await reader.ReadLineAsync(cancellationToken)) is not null)
+        {
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line[0] == '#')
+            {
+                if (line.StartsWith(W3cLogReader.FieldsDirective, StringComparison.OrdinalIgnoreCase))
+                {
+                    fields = W3cLogReader.ParseFields(line);
+                }
+
+                continue;
+            }
+
+            if (fields is null)
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.HeaderMissing);
+                continue;
+            }
+
+            if (!fields.Has("sc-bytes"))
+            {
+                reasons.Add(SiteTrafficDto.ReasonCodes.BytesFieldMissing);
+                continue;
+            }
+
+            var columns = line.Split(' ');
+            var date = fields.Get(columns, "date");
+            if (date.Length > 0 && string.CompareOrdinal(date, cutoffText) < 0)
+            {
+                continue;
+            }
+
+            // IIS bilinmeyen değeri "-" yazar: bu satır bayt taşımıyor, hata değil.
+            if (long.TryParse(fields.Get(columns, "sc-bytes"), out var bytes) && bytes > 0)
+            {
+                sum += bytes;
+            }
+        }
+
+        return sum;
+    }
+
     internal static async Task<WebStatisticsDto> ReadLogsAsync(string siteName, int days, string logsDirectory,
         int maxRecords, CancellationToken cancellationToken = default)
     {
@@ -182,8 +304,16 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         private long status4xx;
         private long status5xx;
 
+        /// <summary>Veri satırları var ama <c>sc-bytes</c> alanı olmayan başlıkla yazılmış.</summary>
+        public bool BytesFieldMissing { get; private set; }
+
         public void Add(W3cLogRecord record, DateTime cutoff)
         {
+            if (!record.Fields.Has("sc-bytes"))
+            {
+                BytesFieldMissing = true;
+            }
+
             var date = record.Get("date");
             // IIS W3C 'date' alanı ISO yyyy-MM-dd; InvariantCulture ile parse (Türkçe locale'de de doğru, kültür-bağımsız).
             if (!string.IsNullOrEmpty(date) &&
@@ -253,6 +383,7 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
             result.UniqueVisitors = uniqueVisitors.Count;
             result.UniqueVisitorsApproximate = VisitorsApproximate;
             result.TotalBytes = totalBytes;
+            result.BytesFieldMissing = BytesFieldMissing;
             result.Status2xx = status2xx;
             result.Status3xx = status3xx;
             result.Status4xx = status4xx;

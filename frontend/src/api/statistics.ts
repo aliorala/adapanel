@@ -20,6 +20,8 @@ export type WebStatistics = {
   hasData: boolean;
   logDirectoryMissing?: boolean;
   scanLimitReached?: boolean;
+  /** Günlükte sc-bytes alanı yok: totalBytes sıfır ama "trafik yok" demek değil. */
+  bytesFieldMissing?: boolean;
   totalRequests: number;
   uniqueVisitors: number;
   /** true ise sayı üst sınıra dayandı ve gerçek sayının ALTINDA; ekranda "+" ile gösterilir. */

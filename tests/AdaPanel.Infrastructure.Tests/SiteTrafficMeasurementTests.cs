@@ -1,0 +1,173 @@
+using AdaPanel.Core.Dtos.Statistics;
+using AdaPanel.Infrastructure.Iis;
+using AdaPanel.Infrastructure.Statistics;
+using Xunit;
+
+namespace AdaPanel.Infrastructure.Tests;
+
+/// <summary>
+/// Madde 15: trafik toplamı satır sınırı olmadan akışla okunur; okunamayan dosya ya da sc-bytes alanı olmayan
+/// günlük "ölçülemedi"dir (sıfır değil); yeni sitede sc-bytes açılır.
+/// </summary>
+public sealed class SiteTrafficMeasurementTests : IDisposable
+{
+    private readonly string dir = Path.Combine(Path.GetTempPath(), "adapanel-traffic-" + Guid.NewGuid().ToString("N"));
+
+    public SiteTrafficMeasurementTests() => Directory.CreateDirectory(dir);
+
+    public void Dispose() => Directory.Delete(dir, recursive: true);
+
+    private static string Today => DateTime.UtcNow.ToString("yyyy-MM-dd");
+
+    private string Write(string name, params string[] lines)
+    {
+        var path = Path.Combine(dir, name);
+        File.WriteAllLines(path, lines);
+        return path;
+    }
+
+    private static string[] WithBytes(int rows, int bytesPerRow, string date)
+    {
+        var lines = new List<string> { "#Fields: date time c-ip cs-uri-stem sc-status sc-bytes" };
+        for (var i = 0; i < rows; i++) lines.Add($"{date} 10:00:00 1.2.3.{i % 200} /sayfa 200 {bytesPerRow}");
+        return [.. lines];
+    }
+
+    [Fact]
+    public async Task TrafficSum_IsNotCutAtTheStatisticsLineLimit()
+    {
+        Write("u_ex1.log", WithBytes(50, 100, Today));
+
+        // Ayrıntılı istatistik sınırda kesilir ve bunu söyler...
+        var istatistik = await WebStatisticsService.ReadLogsAsync("site", 31, dir, maxRecords: 10);
+        Assert.True(istatistik.ScanLimitReached);
+        Assert.Equal(1000, istatistik.TotalBytes);
+
+        // ...kota toplamı ise sınırsız okunur ve tam çıkar.
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+        Assert.True(trafik.Measured);
+        Assert.Equal(5000, trafik.Bytes);
+    }
+
+    [Fact]
+    public async Task LogWithoutScBytes_IsUnmeasured_NotZeroMeasured()
+    {
+        Write("u_ex1.log",
+            "#Fields: date time c-ip cs-uri-stem sc-status",
+            $"{Today} 10:00:00 1.2.3.4 /a 200");
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+
+        Assert.False(trafik.Measured);
+        Assert.Equal(0, trafik.Bytes);
+        Assert.Contains(SiteTrafficDto.ReasonCodes.BytesFieldMissing, trafik.Reasons);
+    }
+
+    [Fact]
+    public async Task DataBeforeAnyHeader_IsUnmeasured()
+    {
+        Write("u_ex1.log", $"{Today} 10:00:00 1.2.3.4 /a 200 500");
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+
+        Assert.False(trafik.Measured);
+        Assert.Contains(SiteTrafficDto.ReasonCodes.HeaderMissing, trafik.Reasons);
+    }
+
+    [Fact]
+    public async Task UnreadableFile_MakesTheResultAnUnmeasuredLowerBound()
+    {
+        Write("u_ex1.log", WithBytes(3, 100, Today));
+        var kilitli = Write("u_ex2.log", WithBytes(3, 100, Today));
+        using var kilit = new FileStream(kilitli, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+
+        Assert.False(trafik.Measured);
+        Assert.Equal(300, trafik.Bytes); // okunabilen kısım = alt sınır
+        Assert.Contains(SiteTrafficDto.ReasonCodes.FileUnreadable, trafik.Reasons);
+    }
+
+    [Fact]
+    public async Task RowsBeforeTheCutoffAreNotCounted()
+    {
+        Write("u_ex1.log", WithBytes(2, 100, Today).Concat(["2001-01-01 10:00:00 1.2.3.4 /eski 200 999999"]).ToArray());
+
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, dir);
+
+        Assert.True(trafik.Measured);
+        Assert.Equal(200, trafik.Bytes);
+    }
+
+    [Fact]
+    public async Task MissingLogDirectory_IsAMeasuredZero()
+    {
+        var trafik = await WebStatisticsService.ReadTrafficAsync("site", 31, Path.Combine(dir, "yok"));
+
+        Assert.True(trafik.Measured);
+        Assert.Equal(0, trafik.Bytes);
+    }
+
+    [Fact]
+    public async Task StatisticsFlagsAMissingBytesField_SoZeroBandwidthIsNotShownAsTraffic()
+    {
+        Write("u_ex1.log",
+            "#Fields: date time c-ip cs-uri-stem sc-status",
+            $"{Today} 10:00:00 1.2.3.4 /a 200");
+
+        var istatistik = await WebStatisticsService.ReadLogsAsync("site", 31, dir, maxRecords: 100);
+
+        Assert.True(istatistik.BytesFieldMissing);
+    }
+
+    // --- IIS günlük alanı (yansıma ile, sahte nesne) ---
+
+    [Flags]
+    public enum SahteBayraklar { Date = 1, Time = 2, BytesSent = 4096, UriStem = 256 }
+
+    public sealed class SahteLogFile
+    {
+        public bool Enabled { get; set; } = true;
+        public string LogFormat { get; set; } = "W3C";
+        public SahteBayraklar LogExtFileFlags { get; set; } = SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.UriStem;
+    }
+
+    public sealed class SahteSite
+    {
+        public SahteLogFile LogFile { get; } = new();
+    }
+
+    [Fact]
+    public void NewSiteLogging_GetsScBytes_WithoutDroppingExistingFields()
+    {
+        var site = new SahteSite();
+
+        Assert.True(SiteLogFields.EnsureBytesSent(site));
+
+        Assert.Equal(SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.UriStem | SahteBayraklar.BytesSent, site.LogFile.LogExtFileFlags);
+        Assert.Equal(SiteLogFields.State.Ok, SiteLogFields.Read(site));
+        Assert.False(SiteLogFields.EnsureBytesSent(site)); // ikinci çağrı değişiklik yapmaz
+    }
+
+    [Theory]
+    [InlineData(false, "W3C")]
+    [InlineData(true, "Iis")]
+    public void DisabledOrNonW3cLogging_IsLeftAlone(bool enabled, string format)
+    {
+        var site = new SahteSite();
+        site.LogFile.Enabled = enabled;
+        site.LogFile.LogFormat = format;
+        var before = site.LogFile.LogExtFileFlags;
+
+        Assert.False(SiteLogFields.EnsureBytesSent(site));
+
+        Assert.Equal(before, site.LogFile.LogExtFileFlags);
+        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site));
+    }
+
+    [Fact]
+    public void UnexpectedIisObject_IsReportedUnknown_NotOk()
+    {
+        Assert.Equal(SiteLogFields.State.Unknown, SiteLogFields.Read(new object()));
+    }
+}

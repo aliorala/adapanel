@@ -277,6 +277,22 @@ public sealed class AttentionService(
                         Section = "accounts"
                     });
                 }
+
+                // Trafik kotası olan ama günlüğü ÖLÇÜLEMEYEN abonelikler: "kota aşılmadı" denemez, kota işlemiyor olabilir.
+                var unmeasured = states.Where(item => item.TrafficUnmeasured is not null).ToArray();
+                if (unmeasured.Length > 0)
+                {
+                    items.Add(new AttentionItemDto
+                    {
+                        Id = "subscription-traffic-unmeasured",
+                        Severity = "warning",
+                        TitleKey = "attention.subscription.trafficUnmeasured",
+                        DescriptionKey = "attention.subscription.trafficUnmeasured.desc",
+                        Detail = string.Join(", ", unmeasured.SelectMany(item => item.TrafficUnmeasured!.Reasons.Split(',', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal)),
+                        AffectedCount = unmeasured.Length,
+                        Section = "accounts"
+                    });
+                }
             }
             catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested) { failed.Add("subscriptions"); }
             RecordDuration("subscriptions");

@@ -126,6 +126,7 @@ public sealed partial class WebAdministrationSiteService(
 
             EnsureApplicationPool(serverManager, appPoolName);
             SetSiteDefaults(site, request.AutoStart, appPoolName);
+            EnsureTrafficLogField(site, normalizedName);
 
             return new SiteDto
             {
@@ -160,6 +161,38 @@ public sealed partial class WebAdministrationSiteService(
             : request.Port;
         await EnsureFirewallRuleAsync(site.Name, firewallPort, cancellationToken);
         return site;
+    }
+
+    /// <summary>
+    /// YENİ sitede günlüğe <c>sc-bytes</c> eklenir; yoksa trafik kotası bu siteyi hiç ölçemez. Sitenin
+    /// OLUŞMASINI engellemez (alan sonradan açılabilir) ama başarısızlık günlüğe yazılır ve ölçüm
+    /// "ölçülemedi" olarak yüzeye çıkar. VAR OLAN sitelere bu yoldan dokunulmaz (bkz. EnableTrafficLogFieldAsync).
+    /// </summary>
+    private void EnsureTrafficLogField(object site, string siteName)
+    {
+        try
+        {
+            SiteLogFields.EnsureBytesSent(site);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Yeni sitede günlük alanı (sc-bytes) açılamadı: {Site}. Trafik ölçümü 'ölçülemedi' olabilir.", siteName);
+        }
+    }
+
+    /// <summary>
+    /// VAR OLAN sitenin günlüğüne <c>sc-bytes</c> ekler (yönetici onarım düğmesi). Kendiliğinden ÇAĞRILMAZ.
+    /// Günlük kapalıysa ya da W3C değilse değişiklik yapılmaz ve sebebi sonuçta söylenir.
+    /// </summary>
+    public Task<SiteLogFieldRepairResult> EnableTrafficLogFieldAsync(string siteName, CancellationToken cancellationToken = default)
+    {
+        return ExecuteWriteAsync(serverManager =>
+        {
+            var site = FindSite(GetSitesCollection(serverManager), siteName);
+            var before = SiteLogFields.Read(site);
+            var changed = SiteLogFields.EnsureBytesSent(site);
+            return new SiteLogFieldRepairResult(siteName, before.ToString(), changed);
+        }, "sites.write_failed", cancellationToken);
     }
 
     private SiteDto ReadCreatedSite(SiteDto created)
