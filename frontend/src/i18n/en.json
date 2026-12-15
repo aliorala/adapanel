@@ -4042,6 +4042,8 @@
   "panel.tasks.pythonOnPath": "Python is available server-wide: {path}",
   "cron.url_forbidden": "This address cannot be targeted; please use your site's public (external) address.",
   "cron.quota_exceeded": "Your scheduled task quota is full. Delete an existing task or ask your hosting provider for a quota increase.",
+  "panel.tasks.nameExists": "A task named ‘{name}’ already exists. Nothing was saved so it is not overwritten; pick another name or edit the existing task.",
+  "cron.task_exists": "A scheduled task with this name already exists; it was not overwritten. Pick another name or edit the existing task.",
   "cron.read_failed": "Could not read scheduled tasks.",
   "cron.write_failed": "Could not save the scheduled task.",
   "database.name_required": "Database name is required.",

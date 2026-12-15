@@ -4042,6 +4042,8 @@
   "panel.tasks.pythonOnPath": "Python sunucu genelinde kullanılabilir: {path}",
   "cron.url_forbidden": "Bu adres hedeflenemez; lütfen sitenizin genel (dış) adresini kullanın.",
   "cron.quota_exceeded": "Planlı görev kotanız doldu. Yeni görev için mevcut bir görevi silin ya da barındırma sağlayıcınızdan kota artışı isteyin.",
+  "panel.tasks.nameExists": "‘{name}’ adlı bir görev zaten var. Üzerine yazılmasın diye kayıt yapılmadı; başka bir ad seçin ya da var olan görevi düzenleyin.",
+  "cron.task_exists": "Bu adla bir planlı görev zaten var; üzerine yazılmadı. Başka bir ad seçin ya da var olan görevi düzenleyin.",
   "cron.read_failed": "Zamanlanmış görevler okunamadı.",
   "cron.write_failed": "Zamanlanmış görev kaydedilemedi.",
   "database.name_required": "Veritabanı adı gerekli.",
