@@ -95,7 +95,7 @@ internal sealed class ComponentSwapRecoveryWorker(
             var row = await db.InstalledComponents.FirstOrDefaultAsync(item => item.ComponentId == result.ComponentId, stoppingToken);
             var needsRepair = (result.Outcome == ComponentSwap.RecoveryOutcome.RolledBack && result.RuntimeNeedsRepair) || result.InPlaceRepair;
 
-            if (needsRepair && (row is null || !Directory.Exists(result.InstallDirectory)))
+            if (needsRepair && (row is null || !Directory.Exists(result.InstallDirectory) || !ComponentBootstrapper.HasProgramFiles(result.ComponentId, result.InstallDirectory)))
             {
                 // Geri konacak kurulum yok (başarısız ilk kurulum): servis geri getirilecek bir şey de yok.
                 ComponentSwap.CompleteRecovery(swapRoot, result.ComponentId);

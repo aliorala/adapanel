@@ -8,7 +8,7 @@ namespace AdaPanel.Infrastructure.Bootstrap;
 /// <summary>Bileşenin servisini/zamanlanmış görevini ve kurulum dizinindeki süreçleri durdurur (kurulum, geri alma ve açılış toparlama ortak kullanır).</summary>
 internal static class ComponentRuntimeControl
 {
-    internal static async Task StopAsync(string serviceName, string installDirectory, ILogger logger, CancellationToken cancellationToken)
+    internal static async Task StopAsync(string serviceName, string installDirectory, ILogger logger, CancellationToken cancellationToken, bool deleteTask = true)
     {
         if (!string.IsNullOrWhiteSpace(serviceName))
         {
@@ -28,9 +28,11 @@ internal static class ComponentRuntimeControl
             if (stopped.ExitCode != 0)
                 throw new AppException("software.process_failed", 500, 500, "Could not stop component service before replacing its files: " + serviceName);
 
-            // Zamanlanmış görev (Stalwart gibi) varsa durdur ve sil; yoksa sessizce geçer.
+            // Zamanlanmış görev (Stalwart gibi) varsa durdurulur; yoksa sessizce geçer. Silme yalnız istenirse yapılır:
+            // bilerek kapalı bir bileşenin görevi (ve yedek geri yüklemenin "schtasks /Run" yolu) silinmemelidir.
             await ProcessRunner.RunAsync("schtasks.exe", $"/End /TN \"{serviceName}\"", cancellationToken: cancellationToken);
-            await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{serviceName}\" /F", cancellationToken: cancellationToken);
+            if (deleteTask)
+                await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{serviceName}\" /F", cancellationToken: cancellationToken);
         }
 
         TryKillProcessesUnder(installDirectory, logger);
@@ -65,7 +67,8 @@ internal static class ComponentRuntimeControl
     }
 }
 
-internal enum RuntimeState { Missing, Stopped, Running, Transitioning }
+/// <summary>Unknown = durum OKUNAMADI (Missing değildir: yeniden kayıt yapılmaz, hata verilir).</summary>
+internal enum RuntimeState { Missing, Stopped, Running, Transitioning, Unknown }
 
 /// <summary>
 /// Servis/görev işlemlerinin TEK arayüzü. Kurtarma ve geri alma akışları buradan geçer; testler gerçek sc.exe/schtasks yerine
@@ -74,8 +77,12 @@ internal enum RuntimeState { Missing, Stopped, Running, Transitioning }
 internal interface IComponentRuntimeOps
 {
     Task StopAsync(string serviceName, string installDirectory, CancellationToken cancellationToken);
+    /// <summary>Servisi/görevi durdurur ama zamanlanmış görev kaydını SİLMEZ (bilerek kapalı tutulan bileşen için).</summary>
+    Task StopKeepingRegistrationAsync(string serviceName, string installDirectory, CancellationToken cancellationToken);
     Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken cancellationToken);
-    /// <summary>Servis "Stopped" olana kadar bekler. Süre dolarsa false (kayda DOKUNULMAZ).</summary>
+    /// <summary>YALNIZ Windows servisinin durumu (görevler dikkate alınmaz): Missing = böyle bir servis yok.</summary>
+    Task<RuntimeState> GetServiceStateAsync(string serviceName, CancellationToken cancellationToken);
+    /// <summary>Windows SERVİSİ "Stopped" olana kadar bekler (görev tabanlı bileşenler beklenmez). Süre dolarsa false (kayda DOKUNULMAZ).</summary>
     Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken cancellationToken);
     /// <summary>VAR OLAN servis/görev kaydını başlatır (kaydı silmez, yeniden oluşturmaz).</summary>
     Task StartExistingAsync(string serviceName, CancellationToken cancellationToken);
@@ -90,23 +97,49 @@ internal sealed class WindowsComponentRuntimeOps(ComponentBootstrapper owner, IL
     public Task StopAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
         => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken);
 
-    public async Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken cancellationToken)
+    public Task StopKeepingRegistrationAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
+        => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken, deleteTask: false);
+
+    public Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken cancellationToken)
+        => ReadStateAsync(serviceName, includeTask: true, cancellationToken);
+
+    public Task<RuntimeState> GetServiceStateAsync(string serviceName, CancellationToken cancellationToken)
+        => ReadStateAsync(serviceName, includeTask: false, cancellationToken);
+
+    /// <summary>YALNIZ OKUR. "Bulunamadı" (ObjectNotFound) Missing'dir; okunamayan her şey Unknown'dur.</summary>
+    private static async Task<RuntimeState> ReadStateAsync(string serviceName, bool includeTask, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(serviceName)) return RuntimeState.Missing;
+        var name = PowerShellQuoting.Escape(serviceName);
+        var taskPart = includeTask ? $$"""
+            try {
+                $t = Get-ScheduledTask -TaskName '{{name}}' -ErrorAction Stop
+                if ($t.State -eq 'Running') { 'STATE:Running' } else { 'STATE:Stopped' }
+                exit 0
+            } catch {
+                if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { 'STATE:Unknown'; exit 0 }
+            }
+            """ : string.Empty;
         var result = await ProcessRunner.RunPowerShellAsync($$"""
-            $ErrorActionPreference = 'SilentlyContinue'
-            $s = Get-Service -Name '{{PowerShellQuoting.Escape(serviceName)}}'
-            if ($s) { if ($s.Status -eq 'Running') { 'Running' } elseif ($s.Status -eq 'Stopped') { 'Stopped' } else { 'Transitioning' }; exit 0 }
-            $t = Get-ScheduledTask -TaskName '{{PowerShellQuoting.Escape(serviceName)}}'
-            if ($t) { if ($t.State -eq 'Running') { 'Running' } else { 'Stopped' }; exit 0 }
-            'Missing'
+            $ErrorActionPreference = 'Stop'
+            try {
+                $s = Get-Service -Name '{{name}}' -ErrorAction Stop
+                if ($s.Status -eq 'Running') { 'STATE:Running' } elseif ($s.Status -eq 'Stopped') { 'STATE:Stopped' } else { 'STATE:Transitioning' }
+                exit 0
+            } catch {
+                if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { 'STATE:Unknown'; exit 0 }
+            }
+            {{taskPart}}
+            'STATE:Missing'
             exit 0
             """, cancellationToken);
-        var text = result.StandardOutput.Trim();
-        return text.Contains("Running", StringComparison.Ordinal) ? RuntimeState.Running
-            : text.Contains("Transitioning", StringComparison.Ordinal) ? RuntimeState.Transitioning
-            : text.Contains("Stopped", StringComparison.Ordinal) ? RuntimeState.Stopped
-            : RuntimeState.Missing;
+        if (!result.Success) return RuntimeState.Unknown;
+        var text = result.StandardOutput;
+        return text.Contains("STATE:Running", StringComparison.Ordinal) ? RuntimeState.Running
+            : text.Contains("STATE:Transitioning", StringComparison.Ordinal) ? RuntimeState.Transitioning
+            : text.Contains("STATE:Stopped", StringComparison.Ordinal) ? RuntimeState.Stopped
+            : text.Contains("STATE:Missing", StringComparison.Ordinal) ? RuntimeState.Missing
+            : RuntimeState.Unknown;
     }
 
     public async Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken cancellationToken)
@@ -114,7 +147,7 @@ internal sealed class WindowsComponentRuntimeOps(ComponentBootstrapper owner, IL
         var until = DateTime.UtcNow + timeout;
         while (true)
         {
-            var state = await GetStateAsync(serviceName, cancellationToken);
+            var state = await GetServiceStateAsync(serviceName, cancellationToken);
             if (state is RuntimeState.Stopped or RuntimeState.Missing) return true;
             if (DateTime.UtcNow >= until) return false;
             await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);

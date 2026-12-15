@@ -173,19 +173,32 @@ public sealed class ComponentRecoveryTests : IDisposable
         public bool MeasureFails;
         public bool RegisterFails;
 
+        /// <summary>Görev tabanlı kayıtlar (Stalwart/memcached): Windows servisi DEĞİL; gerçek katmandaki gibi Stop = görevi sil.</summary>
+        public readonly HashSet<string> Tasks = [];
+        public bool Unreadable;
+
         public Task StopAsync(string serviceName, string installDirectory, CancellationToken ct)
         {
             Log.Add("stop"); OnStop?.Invoke(serviceName, installDirectory);
             if (!States.ContainsKey(serviceName)) return Task.CompletedTask;
-            States[serviceName] = StopDeletesRegistration ? RuntimeState.Missing : RuntimeState.Stopped;
-            if (StopDeletesRegistration) States.Remove(serviceName);
+            if (StopDeletesRegistration || Tasks.Contains(serviceName)) { States.Remove(serviceName); return Task.CompletedTask; }
+            States[serviceName] = RuntimeState.Stopped;
+            return Task.CompletedTask;
+        }
+        public Task StopKeepingRegistrationAsync(string serviceName, string installDirectory, CancellationToken ct)
+        {
+            Log.Add("stop-keep");
+            if (States.ContainsKey(serviceName)) States[serviceName] = RuntimeState.Stopped;
             return Task.CompletedTask;
         }
         public Task<RuntimeState> GetStateAsync(string serviceName, CancellationToken ct)
-            => Task.FromResult(States.GetValueOrDefault(serviceName, RuntimeState.Missing));
+            => Task.FromResult(Unreadable ? RuntimeState.Unknown : States.GetValueOrDefault(serviceName, RuntimeState.Missing));
+        public Task<RuntimeState> GetServiceStateAsync(string serviceName, CancellationToken ct)
+            => Task.FromResult(Tasks.Contains(serviceName) ? RuntimeState.Missing : States.GetValueOrDefault(serviceName, RuntimeState.Missing));
         public Task<bool> WaitStoppedAsync(string serviceName, TimeSpan timeout, CancellationToken ct)
         {
             Log.Add("wait");
+            if (Tasks.Contains(serviceName)) return Task.FromResult(true);
             if (!StopsInTime) return Task.FromResult(false);
             States[serviceName] = RuntimeState.Stopped;
             return Task.FromResult(true);
@@ -607,6 +620,209 @@ public sealed class ComponentRecoveryTests : IDisposable
 
         Assert.Equal(["postgresql-16-before-update-20260103.sql", "postgresql-16-before-update-20260104.sql"],
             Directory.GetFiles(dir).Select(Path.GetFileName).Order().ToArray());
+    }
+
+    // ---- Tur 3 / Engel 1: "files-restored" günlüğü bileşeni kilitlemez ----
+    private static readonly ComponentManifestItemDto Maria = new() { Id = "mariadb-11", Type = "zip", DisplayName = "MariaDB 11", ServiceName = "AdaMariaDB" };
+
+    private Task ApplyTo(ComponentBootstrapper bootstrapper, ComponentManifestItemDto component, string dir, ComponentBootstrapper.StagedReplacementOutcome outcome,
+        Func<Task> activate, Func<Task>? restore = null)
+        => bootstrapper.ApplyStagedReplacementAsync(component, dir, outcome,
+            staging => { Write(staging, "bin/server.exe", "NEW binary"); return Task.CompletedTask; },
+            ct => Task.CompletedTask, activate,
+            restore ?? (() => bootstrapper.RestorePreviousRuntimeAsync(component, dir, "", true, default)), default);
+
+    [Fact]
+    public async Task Remove_keeping_data_then_reinstall_whose_service_step_fails_can_be_installed_again_and_the_data_and_password_stay()
+    {
+        var dir = Path.Combine(root, "runtimes", "mariadb", "11");
+        Write(dir, "bin/server.exe", "OLD"); Write(dir, "data/customer.ibd", "customer rows");
+        AddRow("mariadb-11", dir, "keep-me-secret", "11.4.2");
+        var bootstrapper = Create(); bootstrapper.Runtime = new FakeRuntime();
+        await bootstrapper.RemoveAsync("mariadb-11", null, null);
+        Assert.False(File.Exists(Path.Combine(dir, "bin", "server.exe")));
+
+        var first = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ApplyTo(bootstrapper, Maria, dir, new ComponentBootstrapper.StagedReplacementOutcome(), () => throw new InvalidOperationException("service step failed")));
+        Assert.Equal("service step failed", first.Message);
+        Assert.Empty(Directory.Exists(SwapJournals) ? Directory.GetFiles(SwapJournals) : []);
+        Assert.Equal("customer rows", File.ReadAllText(Path.Combine(dir, "data", "customer.ibd")));
+
+        await ApplyTo(bootstrapper, Maria, dir, new ComponentBootstrapper.StagedReplacementOutcome(), () => Task.CompletedTask);
+
+        Assert.Equal("customer rows", File.ReadAllText(Path.Combine(dir, "data", "customer.ibd")));
+        Assert.Equal("NEW binary", File.ReadAllText(Path.Combine(dir, "bin", "server.exe")));
+        Assert.Equal("keep-me-secret", bootstrapper.ReadPreservedState("mariadb-11")!.GeneratedPassword);
+    }
+
+    [Fact]
+    public async Task When_the_new_version_fails_and_the_old_one_will_not_start_either_the_component_can_still_be_reinstalled_and_removed()
+    {
+        SeedRedis();
+        AddRow("redis", Install, "", "5.0.14");
+        var bootstrapper = Create(); bootstrapper.Runtime = new FakeRuntime { StartFails = true, States = { ["AdaRedis"] = RuntimeState.Stopped }, StopsInTime = true };
+        var outcome = new ComponentBootstrapper.StagedReplacementOutcome();
+
+        await Assert.ThrowsAsync<AppException>(() => ApplyTo(bootstrapper, RedisSvc, Install, outcome,
+            () => throw new InvalidOperationException("new unhealthy"), () => throw new IOException("old would not start")));
+        Assert.Contains("files-restored", File.ReadAllText(Directory.GetFiles(SwapJournals, "*.json").Single()));
+
+        // Yeni kurulum günlüğü devralır (dosya ve veri yerinde, silinmez).
+        await ApplyTo(bootstrapper, RedisSvc, Install, new ComponentBootstrapper.StagedReplacementOutcome(), () => Task.CompletedTask);
+        Assert.Equal("customer cache data", File.ReadAllText(Path.Combine(Install, "data", "dump.rdb")));
+        Assert.Empty(Directory.GetFiles(SwapJournals));
+
+        // Kaldırma da 409 vermez.
+        var other = Path.Combine(root, "runtimes", "redis");
+        var stuck = ComponentSwap.Begin(SwapJournals, "redis", Install, "AdaRedis");
+        Write(stuck.StagingDirectory, "bin/redis-server.exe", "NEW");
+        stuck.MarkRuntimeStopping();
+        stuck.Activate(["data"]);
+        Assert.Equal("software.update_pending_recovery", (await Assert.ThrowsAsync<AppException>(() => bootstrapper.RemoveAsync("redis", null, null))).MessageKey);
+        stuck.Rollback(); // files-restored
+        await bootstrapper.RemoveAsync("redis", null, null);
+        Assert.Equal("customer cache data", File.ReadAllText(Path.Combine(other, "data", "dump.rdb")));
+    }
+
+    [Fact]
+    public void A_folder_with_only_kept_data_has_no_program_and_so_no_service_to_restore()
+    {
+        Write(Install, "data/dump.rdb", "x");
+        Assert.False(ComponentBootstrapper.HasProgramFiles("redis", Install));
+        Write(Install, "bin/redis-server.exe", "p");
+        Assert.True(ComponentBootstrapper.HasProgramFiles("redis", Install));
+    }
+
+    [Fact]
+    public async Task Restoring_a_data_only_folder_does_not_fail_looking_for_an_executable()
+    {
+        Write(Install, "data/dump.rdb", "x");
+        var fake = new FakeRuntime(); var bootstrapper = Create(); bootstrapper.Runtime = fake;
+
+        await bootstrapper.RestorePreviousRuntimeAsync(RedisSvc, Install, "", true, default);
+
+        Assert.Empty(fake.Log);
+    }
+
+    // ---- Engel 2: görev tabanlı bileşen kaldırılırken 2 dk beklenmez ----
+    [Fact]
+    public async Task Removing_a_task_based_component_never_waits_for_a_windows_service_that_does_not_exist()
+    {
+        var name = "AdaTestTask-" + Guid.NewGuid().ToString("N");
+        var fake = new FakeRuntime { Tasks = { name }, States = { [name] = RuntimeState.Running } };
+        var bootstrapper = Create(); bootstrapper.Runtime = fake;
+
+        await bootstrapper.TryRemoveServiceAsync(name, default).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.DoesNotContain("wait", fake.Log);
+    }
+
+    // ---- Engel 3: bilerek kapalı görev silinmez ----
+    private static readonly ComponentManifestItemDto Stalwart = new() { Id = "stalwart-mail", Type = "zip", DisplayName = "Stalwart", ServiceName = "AdaStalwart" };
+
+    [Fact]
+    public async Task A_deliberately_stopped_task_is_left_alone_and_a_re_registration_is_stopped_without_deleting_the_task()
+    {
+        var dir = Path.Combine(root, "runtimes", "stalwart");
+        Write(dir, "bin/stalwart.exe", "p"); Write(dir, "data/mail.db", "m");
+        var kept = new FakeRuntime { Tasks = { "AdaStalwart" }, States = { ["AdaStalwart"] = RuntimeState.Stopped } };
+        var a = Create(); a.Runtime = kept;
+        await a.RestorePreviousRuntimeAsync(Stalwart, dir, "", startIfStopped: false, default);
+        Assert.Equal(RuntimeState.Stopped, kept.States["AdaStalwart"]);
+        Assert.DoesNotContain("start-existing", kept.Log);
+
+        var deleted = new FakeRuntime { Tasks = { "AdaStalwart" } };
+        deleted.States.Clear();
+        var b = Create(); b.Runtime = deleted;
+        await b.RestorePreviousRuntimeAsync(Stalwart, dir, "", startIfStopped: false, default);
+
+        Assert.Equal(["register", "stop-keep"], deleted.Log);
+        Assert.Equal(RuntimeState.Stopped, deleted.States["AdaStalwart"]); // kayıt duruyor: schtasks /Run çalışır
+    }
+
+    [Fact]
+    public async Task The_real_stop_deletes_a_task_so_the_fake_makes_the_difference_visible()
+    {
+        var fake = new FakeRuntime { Tasks = { "AdaStalwart" }, States = { ["AdaStalwart"] = RuntimeState.Running } };
+        await fake.StopAsync("AdaStalwart", root, default);
+        Assert.False(fake.States.ContainsKey("AdaStalwart"));
+    }
+
+    // ---- Küçükler ----
+    [Fact]
+    public async Task An_unreadable_state_is_not_Missing_nothing_is_re_registered_and_an_error_is_raised()
+    {
+        SeedRedis();
+        var fake = new FakeRuntime { Unreadable = true }; var bootstrapper = Create(); bootstrapper.Runtime = fake;
+
+        await Assert.ThrowsAsync<AppException>(() => bootstrapper.RestorePreviousRuntimeAsync(RedisSvc, Install, "", true, default));
+
+        Assert.Empty(fake.Log);
+    }
+
+    [Fact]
+    public void Recovery_re_reads_the_journal_after_it_got_the_lock_so_a_journal_finished_meanwhile_is_not_replayed()
+    {
+        DieAfterSwap();
+        var journal = ComponentSwap.JournalPathFor(SwapJournals, "redis");
+
+        var results = ComponentSwap.RecoverAll(SwapJournals, null, _ => { File.Delete(journal); return null; });
+
+        Assert.Empty(results);
+        Assert.False(File.Exists(journal));
+    }
+
+    [Fact]
+    public async Task A_service_stop_that_fails_at_startup_still_restarts_the_version_in_place_and_keeps_the_journal()
+    {
+        AddRow("redis", Install, "", "5.0.14");
+        DieAfterSwap();
+        var repaired = 0;
+
+        await Worker(out _).RecoverAsync(default, repair: (_, _, _) => { repaired++; return Task.CompletedTask; },
+            runtime: new FakeRuntime { OnStop = (_, _) => throw new AppException("software.process_failed") });
+
+        Assert.Equal(1, repaired);
+        Assert.Single(Directory.GetFiles(SwapJournals, "*.json"));
+        Assert.Equal("NEW binary", File.ReadAllText(Path.Combine(Install, "bin", "redis-server.exe")));
+        Assert.Equal(ComponentInstallStatus.Installed, (await db.InstalledComponents.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task A_lock_during_an_in_session_rollback_starts_the_version_in_place_instead_of_leaving_the_component_down()
+    {
+        SeedRedis();
+        var restored = 0;
+        FileStream? held = null;
+        try
+        {
+            var error = await Assert.ThrowsAsync<AppException>(() => ApplyTo(Create(), RedisSvc, Install, new ComponentBootstrapper.StagedReplacementOutcome(),
+                () =>
+                {
+                    held = new FileStream(Path.Combine(Install, "bin", "server.exe"), FileMode.Open, FileAccess.Read, FileShare.None);
+                    throw new InvalidOperationException("new unhealthy");
+                },
+                () => { restored++; return Task.CompletedTask; }));
+            Assert.Equal("software.update_rollback_failed", error.MessageKey);
+        }
+        finally { held?.Dispose(); }
+
+        Assert.Equal(1, restored);
+        Assert.Single(Directory.GetFiles(SwapJournals, "*.json"));
+    }
+
+    [Fact]
+    public async Task The_real_runtime_layer_reads_the_state_of_an_existing_service_and_of_a_missing_one_without_changing_anything()
+    {
+        var ops = new WindowsComponentRuntimeOps(null!, NullLogger.Instance);
+
+        var existing = await ops.GetServiceStateAsync("EventLog", default);
+        var missingService = await ops.GetServiceStateAsync("AdaNoSuch-" + Guid.NewGuid().ToString("N"), default);
+        var missingAny = await ops.GetStateAsync("AdaNoSuch-" + Guid.NewGuid().ToString("N"), default);
+
+        Assert.True(existing is RuntimeState.Running or RuntimeState.Stopped, existing.ToString());
+        Assert.Equal(RuntimeState.Missing, missingService);
+        Assert.Equal(RuntimeState.Missing, missingAny);
     }
 
     // ---- Küçük: veri silme yanıtı ----

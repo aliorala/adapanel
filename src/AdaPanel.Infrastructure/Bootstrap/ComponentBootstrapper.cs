@@ -1036,7 +1036,10 @@ public sealed class ComponentBootstrapper(
                         // Roundcube bağlantıları yeni sürüm HAZIRLANDIKTAN sonra sökülür (hazırlık düşerse canlı site bozulmasın).
                         if (component.Id.Equals("roundcube", StringComparison.OrdinalIgnoreCase) && Directory.Exists(installDirectory))
                             ComponentWebPublication.DetachRoundcubeAssets(installDirectory);
-                        return Runtime.StopAsync(component.ServiceName, installDirectory, ct);
+                        // Bilerek kapalı bileşenin zamanlanmış görevi silinmez (yedek geri yükleme "schtasks /Run" yolunu kullanır).
+                        return stagedOutcome.ServiceWasRunning
+                            ? Runtime.StopAsync(component.ServiceName, installDirectory, ct)
+                            : Runtime.StopKeepingRegistrationAsync(component.ServiceName, installDirectory, ct);
                     },
                     activateAsync: async () =>
                     {
@@ -1589,6 +1592,31 @@ public sealed class ComponentBootstrapper(
         return (state?.GeneratedPassword ?? string.Empty, state);
     }
 
+    /// <summary>Klasörde çalıştırılabilir program var mı (korunan veri klasörleri sayılmaz). Yalnız veri kaldıysa false.</summary>
+    internal static bool HasProgramFiles(string componentId, string installDirectory)
+    {
+        if (!Directory.Exists(installDirectory)) return false;
+        var skip = ComponentDataPolicy.UserDataPaths(componentId).Concat(DataDirectoriesToPreserve(componentId))
+            .Select(path => path.Replace('/', '\\').Trim('\\')).ToArray();
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory));
+        var pending = new Stack<string>([root]);
+        string[] extensions = [".exe", ".dll", ".phar", ".php", ".bat", ".cmd", ".jar"];
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                var relative = Path.GetRelativePath(root, entry);
+                if (skip.Any(path => relative.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+                                     relative.StartsWith(path + "\\", StringComparison.OrdinalIgnoreCase))) continue;
+                if (Directory.Exists(entry)) pending.Push(entry);
+                else if (extensions.Contains(Path.GetExtension(entry), StringComparer.OrdinalIgnoreCase)) return true;
+            }
+        }
+
+        return false;
+    }
+
     private IComponentRuntimeOps? runtimeOps;
 
     /// <summary>Servis/görev işlemleri. Üretimde Windows, testlerde sahte uygulama.</summary>
@@ -1617,6 +1645,13 @@ public sealed class ComponentBootstrapper(
     internal async Task RestorePreviousRuntimeAsync(
         ComponentManifestItemDto component, string installDirectory, string password, bool startIfStopped, CancellationToken cancellationToken)
     {
+        // Klasörde program yoksa (yalnız korunan veri) geri getirilecek servis de yoktur: FindExecutable hatası onarımı düşürmesin.
+        if (!HasProgramFiles(component.Id, installDirectory))
+        {
+            logger.LogInformation("{ComponentId}: no program files in '{Directory}' (data only); there is no service to restore.", component.Id, installDirectory);
+            return;
+        }
+
         var service = component.ServiceName;
         var state = await Runtime.GetStateAsync(service, cancellationToken);
         if (state == RuntimeState.Transitioning)
@@ -1624,6 +1659,10 @@ public sealed class ComponentBootstrapper(
             await Runtime.WaitStoppedAsync(service, TimeSpan.FromMinutes(3), cancellationToken);
             state = await Runtime.GetStateAsync(service, cancellationToken);
         }
+
+        if (state == RuntimeState.Unknown)
+            throw new AppException("software.process_failed", 500, 500,
+                $"The state of '{service}' could not be read, so it was neither started nor re-registered (an existing registration is never overwritten blindly).");
 
         if (state != RuntimeState.Missing)
         {
@@ -1645,7 +1684,7 @@ public sealed class ComponentBootstrapper(
         if (startIfStopped)
             await Runtime.MeasureAsync(component, installDirectory, password, strict: true, cancellationToken);
         else if (!string.IsNullOrWhiteSpace(service))
-            await Runtime.StopAsync(service, installDirectory, cancellationToken); // bilerek kapalıydı: yeniden kayıt başlattıysa tekrar durdur
+            await Runtime.StopKeepingRegistrationAsync(service, installDirectory, cancellationToken); // bilerek kapalıydı; görev SİLİNMEZ: yeniden kayıt başlattıysa tekrar durdur
     }
 
     internal sealed class StagedReplacementOutcome
@@ -1675,7 +1714,7 @@ public sealed class ComponentBootstrapper(
         Func<Task> restoreOldAsync,
         CancellationToken cancellationToken)
     {
-        var hadPrevious = Directory.Exists(installDirectory);
+        var hadPrevious = Directory.Exists(installDirectory) && HasProgramFiles(component.Id, installDirectory);
         var priorState = hadPrevious ? await Runtime.GetStateAsync(component.ServiceName, cancellationToken) : RuntimeState.Running;
         outcome.ServiceWasRunning = priorState != RuntimeState.Stopped;
         var swap = ComponentSwap.Begin(SwapJournalRoot(), component.Id, installDirectory, component.ServiceName, outcome.ServiceWasRunning);
@@ -1750,7 +1789,15 @@ public sealed class ComponentBootstrapper(
             try { await stopRuntimeAsync(CancellationToken.None); }
             catch (Exception stopError) { logger.LogWarning(stopError, "Stopping the new {ComponentId} runtime failed before rollback.", component.Id); }
 
-            swap.Rollback();
+            try { swap.Rollback(); }
+            catch (Exception undoError) when (undoError is ComponentSwap.FilesInUseException || undoError.InnerException is ComponentSwap.FilesInUseException)
+            {
+                // Dosyalar kilitli: geri taşıma yapılamadı, yeni sürüm yerinde duruyor. Servis durdurulmuştu: yerindeki sürüm
+                // başlatılıp ölçülür (en azından bileşen kapalı kalmasın); günlük kalır, açılışta geri alma yeniden denenir.
+                try { await restoreOldAsync(); }
+                catch (Exception inPlaceError) { logger.LogWarning(inPlaceError, "Starting the version in place failed for {ComponentId}.", component.Id); }
+                throw;
+            }
             filesRestored = true;
             if (hadPrevious) await restoreOldAsync();
             // Servis geri geldi ve ölçüldü: ANCAK ŞİMDİ günlük silinir (öncesinde panel ölürse açılışta sürdürülür).
@@ -5726,6 +5773,8 @@ public sealed class ComponentBootstrapper(
     private bool HasPendingRecovery(string componentId)
     {
         var id = componentId.Trim().ToLowerInvariant();
+        // Dosyalar zaten yerinde ("files-restored"): yeni kurulum/kaldırma günlüğü DEVRALIR. 409 yalnız taşıma yarımken kalır.
+        ComponentSwap.TryTakeOverRestored(SwapJournalRoot(), id);
         return File.Exists(ComponentSwap.JournalPathFor(SwapJournalRoot(), id)) ||
             (Directory.Exists(PreservationJournalRoot()) &&
              Directory.EnumerateFiles(PreservationJournalRoot(), id + "-*.json").Any());
@@ -5812,9 +5861,15 @@ public sealed class ComponentBootstrapper(
     internal Task StopManagedRuntimeAsync(string serviceName, string installDirectory, CancellationToken cancellationToken)
         => ComponentRuntimeControl.StopAsync(serviceName, installDirectory, logger, cancellationToken);
 
-    private async Task TryRemoveServiceAsync(string serviceName, CancellationToken cancellationToken)
+    internal async Task TryRemoveServiceAsync(string serviceName, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return;
+        }
+
+        // Windows servisi YOKSA (görev tabanlı Stalwart/memcached) beklenecek ve silinecek bir şey de yok: 2 dk beklenmez.
+        if (await Runtime.GetServiceStateAsync(serviceName, cancellationToken) == RuntimeState.Missing)
         {
             return;
         }

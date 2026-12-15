@@ -75,6 +75,7 @@ internal sealed class ComponentSwap
     {
         Directory.CreateDirectory(journalRoot);
         var path = JournalPathFor(journalRoot, componentId);
+        TryTakeOverRestored(journalRoot, componentId);
         if (File.Exists(path))
             throw new AppException("software.update_pending_recovery", 409, 409,
                 $"Component={componentId}\r\nJournal={path}");
@@ -99,6 +100,22 @@ internal sealed class ComponentSwap
 
         swap.Save();
         return swap;
+    }
+
+    /// <summary>
+    /// "files-restored" günlüğü: dosyalar ve veri yerinde, yalnız servisin geri gelmesi bekliyordu. Yeni kurulum/kaldırma bu günlüğü
+    /// DEVRALIR (günlük silinir; dosyaya ve veriye dokunulmaz). Taşıma yarımken (başka evre) günlük kalır ve 409 sürer.
+    /// </summary>
+    internal static bool TryTakeOverRestored(string journalRoot, string componentId)
+    {
+        var path = JournalPathFor(journalRoot, componentId);
+        if (!File.Exists(path)) return false;
+        JournalState? state;
+        try { state = JsonSerializer.Deserialize<JournalState>(File.ReadAllText(path), JsonOptions); }
+        catch (Exception) { return false; }
+        if (state is null || state.Phase != "files-restored") return false;
+        File.Delete(path);
+        return true;
     }
 
     /// <summary>Servis durdurulmaya BAŞLANIYOR: bundan sonra bir ölüm, açılışta servisin yeniden kurulmasını gerektirir.</summary>
@@ -327,6 +344,16 @@ internal sealed class ComponentSwap
             if (state is null) continue;
 
             using var lease = acquire?.Invoke(state.ComponentId);
+            // Kilit beklerken günlük başka bir işlemle değişmiş/silinmiş olabilir: kilitten SONRA yeniden oku.
+            if (!File.Exists(path)) continue;
+            try { state = JsonSerializer.Deserialize<JournalState>(File.ReadAllText(path), JsonOptions); }
+            catch (Exception exception)
+            {
+                results.Add(new RecoveryResult(Path.GetFileNameWithoutExtension(path), RecoveryOutcome.Failed,
+                    $"The component update journal '{path}' is unreadable and was left in place: {exception.Message}", true));
+                continue;
+            }
+            if (state is null) continue;
             try
             {
                 if (state.Phase == "committed")
@@ -358,9 +385,14 @@ internal sealed class ComponentSwap
                 }
 
                 // Önce servis/görev durdurulur: çalışan süreç dosyaları kilitler ve eski servis yeni klasörden çalışıyor olabilir.
-                stopRuntime?.Invoke(state);
                 try
                 {
+                    try { stopRuntime?.Invoke(state); }
+                    catch (Exception stopError) when (stopError is not OperationCanceledException)
+                    {
+                        // Servis 30 sn'de durmadı: dosyalar taşınamaz; yerindeki sürüm yeniden kaydedilip ölçülür, günlük kalır.
+                        throw new FilesInUseException($"the service could not be stopped ({stopError.Message}), so nothing was moved.");
+                    }
                     ReverseMoves(state, path);
                 }
                 catch (FilesInUseException exception)
