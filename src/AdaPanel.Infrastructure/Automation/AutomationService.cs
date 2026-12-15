@@ -236,7 +236,18 @@ public sealed class AutomationService(
     {
         // Süresi dolmuş brute-force engellerini temizle. Paylaşılan kilit reentrant
         // olmadığından bu çağrı exclusive bloğun dışında kalmalı.
-        await bruteForceProtection.CleanupExpiredBansAsync(cancellationToken);
+        //
+        // HATA KORUMALI: nöbetçinin İLK adımıydı ve korumasızdı; burada fırlayan tek bir hata (kilitli
+        // veritabanı vb.) turun GERİSİNİ (hata bildirimi, izleme örneği, bütün uyarılar, DNS nöbetçisi)
+        // hiç çalıştırmıyordu ve her dakika aynı şekilde tekrarlanıyordu.
+        try
+        {
+            await bruteForceProtection.CleanupExpiredBansAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Suresi dolan brute-force engelleri temizlenemedi; nobetci turu devam ediyor.");
+        }
 
         // Bekleyen hata bildirimlerini gönder ve eskileri temizle. Exclusive bloğun DIŞINDA:
         // ağ çağrısı içeriyor ve paylaşılan kilit reentrant değil — kilidi ağ beklerken tutmak
@@ -1424,8 +1435,25 @@ public sealed class AutomationService(
 
         // Disk doluluk
         var threshold = Math.Clamp(state.DiskUsageThresholdPercent, 50, 99);
-        var overview = await systemMonitoringService.GetOverviewAsync(cancellationToken);
-        foreach (var disk in overview.Disks.Where(SystemMetricValidity.Disk))
+        // İZLEME VERİSİ OKUNAMAZSA bütün uyarılar susmaz: yalnız disk/RAM uyarıları üretilemez. Bu "disk
+        // dolu değil" DEMEK DEĞİLDİR (ölçülemedi ≠ sağlam): ayrıca açık bir uyarı üretilir.
+        AdaPanel.Core.Dtos.System.SystemOverviewDto? overview = null;
+        try
+        {
+            overview = await systemMonitoringService.GetOverviewAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(exception, "Izleme verisi okunamadi; disk/RAM uyarilari bu turda uretilemedi.");
+            alerts.Add((
+                "monitoring-unreadable",
+                "AdaPanel uyari: izleme verisi okunamiyor",
+                "Sunucu izleme verisi okunamadi; disk ve RAM doluluk uyarilari uretilemiyor (diger uyarilar calismaya devam eder). " +
+                "Bu 'disk/RAM sorunsuz' anlamina GELMEZ. Izleme ekranini kontrol edin. Hata: " +
+                SecretRedactor.Redact(exception.Message)));
+        }
+
+        foreach (var disk in (overview?.Disks ?? []).Where(SystemMetricValidity.Disk))
         {
             if (disk.UsagePercent >= threshold)
             {
@@ -1439,7 +1467,7 @@ public sealed class AutomationService(
 
         // RAM (bellek) doluluk
         var memoryThreshold = Math.Clamp(state.MemoryUsageThresholdPercent, 50, 99);
-        if (SystemMetricValidity.Memory(overview) && overview.MemoryUsagePercent >= memoryThreshold)
+        if (overview is not null && SystemMetricValidity.Memory(overview) && overview.MemoryUsagePercent >= memoryThreshold)
         {
             alerts.Add((
                 "memory",
