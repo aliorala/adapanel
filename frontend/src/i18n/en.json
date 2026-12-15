@@ -1058,6 +1058,7 @@
   "database.remote_enabled": "Remote database access enabled.",
   "database.remote_disabled": "Remote database access disabled.",
   "database.remote_firewall_failed": "Could not apply the firewall rule.",
+  "database.remote_closed_meanwhile": "Remote access was closed while this request was running; the older request did not write the rule and the port stays closed. Re-enable it if needed.",
   "database.remote_allowed_ip_unsupported": "An IP cannot be typed on this screen: the port opens to the addresses in each database user's own remote access record. Change the address in that user's setting, then enable remote access.",
   "database.remote_saved": "Remote access setting applied.",
   "database.remote_invalid_origin": "Invalid source. Enter an IP (88.1.2.3), a CIDR network (10.0.0.0/8) or a pattern (192.168.1.%); host names are not accepted.",

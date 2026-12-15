@@ -164,6 +164,7 @@
   "database.dump_tool_missing": "The database dump tool was not found in the installation directories.",
   "database.dump_failed": "The database SQL backup could not be created.",
   "database.restore_failed": "The database SQL backup could not be restored.",
+  "database.remote_closed_meanwhile": "Remote access was closed while this request was running; the older request did not write the rule and the port stays closed. Re-enable it if needed.",
   "database.dump_targets_other_database": "This SQL dump can write to a database other than the requested one, or its write scope could not be determined; nothing was executed.",
   "database.remote_allowed_ip_unsupported": "An IP cannot be typed on this screen: the port opens to the addresses in each database user's own remote access record. Change the address in that user's setting, then enable remote access.",
   "database.restore_not_started": "The SQL import did not start: the database server could not be reached or the login was rejected. No SQL ran and the database was not locked; fix the setting and try again.",

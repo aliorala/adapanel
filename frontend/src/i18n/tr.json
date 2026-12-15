@@ -1058,6 +1058,7 @@
   "database.remote_enabled": "Uzak veritabanı erişimi açıldı.",
   "database.remote_disabled": "Uzak veritabanı erişimi kapatıldı.",
   "database.remote_firewall_failed": "Güvenlik duvarı kuralı uygulanamadı.",
+  "database.remote_closed_meanwhile": "Bu işlem sürerken uzak erişim kapatıldı; eski istek kuralı yazmadı ve port kapalı kaldı. Gerekirse uzak erişimi yeniden açın.",
   "database.remote_allowed_ip_unsupported": "Bu ekrandan IP yazılamaz: port, veritabanı kullanıcılarının kendi uzak erişim kayıtlarındaki adreslere açılır. Adresi kullanıcının ayarından değiştirin, sonra uzak erişimi açın.",
   "database.remote_saved": "Uzak erişim ayarı uygulandı.",
   "database.remote_invalid_origin": "Geçersiz kaynak. IP (88.1.2.3), CIDR (10.0.0.0/8) ya da desen (192.168.1.%) yazın; alan adı kabul edilmez.",
