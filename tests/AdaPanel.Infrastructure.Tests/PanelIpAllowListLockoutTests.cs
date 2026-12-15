@@ -162,4 +162,16 @@ public sealed class PanelIpAllowListLockoutTests : IDisposable
         Assert.True(ayarlar.HasIpRestrictions); // kısıt geçerli sayılır, "kısıt yok" gibi görünmez
         Assert.True(ayarlar.WithCaller("1.2.3.4").StoredListCorrupt);
     }
+
+    [Fact]
+    public async Task SavingAnEmptyList_IsRefused_WhileTheStoredListIsCorrupt()
+    {
+        db.Settings.Add(new AdaPanel.Core.Entities.PanelSetting { Key = PanelSettingKeys.AllowedIpAddresses, Value = "bozuk-adres", UpdatedAtUtc = DateTime.UtcNow });
+        await db.SaveChangesAsync();
+
+        var hata = await Assert.ThrowsAsync<AdaPanel.Core.Common.AppException>(() => servis.UpdateSettingsAsync(
+            Istek(), Guid.NewGuid(), "203.0.113.9"));
+        Assert.Equal("security.stored_list_corrupt", hata.MessageKey);
+        Assert.Equal("bozuk-adres", db.Settings.Single(x => x.Key == PanelSettingKeys.AllowedIpAddresses).Value);
+    }
 }

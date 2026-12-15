@@ -42,11 +42,40 @@ internal static class SiteLogFields
             var configuration = serverManager.GetType().GetMethod("GetApplicationHostConfiguration", Type.EmptyTypes)?.Invoke(serverManager, null);
             var section = configuration?.GetType().GetMethod("GetSection", [typeof(string)])?.Invoke(configuration, ["system.applicationHost/log"]);
             var value = section?.GetType().GetMethod("GetAttributeValue", [typeof(string)])?.Invoke(section, ["centralLogFileMode"]);
-            return value?.ToString();
+            return NormalizeCentralMode(value);
         }
         catch (Exception exception) when (exception is TargetInvocationException or MissingMemberException or InvalidCastException or ArgumentException or AmbiguousMatchException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// IIS <c>GetAttributeValue</c> numaralandırmayı AD değil SAYI olarak döndürür (0 Site, 1 CentralBinary, 2 CentralW3C;
+    /// bkz. FtpService.cs numaralandırma okumaları). Sayı (int/long/metin sayı) ve ad birlikte kabul edilir;
+    /// tanınmayan değer null (okunamadı) olur.
+    /// </summary>
+    internal static string? NormalizeCentralMode(object? value)
+    {
+        static string? FromNumber(long number) => number switch { 0 => "Site", 1 => "CentralBinary", 2 => "CentralW3C", _ => null };
+
+        switch (value)
+        {
+            case null:
+                return null;
+            case string text:
+                text = text.Trim();
+                if (long.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                    return FromNumber(parsed);
+                return new[] { "Site", "CentralBinary", "CentralW3C" }
+                    .FirstOrDefault(name => string.Equals(name, text, StringComparison.OrdinalIgnoreCase));
+            case Enum enumValue:
+                return NormalizeCentralMode(enumValue.ToString());
+            case IConvertible convertible when value is not bool and not char:
+                try { return FromNumber(convertible.ToInt64(System.Globalization.CultureInfo.InvariantCulture)); }
+                catch (Exception exception) when (exception is FormatException or InvalidCastException or OverflowException) { return null; }
+            default:
+                return null;
         }
     }
 

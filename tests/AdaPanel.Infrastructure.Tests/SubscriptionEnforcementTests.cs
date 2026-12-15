@@ -476,6 +476,20 @@ public sealed class SubscriptionEnforcementTests : IDisposable
     }
 
     [Fact]
+    public async Task Yeni_kayit_eklenirken_suresi_dolanlar_supurulur()
+    {
+        UsageTrafficCache.Clear();
+        var kisa = TimeSpan.FromMilliseconds(1);
+        for (var i = 0; i < 5; i++)
+            await UsageTrafficCache.GetAsync("supur-" + i, _ => Task.FromResult((1L, true)), CancellationToken.None, kisa);
+        await Task.Delay(30);
+
+        await UsageTrafficCache.GetAsync("supur-yeni", _ => Task.FromResult((1L, true)), CancellationToken.None, kisa);
+
+        Assert.Equal(1, UsageTrafficCache.Count);
+    }
+
+    [Fact]
     public async Task Iki_farkli_musteri_karismaz()
     {
         var siteler = new[] { "ornek" };

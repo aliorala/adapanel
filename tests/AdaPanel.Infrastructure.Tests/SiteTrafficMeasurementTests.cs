@@ -224,7 +224,7 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
     }
 
     // Sunucu geneli kip system.applicationHost/log bölümündedir (sitenin LogFile'ında DEĞİL).
-    public sealed class SahteBolum(string? deger, bool patlat = false)
+    public sealed class SahteBolum(object? deger, bool patlat = false)
     {
         public object GetAttributeValue(string ad)
         {
@@ -260,6 +260,67 @@ public sealed class SiteTrafficMeasurementTests : IDisposable
 
         Assert.Equal(mod, SiteLogFields.ReadCentralMode(yonetici));
         Assert.Equal(beklenen, SiteLogFields.Read(site, SiteLogFields.ReadCentralMode(yonetici)).ToString());
+    }
+
+    [Theory]
+    [InlineData(0, "Site")]
+    [InlineData(1, "CentralBinary")]
+    [InlineData(2, "CentralW3C")]
+    [InlineData(0L, "Site")]
+    [InlineData(2L, "CentralW3C")]
+    [InlineData("0", "Site")]
+    [InlineData("2", "CentralW3C")]
+    [InlineData("Site", "Site")]
+    [InlineData("centralw3c", "CentralW3C")]
+    [InlineData(7, null)]
+    [InlineData("bilinmeyen", null)]
+    [InlineData(null, null)]
+    public void CentralMode_AcceptsIisNumbersAndNames(object? deger, string? beklenen)
+    {
+        // IIS GetAttributeValue numaralandırmayı SAYI döndürür: sıradan (Site) bir sunucu "LoggingUnavailable" olmamalı.
+        Assert.Equal(beklenen, SiteLogFields.NormalizeCentralMode(deger));
+    }
+
+    [Fact]
+    public void RealisticIisNumericValue_DoesNotMakeNormalSitesUnavailable()
+    {
+        var yonetici = new SahteYonetici(new SahteBolum(0));
+        var site = new SahteSite();
+        site.LogFile.LogExtFileFlags |= SahteBayraklar.BytesSent;
+        Assert.Equal(SiteLogFields.State.Ok, SiteLogFields.Read(site, SiteLogFields.ReadCentralMode(yonetici)));
+    }
+
+    // Canlı sunucuda ölçülen biçim: centralLogFileMode Int32 0; LogFormat özelliği numaralandırma adı "W3c"
+    // (küçük c), W3C = 2; Enabled true; BytesSent açık.
+    public enum CanliLogFormat { Iis = 0, Ncsa = 1, W3c = 2, Binary = 3 }
+
+    public sealed class CanliLogFile
+    {
+        public bool Enabled { get; set; } = true;
+        public CanliLogFormat LogFormat { get; set; } = CanliLogFormat.W3c;
+        public SahteBayraklar LogExtFileFlags { get; set; } = SahteBayraklar.Date | SahteBayraklar.Time | SahteBayraklar.BytesSent;
+    }
+
+    public sealed class CanliSite
+    {
+        public CanliLogFile LogFile { get; } = new();
+    }
+
+    [Fact]
+    public void LiveShapedIis_Int32Zero_W3c_BytesSent_IsOk()
+    {
+        var yonetici = new SahteYonetici(new SahteBolum(0));       // Int32 0
+        Assert.IsType<int>(0);
+        Assert.Equal("Site", SiteLogFields.ReadCentralMode(yonetici));
+        Assert.Equal(SiteLogFields.State.Ok, SiteLogFields.Read(new CanliSite(), SiteLogFields.ReadCentralMode(yonetici)));
+    }
+
+    [Fact]
+    public void LiveShapedIis_NonW3cFormat_IsUnavailable()
+    {
+        var site = new CanliSite();
+        site.LogFile.LogFormat = CanliLogFormat.Iis;
+        Assert.Equal(SiteLogFields.State.LoggingUnavailable, SiteLogFields.Read(site, "Site"));
     }
 
     [Fact]

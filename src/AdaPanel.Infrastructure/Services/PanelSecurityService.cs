@@ -74,6 +74,19 @@ public sealed partial class PanelSecurityService(
             throw new AppException("security.ip_self_lockout", 400, 400, ipAddress ?? string.Empty);
         }
 
+        // Saklı liste BOZUKKEN boş liste kaydetmek kısıtı sessizce kaldırırdı; çıkış yolu kurtarma bayrağıdır.
+        if (normalizedIps.Length == 0)
+        {
+            try
+            {
+                await GetAllowedIpAddressesAsync(cancellationToken);
+            }
+            catch (StoredAllowListCorruptException)
+            {
+                throw new AppException("security.stored_list_corrupt", 409, 409);
+            }
+        }
+
         UpsertSetting(PanelSettingKeys.SecureEntryPath, secureEntryPath);
         UpsertSetting(PanelSettingKeys.AllowedIpAddresses, string.Join(',', normalizedIps));
 

@@ -2111,6 +2111,7 @@
   "security.invalid_entry_path": "The secure entry path could not be validated.",
   "security.ip_not_allowed": "This IP address is not allowed to access the panel.",
   "security.ip_self_lockout": "This list does not include your current address; saving it would lock you out of the panel. Add your address and save again.",
+  "security.stored_list_corrupt": "The stored IP allow-list is corrupt; an empty list cannot be saved. Create config\\recover-access.flag on the server and restart the service (the list is cleared).",
   "security.invalid_secure_path": "The secure path may contain only lowercase letters, numbers, and hyphens.",
   "security.invalid_ip_address": "The allowed IP list contains an invalid address.",
   "security.invalid_csrf_token": "The request failed CSRF validation. Refresh the page and try again.",

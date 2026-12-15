@@ -75,6 +75,13 @@ public sealed class SubscriptionEnforcementService(
             Entry entry;
             lock (Gate)
             {
+                // Süresi dolanları süpür: anahtar gün+müşteri bazlı, süpürülmezse sözlük sınırsız büyür.
+                var simdi = DateTime.UtcNow;
+                foreach (var eski in Entries.Where(item => item.Value.CompletedUtc is { } bitis && simdi - bitis >= geçerlilik).Select(item => item.Key).ToArray())
+                {
+                    Entries.Remove(eski);
+                }
+
                 if (!Entries.TryGetValue(key, out var existing)
                     || (existing.CompletedUtc is { } done && DateTime.UtcNow - done >= geçerlilik))
                 {
@@ -134,6 +141,8 @@ public sealed class SubscriptionEnforcementService(
                 throw;
             }
         }
+
+        internal static int Count { get { lock (Gate) { return Entries.Count; } } }
 
         internal static void Clear()
         {
