@@ -318,6 +318,8 @@ public sealed class AppStoreService(
                 ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(new DirectoryInfo(destination).EnumerateFileSystemInfos().Select(item => item.Name), StringComparer.OrdinalIgnoreCase);
             (string Url, string User, string Password)? wordpressAdmin = null;
+            // Kopyalamadan ÖNCE ölç: sitede PHP handler'ı vardı mı? (paket kök web.config'i yazıp ezebilir)
+            var hadPhpHandler = HasPhpHandler(destination);
             try
             {
                 CopyDirectory(stage, destination);
@@ -358,9 +360,9 @@ public sealed class AppStoreService(
                 Iis.WebAppPublisher.EnsurePhpEntry(destination);
 
                 preserved?.MergeBack(destination);
-                if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase))
+                if (template.Runtime.Equals("PHP", StringComparison.OrdinalIgnoreCase) && (backupInfo is not null || hadPhpHandler))
                 {
-                    // Her PHP kurulumunun sonunda ".php çalışır mı" ÖLÇÜLÜR (yoksa PHP yeniden atanır).
+                    // Handler'lı (ya da üstüne kurulan) her PHP sitesinin kurulum sonunda ".php çalışır mı" ÖLÇÜLÜR (yoksa PHP yeniden atanır).
                     await EnsurePhpHandlerAsync(request, destination, cancellationToken);
                 }
             }
