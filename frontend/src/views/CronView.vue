@@ -228,6 +228,7 @@
         <span class="cell-main cell-command">
           <strong>{{ item.taskType === "url" ? taskUrlDisplay(item.url || item.arguments) : taskCommandDisplay(item.command) }}</strong>
           <small>{{ item.taskType === "url" ? "-" : taskCommandDisplay(item.arguments || "-") }}</small>
+          <small v-if="item.legacyCurlRetry" class="cell-flag">{{ t("panel.tasks.legacyCurlRetry") }}</small>
         </span>
 
         <!-- Zamanlama + SONRAKİ çalışma birlikte: ikisi aynı sorunun parçası ("bu ne zaman

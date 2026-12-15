@@ -2666,6 +2666,7 @@
   "panel.tasks.typeCommand": "Bir program / komut",
   "panel.tasks.typePhp": "Bir PHP dosyası",
   "panel.tasks.typeUrl": "Bir web adresini çağır",
+  "panel.tasks.legacyCurlRetry": "Bu eski görev hata alınca adresi 3 kez çağırabilir. Düzenleyip kaydedin: yeni biçim hata alınca yeniden çağırmaz.",
   "panel.tasks.url": "Çağrılacak adres (URL)",
   "panel.tasks.replaceUrl": "Adresi değiştir",
   "panel.tasks.replaceValue": "Değeri değiştir",

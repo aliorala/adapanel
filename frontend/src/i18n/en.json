@@ -2666,6 +2666,7 @@
   "panel.tasks.typeCommand": "A program / command",
   "panel.tasks.typePhp": "A PHP file",
   "panel.tasks.typeUrl": "Call a web address",
+  "panel.tasks.legacyCurlRetry": "This older task can call the address up to 3 times when it gets an error. Edit and save it: the new format does not call again on error.",
   "panel.tasks.url": "URL to fetch",
   "panel.tasks.replaceUrl": "Replace URL",
   "panel.tasks.replaceValue": "Replace value",

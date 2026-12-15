@@ -235,6 +235,9 @@ $tasks | ConvertTo-Json -Depth 5";
                 task.CapturesOutput = true;
             }
 
+            // Eski curl --retry kalıbı (cmd.exe /c ile sarılı olsa da yukarıda çözüldü): ekranda uyarılır.
+            task.LegacyCurlRetry = IsLegacyCurlRetry(task.Command, task.Arguments);
+
             // Görev tipini kayıtlı eylemden türet (URL panel yürütülebiliri --cron-url ile ya da
             // ESKİ görevlerde curl.exe ile; PHP php.exe ile çalışır). İki biçimin de tanınması
             // ZORUNLU: yalnız yenisi tanınsaydı güncelleme öncesi kurulmuş görevler listede
@@ -391,6 +394,29 @@ foreach ($gorev in (Get-ScheduledTask -TaskPath '{TaskPath}' -ErrorAction Silent
         }
     }
 
+    /// <summary>
+    /// <see cref="TryConvertLegacyCurlAction"/> + YENİ TAŞIYICININ KENDİ adres denetimi (ikinci kural yazılmadı:
+    /// <see cref="OutboundAddressGuard.InspectAsync"/>, taşıyıcının bağlantı anında kullandığıyla aynı gövde).
+    /// Yeni taşıyıcının reddedeceği (iç ağ/geri döngü/meta veri) ya da adı ÇÖZÜLEMEYEN görev ÇEVRİLMEZ: eskiden
+    /// çalışan yerel cron çıkış koduyla (93) durmasın.
+    /// </summary>
+    internal static async Task<(string Execute, string Arguments)?> TryConvertLegacyCurlActionAsync(
+        string? execute, string? arguments, OutboundTargetPolicy policy,
+        OutboundAddressGuard.OutboundHostResolver resolver, string? panelExecutable, CancellationToken cancellationToken)
+    {
+        if (TryConvertLegacyCurlAction(execute, arguments, panelExecutable) is not { } action) return null;
+        var url = LegacyCurlArguments.Match(arguments ?? string.Empty).Groups["url"].Value;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var inspection = await OutboundAddressGuard.InspectAsync(uri.DnsSafeHost, resolver, policy, cancellationToken);
+        if (inspection.BlockedTarget is not null || inspection.Addresses.Length == 0) return null;
+        return action;
+    }
+
+    /// <summary>Görev (sarmalanmışsa çözülmüş eylemiyle) hâlâ <c>curl.exe --retry N</c> mi.</summary>
+    internal static bool IsLegacyCurlRetry(string? command, string? arguments) =>
+        (command ?? string.Empty).EndsWith("curl.exe", StringComparison.OrdinalIgnoreCase) &&
+        Regex.IsMatch(arguments ?? string.Empty, @"(^|\s)--retry\s+[1-9]");
+
     private static string Base64Literal(string value) =>
         $"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value))}'))";
 
@@ -450,7 +476,9 @@ try {{
                     continue;
                 }
 
-                if (TryConvertLegacyCurlAction(execute, arguments) is not { } action) continue;
+                if (await TryConvertLegacyCurlActionAsync(execute, arguments,
+                        OutboundTargetPolicy.Connecting(runtimeOptions.Value.AllowInternalOutboundTargets),
+                        outboundResolver ?? OutboundAddressGuard.SystemResolver, null, cancellationToken) is not { } action) continue;
                 var result = await ProcessRunner.RunPowerShellAsync(
                     BuildReplaceActionScript(name, execute, arguments, action.Execute, action.Arguments), cancellationToken);
                 var output = result.StandardOutput ?? string.Empty;

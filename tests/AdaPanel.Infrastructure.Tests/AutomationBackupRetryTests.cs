@@ -28,6 +28,8 @@ public sealed class AutomationBackupRetryTests : IDisposable
     private readonly AutomationService service;
     private readonly Dictionary<string, int> calls = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> failing = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> producedStatus = new(StringComparer.OrdinalIgnoreCase);
+    private int uploadRetries;
     private readonly List<string> emails = [];
     private string StatePath => Path.Combine(root, "config", "automation.json");
 
@@ -42,11 +44,19 @@ public sealed class AutomationBackupRetryTests : IDisposable
                 var site = ((BackupSiteRequest)args![0]!).SiteName;
                 lock (calls) calls[site] = calls.GetValueOrDefault(site) + 1;
                 if (failing.Contains(site)) throw new InvalidOperationException("disk full");
+                var status = producedStatus.GetValueOrDefault(site, "created");
                 return Task.FromResult(new BackupRecordDto
                 {
-                    Id = Guid.NewGuid().ToString("N"), Status = "created", Type = "site", Source = site, Size = 10,
-                    Path = "x.zip", IntegrityState = BackupIntegrity.Sound, IncludedDatabases = []
+                    Id = Guid.NewGuid().ToString("N"), Status = status, Type = "site", Source = site, Size = 10,
+                    Path = "x.zip", IntegrityState = BackupIntegrity.Sound, IncludedDatabases = [],
+                    TargetType = "ftp", RemoteUri = string.Empty,
+                    Warnings = status == "created_with_errors" ? [new BackupRestoreWarningDto { MessageKey = "backup.file_locked" }] : []
                 });
+            }
+            if (method.Name == "RetryRemoteUploadAsync")
+            {
+                Interlocked.Increment(ref uploadRetries);
+                return Task.FromResult(new BackupRecordDto { Id = (string)args![0]!, Status = "created_remote_failed" });
             }
             if (method.Name == "PruneAsync") return Task.FromResult(new BackupPruneResultDto());
             return Fallback(method);
@@ -164,6 +174,28 @@ public sealed class AutomationBackupRetryTests : IDisposable
         Assert.Equal(0, Attempts(state));
         await service.RunLongJobsAsync();
         Assert.Equal(3, calls["b.test"]);                               // yeni deneme yok
+    }
+
+    [Theory]
+    [InlineData("created_remote_failed")]
+    [InlineData("created_with_errors")]
+    public async Task ASiteWhoseLocalArchiveWasProducedIsNeverReArchivedInTheSamePeriod(string status)
+    {
+        producedStatus["b.test"] = status;
+        Write(new Dictionary<string, object?> { ["backupRemoteUrl"] = "ftp://ftp.example.test/yedek", ["backupTargetType"] = "ftp" });
+        for (var i = 0; i < 4; i++)
+        {
+            await service.RunLongJobsAsync();
+            Patch("backupRetryNextUtc", DateTime.UtcNow.AddMinutes(-1));
+        }
+
+        Assert.Equal(1, calls["b.test"]);                                   // site basina TAM 1 arsiv
+        Assert.Equal(1, calls["a.test"]);
+        var state = State();
+        Assert.Equal("completed_with_errors", state.GetProperty("lastBackupStatus").GetString());   // durum durust: eksik/yuklenememis
+        Assert.Contains("yeniden arsivlenmedi", state.GetProperty("lastBackupDetails").GetString(), StringComparison.Ordinal);
+        Assert.Equal(status == "created_remote_failed" ? 2 : 0, uploadRetries);   // yalniz yukleme yinelenir (2 yeniden deneme)
+        Assert.True(HasValue(state, "lastBackupRunUtc"));                    // 3 denemede vazgecildi
     }
 
     [Fact]

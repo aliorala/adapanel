@@ -494,6 +494,35 @@ public sealed class AutomationService(
                 logger.LogWarning(exception, "Yedek oncesi budama basarisiz; yedek uretimi devam edecek.");
             }
 
+            // Önceki denemede arşivi üretilmiş ama FTP'ye yüklenememiş kaynaklar: yalnız YÜKLEME yinelenir (mevcut yol).
+            foreach (var entry in done.Where(item => item.StartsWith("upload:", StringComparison.Ordinal)).ToArray())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var separator = entry.IndexOf('=');
+                if (separator < 0) continue;
+                var marker = entry[(separator + 1)..];
+                try
+                {
+                    var uploaded = await backupService.RetryRemoteUploadAsync(entry["upload:".Length..separator], state.BackupRemoteUrl, cancellationToken);
+                    if (uploaded.Status == "created_remote_synced" &&
+                        (uploaded.Warnings ?? []).All(warning => warning.MessageKey is "backup.remote_unencrypted" or "backup.compression_failed"))
+                    {
+                        done.Remove(entry);
+                        done.Remove($"inc:{marker}");
+                        done.Add(marker);
+                    }
+                    else
+                    {
+                        summary.AppendLine($"{marker}: yukleme yeniden denendi, durum={uploaded.Status}.");
+                    }
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
+                {
+                    summary.AppendLine($"{marker}: yukleme yeniden denenemedi: {exception.Message}");
+                    logger.LogWarning(exception, "Yedek yuklemesi yeniden denenemedi: {Marker}", marker);
+                }
+            }
+
             if (state.BackupSites)
             {
                 var sites = await iisSiteService.GetSitesAsync(cancellationToken);
@@ -508,9 +537,9 @@ public sealed class AutomationService(
                 foreach (var site in sites)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (done.Contains($"site:{site.Name}"))
+                    if (SkipAlreadyArchived(done, $"site:{site.Name}", $"site {site.Name}", summary, ref hasError))
                     {
-                        siteCount++;
+                        if (done.Contains($"site:{site.Name}")) siteCount++;
                         continue;
                     }
 
@@ -545,11 +574,12 @@ public sealed class AutomationService(
 
                         var outcome = EvaluateBackupResult(record, "site", site.Name, dbler);
                         siteIcindeYedeklenen.UnionWith(outcome.IncludedDatabases);
+                        RememberProducedArchive(done, $"site:{site.Name}", outcome);
+                        if (outcome.ArchiveProduced || outcome.Complete)
+                            foreach (var included in outcome.IncludedDatabases) done.Add($"dbinsite:{included}");
                         if (outcome.Complete)
                         {
                             siteCount++;
-                            done.Add($"site:{site.Name}");
-                            foreach (var included in outcome.IncludedDatabases) done.Add($"dbinsite:{included}");
                         }
                         else
                         {
@@ -618,9 +648,9 @@ public sealed class AutomationService(
                                 continue;
                             }
 
-                            if (done.Contains($"db:{identity}"))
+                            if (SkipAlreadyArchived(done, $"db:{identity}", $"db {engine}/{database.Name}", summary, ref hasError))
                             {
-                                bagimsizYedeklenen.Add(identity);
+                                if (done.Contains($"db:{identity}")) bagimsizYedeklenen.Add(identity);
                                 continue;
                             }
 
@@ -642,7 +672,7 @@ public sealed class AutomationService(
                                 var outcome = EvaluateBackupResult(record, "database", $"{engine}:{database.Name}",
                                     [new BackupDatabaseRef { Engine = engine, DatabaseName = database.Name }]);
                                 bagimsizYedeklenen.UnionWith(outcome.IncludedDatabases);
-                                if (outcome.Complete) done.Add($"db:{identity}");
+                                RememberProducedArchive(done, $"db:{identity}", outcome);
                                 if (!outcome.Complete)
                                 {
                                     hasError = true;
@@ -666,7 +696,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupMail && !done.Contains("mail"))
+            if (state.BackupMail && !SkipAlreadyArchived(done, "mail", "mail", summary, ref hasError))
             {
                 try
                 {
@@ -683,7 +713,7 @@ public sealed class AutomationService(
                         : await backupService.BackupMailAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "mail", null, []);
                     hasError |= !outcome.Complete;
-                    if (outcome.Complete) done.Add("mail");
+                    RememberProducedArchive(done, "mail", outcome);
                     summary.AppendLine(outcome.Complete ? "mail: yedeklendi" : $"mail: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -694,7 +724,7 @@ public sealed class AutomationService(
                 }
             }
 
-            if (state.BackupPanelConfig && !done.Contains("panel"))
+            if (state.BackupPanelConfig && !SkipAlreadyArchived(done, "panel", "panel", summary, ref hasError))
             {
                 try
                 {
@@ -711,7 +741,7 @@ public sealed class AutomationService(
                         : await backupService.BackupPanelAsync(request, approval.CheckAsync, cancellationToken);
                     var outcome = EvaluateBackupResult(record, "panel", "panel", []);
                     hasError |= !outcome.Complete;
-                    if (outcome.Complete) done.Add("panel");
+                    RememberProducedArchive(done, "panel", outcome);
                     summary.AppendLine(outcome.Complete ? "panel: yedeklendi" : $"panel: {outcome.Detail}");
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException && approval?.Rejected(exception) != true)
@@ -804,7 +834,10 @@ public sealed class AutomationService(
         state.BackupRetryNextUtc = now + BackupRetryDelay(state.BackupFailedAttempts);
     }
 
-    private sealed record BackupOutcome(bool Complete, HashSet<string> IncludedDatabases, string Detail);
+    // ArchiveProduced: bu çalışmada kaynağın arşivi GERÇEKTEN üretildi (yerel ya da uzak kopya var) — eksik/yüklenememiş
+    // olsa bile. UploadRetryId: arşiv yerelde duruyor, yalnız FTP yüklemesi başarısız (yalnız yükleme yinelenebilir).
+    private sealed record BackupOutcome(bool Complete, HashSet<string> IncludedDatabases, string Detail,
+        bool ArchiveProduced = false, string? UploadRetryId = null);
 
     internal static BackupPruneResultDto CombinePrunePhases(BackupPruneResultDto before, BackupPruneResultDto after) => new()
     {
@@ -874,7 +907,31 @@ public sealed class AutomationService(
             detail += $"; databases_unconfirmed={string.Join(",", missing)}";
         foreach (var warning in warnings)
             detail += $"; {warning.MessageKey} ({warning.Target}) {warning.Detail}";
-        return new(complete, included, detail);
+        var archiveProduced = correctContext && knownStatus && !string.IsNullOrWhiteSpace(record.Id) &&
+            record.Size > 0 && !record.AllCopiesMissing && (localCopy || remoteCopy);
+        var uploadRetryId = archiveProduced && localCopy && record.Status == "created_remote_failed" &&
+            string.Equals(record.TargetType, "ftp", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(record.RemoteUri)
+            ? record.Id : null;
+        return new(complete, included, detail, archiveProduced, uploadRetryId);
+    }
+
+    /// <summary>Eksik ama arşivi üretilmiş kaynağın "yeniden arşivleme" işaretleri (denetim 2/1).</summary>
+    private static void RememberProducedArchive(HashSet<string> done, string marker, BackupOutcome outcome)
+    {
+        if (outcome.Complete) { done.Add(marker); return; }
+        if (!outcome.ArchiveProduced) return;
+        done.Add($"inc:{marker}");
+        if (outcome.UploadRetryId is { } id) done.Add($"upload:{id}={marker}");
+    }
+
+    /// <summary>İşaretli kaynak bu dönemde zaten arşivlendi (tam ya da eksik): yeniden arşivlenmez; eksikse hata sürer.</summary>
+    private static bool SkipAlreadyArchived(HashSet<string> done, string marker, string label, StringBuilder summary, ref bool hasError)
+    {
+        if (done.Contains(marker)) return true;
+        if (!done.Contains($"inc:{marker}")) return false;
+        hasError = true;
+        summary.AppendLine($"{label}: arsiv bu donemde uretildi ama eksik/yuklenemedi; yeniden arsivlenmedi (diski doldurmamak icin).");
+        return true;
     }
 
     private static bool DatabaseSourceMatches(string? actual, string expected)

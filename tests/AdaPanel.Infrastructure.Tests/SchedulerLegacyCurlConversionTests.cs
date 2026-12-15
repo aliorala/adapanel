@@ -65,4 +65,58 @@ public sealed class SchedulerLegacyCurlConversionTests
 
         Assert.DoesNotContain("Remove-Item", script, StringComparison.Ordinal);
     }
+
+    // ---- Denetim 2/2: yeni tasiyicinin reddedecegi gorev cevrilmez ----
+    private static Task<System.Net.IPAddress[]> Cozumle(string host, CancellationToken _) => host switch
+    {
+        "site.example.com" => Task.FromResult(new[] { System.Net.IPAddress.Parse("93.184.216.34") }),
+        "intranet.example.com" => Task.FromResult(new[] { System.Net.IPAddress.Parse("192.168.1.20") }),
+        _ => throw new System.Net.Sockets.SocketException(11001)
+    };
+
+    private static string Eski(string url) => $"-fsSL --max-time 300 --retry 2 \"{url}\"";
+
+    [Theory]
+    [InlineData("http://localhost/cron.php")]
+    [InlineData("http://127.0.0.1:8080/cron.php")]
+    [InlineData("http://192.168.1.5/cron.php")]
+    [InlineData("http://intranet.example.com/cron.php")]   // ada gore ic adrese cozulur
+    [InlineData("http://yok.example.invalid/cron.php")]    // cozulemiyor
+    public async Task ATaskTheNewRunnerWouldRefuseOrCannotResolveIsNotConverted(string url)
+    {
+        var action = await SchedulerService.TryConvertLegacyCurlActionAsync("curl.exe", Eski(url),
+            AdaPanel.Infrastructure.Support.OutboundTargetPolicy.Connecting(false), Cozumle, Panel, CancellationToken.None);
+
+        Assert.Null(action);
+    }
+
+    [Fact]
+    public async Task APublicTaskIsConvertedAndAnInternalOneIsToo_WhenTheOperatorOpenedTheInternalDoor()
+    {
+        var acik = AdaPanel.Infrastructure.Support.OutboundTargetPolicy.Connecting(true);
+        Assert.NotNull(await SchedulerService.TryConvertLegacyCurlActionAsync("curl.exe", Eski("https://site.example.com/c"),
+            AdaPanel.Infrastructure.Support.OutboundTargetPolicy.Connecting(false), Cozumle, Panel, CancellationToken.None));
+        Assert.NotNull(await SchedulerService.TryConvertLegacyCurlActionAsync("curl.exe", Eski("http://192.168.1.5/c"),
+            acik, Cozumle, Panel, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("curl.exe", "-fsSL --max-time 300 --retry 2 \"https://x.test/\"", true)]
+    [InlineData("curl.exe", "-fsSL --max-time 300 --retry 0 \"https://x.test/\"", false)]
+    [InlineData("curl.exe", "-fsSL \"https://x.test/\"", false)]
+    [InlineData(@"C:\AdaPanel\AdaPanel.Api.exe", "--cron-url \"https://x.test/\"", false)]
+    public void TheCronScreenFlagsOnlyTasksThatStillRetryWithCurl(string command, string arguments, bool beklenen)
+    {
+        Assert.Equal(beklenen, SchedulerService.IsLegacyCurlRetry(command, arguments));
+    }
+
+    [Fact]
+    public void ACmdWrappedLegacyPatternIsFlaggedAfterUnwrappingButNeverConverted()
+    {
+        var sarili = "/c \"\"curl.exe\" " + Eski("https://x.test/") + " > \"C:\\log\\x.txt\" 2>&1\"";
+        Assert.True(SchedulerService.TryUnwrapLoggedAction(@"C:\Windows\System32\cmd.exe", sarili, out var exe, out var args));
+
+        Assert.True(SchedulerService.IsLegacyCurlRetry(exe, args));
+        Assert.Null(SchedulerService.TryConvertLegacyCurlAction(@"C:\Windows\System32\cmd.exe", sarili, Panel));   // sarili olan cevrilmez
+    }
 }
