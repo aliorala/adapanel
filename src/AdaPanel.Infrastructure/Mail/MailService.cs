@@ -4761,19 +4761,32 @@ public sealed partial class MailService(
             return new MailRelayStore { Enabled = false, PreviousRouteExpression = mevcut?.PreviousRouteExpression ?? string.Empty };
         }
 
+        var yeniHost = (istek.Host ?? string.Empty).Trim().ToLowerInvariant();
+        var yeniPort = Math.Clamp(istek.Port, 1, 65535);
+        var yeniKullanici = (istek.Username ?? string.Empty).Trim();
+
+        // ESKİ PAROLA YALNIZ AYNI HEDEFE (host + port + kullanıcı) gider (madde 31). Hedef değiştiyse ya da kullanıcı
+        // boşsa saklı parola SESSİZCE yeni sunucuya taşınmaz: boş bırakılır ve çağıran yeni parola ister
+        // (kullanıcı adı varken mail.relay_password_required). Kayıt yokken de eski parola yoktur.
+        var ayniHedef = mevcut is not null
+            && string.Equals(mevcut.Host, yeniHost, StringComparison.OrdinalIgnoreCase)
+            && mevcut.Port == yeniPort
+            && string.Equals(mevcut.Username, yeniKullanici, StringComparison.Ordinal)
+            && yeniKullanici.Length > 0;
+
         var korunmus = string.IsNullOrEmpty(istek.Password)
-            ? (mevcut?.PasswordProtected ?? string.Empty)
+            ? (ayniHedef ? mevcut!.PasswordProtected : string.Empty)
             : koruyucu.Protect(istek.Password);
 
         return new MailRelayStore
         {
             Enabled = true,
-            Host = (istek.Host ?? string.Empty).Trim().ToLowerInvariant(),
-            Port = Math.Clamp(istek.Port, 1, 65535),
+            Host = yeniHost,
+            Port = yeniPort,
             Protocol = string.Equals((istek.Protocol ?? string.Empty).Trim(), "lmtp", StringComparison.OrdinalIgnoreCase) ? "lmtp" : "smtp",
             ImplicitTls = istek.ImplicitTls,
             AllowInvalidCerts = istek.AllowInvalidCerts,
-            Username = (istek.Username ?? string.Empty).Trim(),
+            Username = yeniKullanici,
             PasswordProtected = korunmus,
             PreviousRouteExpression = mevcut?.PreviousRouteExpression ?? string.Empty
         };
