@@ -187,7 +187,8 @@ public sealed class LaravelToolkitTaskIdentityTests
         public Task<int> GetPendingUpdateCountAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ComponentInstallResultDto> InstallAsync(string componentId, Guid? actorUserId, string? ipAddress, bool force = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlyCollection<ComponentInstallResultDto>> InstallDefaultsAsync(Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<IReadOnlyCollection<string>> RemoveAsync(string componentId, Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyCollection<string>> RemoveAsync(string componentId, Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default, AdaPanel.Core.Dtos.Components.ComponentRemovalOptions? options = null) => throw new NotSupportedException();
+        public Task<AdaPanel.Core.Dtos.Components.ComponentRemovalImpactDto> GetRemovalImpactAsync(string componentId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     /// <summary>Kilit davranışı bu testin konusu değil: işi olduğu gibi çalıştırır.</summary>

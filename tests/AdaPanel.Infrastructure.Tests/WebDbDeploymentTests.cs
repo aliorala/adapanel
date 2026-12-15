@@ -276,8 +276,9 @@ public sealed class WebDbDeploymentTests
         public Task<IReadOnlyCollection<ComponentInstallResultDto>> InstallDefaultsAsync(Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
-        public Task<IReadOnlyCollection<string>> RemoveAsync(string componentId, Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyCollection<string>> RemoveAsync(string componentId, Guid? actorUserId, string? ipAddress, CancellationToken cancellationToken = default, AdaPanel.Core.Dtos.Components.ComponentRemovalOptions? options = null)
             => throw new NotSupportedException();
+        public Task<AdaPanel.Core.Dtos.Components.ComponentRemovalImpactDto> GetRemovalImpactAsync(string componentId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
     private sealed class StubHttpClientFactory : IHttpClientFactory
