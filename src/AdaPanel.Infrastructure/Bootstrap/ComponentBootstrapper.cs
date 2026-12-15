@@ -804,13 +804,17 @@ public sealed class ComponentBootstrapper(
         {
             try
             {
-                var installedVersion = installedComponent?.Version ?? string.Empty;
+                // Daha önce korunmuş dolu değerler BOŞLA EZİLMEZ: parolasız/sürümsüz bir kayıt (başarısız yeniden kurulum)
+                // ikinci kez kaldırılırsa eldeki tek parola kaydı kaybolurdu.
+                var earlier = ReadPreservedState(componentId);
+                var recordedPassword = ReadGeneratedPassword(installedComponent?.ProtectedConfigurationJson ?? string.Empty);
+                var recordedVersion = installedComponent?.Version ?? string.Empty;
                 WritePreservedState(new PreservedComponentState
                 {
                     ComponentId = componentId,
-                    Version = installedVersion,
-                    GeneratedPassword = ReadGeneratedPassword(installedComponent?.ProtectedConfigurationJson ?? string.Empty),
-                    DataPaths = dataPaths.ToArray(),
+                    Version = string.IsNullOrWhiteSpace(recordedVersion) ? earlier?.Version ?? string.Empty : recordedVersion,
+                    GeneratedPassword = string.IsNullOrWhiteSpace(recordedPassword) ? earlier?.GeneratedPassword ?? string.Empty : recordedPassword,
+                    DataPaths = dataPaths.Concat(earlier?.DataPaths ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                     PreservedAtUtc = DateTime.UtcNow
                 });
             }
@@ -919,11 +923,15 @@ public sealed class ComponentBootstrapper(
         // parolası) silinir. Parola, kaldırma sırasında korunmuş durum dosyasına yazılır; burada geri
         // okunur ki yeni kurulum veriyi AÇABİLSİN. Sürüm geri düşürme gibi veriyi bozacak durumlar
         // HİÇBİR ŞEYE dokunmadan, anlaşılır bir hatayla durdurulur.
-        var preservedState = previous is null ? ReadPreservedState(component.Id) : null;
+        // Kayıt var ama parolası boşsa (ör. korunan veriyle başarısız bir kurulum parolasız "Failed" kayıt bıraktı)
+        // korunan durum dosyası YİNE okunur; aksi halde parola sonsuza dek kaybolurdu.
+        var recordPassword = previous is null ? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson);
+        var preservedState = string.IsNullOrWhiteSpace(recordPassword) ? ReadPreservedState(component.Id) : null;
         EnsurePreservedDataUsable(component, preservedState);
+        EnsureNoUnrestoredPreservedData(component.Id, installDirectory, preservedState, previous is null);
         var generatedPassword = ResolveInstallPassword(
             silentArgs.Contains("__GENERATED__", StringComparison.Ordinal),
-            previous is null ? preservedState?.GeneratedPassword ?? string.Empty : ReadGeneratedPassword(previous.ProtectedConfigurationJson),
+            string.IsNullOrWhiteSpace(recordPassword) ? preservedState?.GeneratedPassword ?? string.Empty : recordPassword,
             DataDirectoriesToPreserve(component.Id).Any(relative =>
                 Directory.Exists(Path.Combine(installDirectory, relative)) &&
                 Directory.EnumerateFileSystemEntries(Path.Combine(installDirectory, relative)).Any()),
@@ -1602,6 +1610,32 @@ public sealed class ComponentBootstrapper(
         public string GeneratedPassword { get; set; } = string.Empty;
         public string[] DataPaths { get; set; } = [];
         public DateTime PreservedAtUtc { get; set; }
+    }
+
+    /// <summary>
+    /// Yarım kalmış bir kaldırma/kurulumdan kalan `-preserved-*` klasörü ya da korunan durumda yazılı olup diskte
+    /// bulunmayan veri yolu varsa kurulum DURUR: aksi halde motor boş veriyle init yapar ve gerçek veri sahipsiz kalırdı.
+    /// </summary>
+    internal static void EnsureNoUnrestoredPreservedData(
+        string componentId, string installDirectory, PreservedComponentState? state, bool noRecord)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDirectory));
+        var parent = Path.GetDirectoryName(full);
+        if (parent is not null && Directory.Exists(parent))
+        {
+            var leftovers = Directory.GetFileSystemEntries(parent, $".{Path.GetFileName(full)}-preserved-*")
+                .Where(path => !path.EndsWith(".package", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (leftovers.Length > 0)
+                throw new AppException("software.preserved_data_unusable", 409, 409,
+                    $"Component={componentId}\r\nUnrestoredData={string.Join("; ", leftovers)}\r\n" +
+                    "A previous removal/update was interrupted and your data is still set aside there. Nothing was changed; the panel restores it at start.");
+        }
+
+        if (state is null || !noRecord) return;
+        var missing = state.DataPaths.Where(path => !Directory.Exists(path) && !File.Exists(path)).ToArray();
+        if (missing.Length > 0)
+            throw new AppException("software.preserved_data_unusable", 409, 409,
+                $"Component={componentId}\r\nMissingData={string.Join("; ", missing)}\r\nThe kept data listed at removal is not on disk. Nothing was changed.");
     }
 
     private string PreservedStatePath(string componentId)
