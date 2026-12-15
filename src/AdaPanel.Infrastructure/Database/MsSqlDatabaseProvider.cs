@@ -132,7 +132,26 @@ internal sealed class MsSqlDatabaseProvider : IDatabaseEngineProvider
                 CREATE USER {userIdentifier} FOR LOGIN {userIdentifier};
             ELSE IF EXISTS (SELECT 1 FROM sys.database_principals dp
                             WHERE dp.name = N'{literal}' AND dp.sid <> SUSER_SID(N'{literal}'))
+            BEGIN
                 ALTER USER {userIdentifier} WITH LOGIN = {userIdentifier};
+                -- Yetim kullanıcının ESKİ yetkileri istenen yetkiye göre SIFIRLANIR (yalnız bu veritabanında): rol üyelikleri
+                -- ve veritabanı/nesne/şema üzerindeki doğrudan izinler. Şema SAHİPLİĞİ ve varsayılan şemaya dokunulmaz;
+                -- CONNECT korunur. Kolon düzeyi izinler (minor_id > 0) kapsam dışıdır.
+                DECLARE @adaReset nvarchar(max) = N'';
+                SELECT @adaReset += ISNULL(N'ALTER ROLE ' + QUOTENAME(rp.name) + N' DROP MEMBER ' + QUOTENAME(mp.name) + N';', N'')
+                FROM sys.database_role_members rm
+                JOIN sys.database_principals rp ON rp.principal_id = rm.role_principal_id
+                JOIN sys.database_principals mp ON mp.principal_id = rm.member_principal_id
+                WHERE mp.name = N'{literal}' AND rp.name <> N'public';
+                SELECT @adaReset += ISNULL(N'REVOKE ' + p.permission_name
+                    + CASE p.class WHEN 1 THEN N' ON OBJECT::' + QUOTENAME(OBJECT_SCHEMA_NAME(p.major_id)) + N'.' + QUOTENAME(OBJECT_NAME(p.major_id))
+                                   WHEN 3 THEN N' ON SCHEMA::' + QUOTENAME(SCHEMA_NAME(p.major_id)) ELSE N'' END
+                    + N' FROM ' + QUOTENAME(N'{literal}') + N';', N'')
+                FROM sys.database_permissions p
+                WHERE p.grantee_principal_id = USER_ID(N'{literal}') AND p.class IN (0, 1, 3) AND p.minor_id = 0
+                  AND NOT (p.class = 0 AND p.permission_name = N'CONNECT');
+                EXEC sys.sp_executesql @adaReset;
+            END
             """;
 
         if (privileges.Count == 0 || privileges.Contains("ALL PRIVILEGES", StringComparer.OrdinalIgnoreCase))

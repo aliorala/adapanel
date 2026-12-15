@@ -41,6 +41,12 @@ public sealed class SitePhpSettingsDto
 
     /// <summary>İzolasyon değişti ama sitenin havuzu yenilenemedi: değişiklik bir sonraki havuz dönüşünde geçerli olur.</summary>
     public bool PoolRecycleFailed { get; set; }
+
+    /// <summary>
+    /// IIS yükleme limiti (web.config) bu sitenin post_max_size değerinden KÜÇÜK: büyük yüklemeler 413 ile düşer. Bilerek
+    /// ayarlanmış (Barındırma ekranı) ya da başarısız bir yazma olabilir; panel ezmez, kullanıcıya söyler.
+    /// </summary>
+    public bool IisUploadLimitBelowPostMax { get; set; }
 }
 
 public sealed class UpdateSitePhpSettingsRequest

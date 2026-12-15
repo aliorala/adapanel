@@ -666,7 +666,7 @@ public sealed class WordPressConfigRewriteTests : IDisposable
     private sealed class PatlayanVeritabani : IDatabaseService
     {
         public Task<IReadOnlyCollection<DatabaseEngineStatusDto>> GetEnginesAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([]);
+            => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true, Port = 3306 }]);
 
         public Task<DatabaseEngineStatusDto> RegisterCredentialsAsync(RegisterDatabaseCredentialsRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<DatabaseWorkspaceDto> GetWorkspaceAsync(string engine, CancellationToken cancellationToken = default) => throw new NotSupportedException();
@@ -701,7 +701,7 @@ public sealed class WordPressConfigRewriteTests : IDisposable
         {
             Tetiklendi = true;
             eylem();
-            return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([]);
+            return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true, Port = 3306 }]);
         }
 
         public Task<DatabaseEngineStatusDto> RegisterCredentialsAsync(RegisterDatabaseCredentialsRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();

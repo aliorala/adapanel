@@ -15,12 +15,17 @@ public sealed class WordPressSearchReplaceTests : IDisposable
     private readonly string root = Path.Combine(Path.GetTempPath(), "adapanel-wpsr-" + Guid.NewGuid().ToString("N"), "site");
     private readonly List<string> calls = [];
     private bool exportFails;
+    private bool truncatedDump;
+    private readonly List<string> engines = [];
 
     public WordPressSearchReplaceTests()
     {
         Directory.CreateDirectory(root);
-        File.WriteAllText(Path.Combine(root, "wp-config.php"), "<?php\ndefine( 'DB_NAME', 'wpdb' );\n");
+        WriteConfig(null);
     }
+
+    private void WriteConfig(string? dbHost) =>
+        File.WriteAllText(Path.Combine(root, "wp-config.php"), "<?php\ndefine( 'DB_NAME', 'wpdb' );\n" + (dbHost is null ? "" : $"define( 'DB_HOST', '{dbHost}' );\n"));
 
     public void Dispose() => Directory.Delete(Path.GetDirectoryName(root)!, true);
 
@@ -34,12 +39,16 @@ public sealed class WordPressSearchReplaceTests : IDisposable
         ((Proxy)(object)db).Handler = (m, args) =>
         {
             if (m.Name == nameof(IDatabaseService.GetEnginesAsync))
-                return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true }]);
+                return Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new DatabaseEngineStatusDto { Engine = "mariadb", Installed = true, Port = 3306 }, new DatabaseEngineStatusDto { Engine = "mysql", Installed = true, Port = 3307 }]);
             if (m.Name != nameof(IDatabaseService.ExportDumpAsync)) throw new NotSupportedException(m.Name);
             calls.Add("export");
             if (exportFails) throw new AppException("database.dump_failed", 500, 500);
             var request = (DatabaseDumpRequest)args![0]!;
             Assert.Equal("wpdb", request.DatabaseName);
+            engines.Add(request.Engine);
+            // MariaDB 11.8 başlığı + tablo + kapanış satırı; "truncated" kapanışsız yarım dosya.
+            File.WriteAllText(request.FilePath, "/*M!999999\\- enable the sandbox mode */\nCREATE TABLE `wp_options` (id int);\nINSERT INTO `wp_options` VALUES (1);\n"
+                + (truncatedDump ? "" : "-- Dump completed on 2026-12-15 10:00:00\n"));
             return Task.FromResult(new DatabaseDumpResultDto { FilePath = request.FilePath });
         };
         var hosting = DispatchProxy.Create<ISiteHostingSettingsService, Proxy>();
@@ -60,6 +69,79 @@ public sealed class WordPressSearchReplaceTests : IDisposable
         Assert.Equal(["export", "run"], calls);
         Assert.EndsWith("db.sql", result.BackupPath);
         Assert.StartsWith(Path.GetDirectoryName(root)!, result.BackupPath);
+    }
+
+    [Theory]
+    [InlineData(null, "mariadb")]
+    [InlineData("localhost", "mariadb")]
+    [InlineData("127.0.0.1:3306", "mariadb")]
+    [InlineData("localhost:3307", "mysql")]
+    public async Task Backup_is_taken_from_the_engine_that_serves_the_wp_config_host_and_port(string? host, string expectedEngine)
+    {
+        WriteConfig(host);
+        await Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" });
+        Assert.Equal([expectedEngine], engines);
+    }
+
+    [Theory]
+    [InlineData("db.example.com:3306")]
+    [InlineData("localhost:3999")]
+    [InlineData("localhost:abc")]
+    [InlineData(":/tmp/mysql.sock")]
+    public async Task Unknown_remote_socket_or_unmapped_port_stops_before_any_backup_or_change(string host)
+    {
+        WriteConfig(host);
+        var error = await Assert.ThrowsAsync<AppException>(() =>
+            Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
+        Assert.Equal("wp.db_engine_unresolved", error.MessageKey);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task Truncated_dump_is_not_a_backup_and_nothing_starts()
+    {
+        truncatedDump = true;
+        var error = await Assert.ThrowsAsync<AppException>(() =>
+            Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
+        Assert.Equal("wp.search_replace_backup_failed", error.MessageKey);
+        Assert.Equal(["export"], calls);
+    }
+
+    [Fact]
+    public async Task A_second_concurrent_run_on_the_same_site_is_rejected_and_the_lock_is_released_afterwards()
+    {
+        Assert.True(WordPressSearchReplaceBackup.TryEnter(root));
+        var error = await Assert.ThrowsAsync<AppException>(() =>
+            Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" }));
+        Assert.Equal("wp.search_replace_busy", error.MessageKey);
+        Assert.Empty(calls);
+        WordPressSearchReplaceBackup.Leave(root);
+        await Service().SearchReplaceAsync("wp.test", new WordPressSearchReplaceRequest { Search = "a", Replace = "b" });
+        Assert.Equal(["export", "run"], calls);
+    }
+
+    [Fact]
+    public void Only_the_newest_three_backups_of_this_site_are_kept_and_unrelated_folders_are_untouched()
+    {
+        var parent = Path.GetDirectoryName(root)!;
+        foreach (var stamp in new[] { "20261201_010101", "20261202_010101", "20261203_010101", "20261204_010101", "20261205_010101" })
+            Directory.CreateDirectory(Path.Combine(parent, $"site_aradegistir_yedek_{stamp}_abcdef"));
+        Directory.CreateDirectory(Path.Combine(parent, "site_aradegistir_yedek_notes"));
+        Directory.CreateDirectory(Path.Combine(parent, "other_aradegistir_yedek_20261201_010101_abcdef"));
+
+        WordPressSearchReplaceBackup.Prune(parent, "site", 3, Path.Combine(parent, "site_aradegistir_yedek_20261205_010101_abcdef"), null);
+
+        var left = Directory.GetDirectories(parent).Select(Path.GetFileName).OrderBy(x => x).ToArray();
+        Assert.Equal(["other_aradegistir_yedek_20261201_010101_abcdef", "site", "site_aradegistir_yedek_20261203_010101_abcdef",
+            "site_aradegistir_yedek_20261204_010101_abcdef", "site_aradegistir_yedek_20261205_010101_abcdef", "site_aradegistir_yedek_notes"], left);
+    }
+
+    [Fact]
+    public void Backup_folder_names_never_collide()
+    {
+        var parent = Path.GetDirectoryName(root)!;
+        var now = new DateTime(2026, 12, 15, 10, 0, 0);
+        Assert.NotEqual(WordPressSearchReplaceBackup.NewDirectoryPath(parent, "site", now), WordPressSearchReplaceBackup.NewDirectoryPath(parent, "site", now));
     }
 
     [Fact]

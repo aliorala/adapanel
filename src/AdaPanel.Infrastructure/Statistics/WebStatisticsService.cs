@@ -450,12 +450,13 @@ public sealed class WebStatisticsService(IIisSiteService iisSiteService) : IWebS
         {
             result.HasData = totalRequests > 0;
             result.TotalRequests = totalRequests;
-            // İsteklerin yarısı ya da fazlası makinenin kendi adresinden geldiyse ziyaretçi sayısı ÖLÇÜLEMEZ (0 değil):
-            // sayı göstermek yanlış olurdu. Daha azında sayı yalnız doğrudan gelenleri kapsar, yani alt sınırdır.
-            var behindProxy = proxyHopRequests > 0 && proxyHopRequests * 2 >= totalRequests;
-            result.VisitorsBehindProxy = behindProxy;
-            result.UniqueVisitors = behindProxy ? 0 : uniqueVisitors.Count;
-            result.UniqueVisitorsApproximate = VisitorsApproximate || (!behindProxy && proxyHopRequests > 0);
+            // Günlükteki adres bu makinenin KENDİ adresiyse (cron'un kendi kendine istekleri de dahil) gerçek ziyaretçi değildir.
+            // Dışarıdan HİÇ adres yoksa sayı ölçülemez (0 değil). Dışarıdan adres varsa sayı yalnız onları kapsar: alt sınırdır ("N+").
+            // Önde Nginx olup olmadığı burada ölçülmez; metin kesin vekil iddiasında bulunmaz.
+            var noExternalVisitor = proxyHopRequests > 0 && uniqueVisitors.Count == 0;
+            result.VisitorsBehindProxy = noExternalVisitor;
+            result.UniqueVisitors = noExternalVisitor ? 0 : uniqueVisitors.Count;
+            result.UniqueVisitorsApproximate = VisitorsApproximate || (!noExternalVisitor && proxyHopRequests > 0);
             result.TotalBytes = totalBytes;
             result.BytesFieldMissing = BytesFieldMissing;
             result.Status2xx = status2xx;

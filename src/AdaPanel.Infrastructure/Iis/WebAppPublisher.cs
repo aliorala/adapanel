@@ -135,11 +135,44 @@ internal static class WebAppPublisher
     // limiti değişince çağrılır → IIS de yükselir, "413 Request Entity Too Large" olmaz. PHP ve ASP.NET'te geçerli.
     internal const long MaxAllowedContentLengthCeiling = 4_294_967_295;
 
-    public static void SetMaxAllowedContentLength(string root, long bytes)
+    /// <summary>web.config'teki maxAllowedContentLength; yoksa/okunamazsa null (IIS varsayılanı 30.000.000 geçerlidir).</summary>
+    public static long? ReadMaxAllowedContentLength(string root)
+    {
+        try
+        {
+            var webConfig = Path.Combine(root, "web.config");
+            if (!File.Exists(webConfig))
+            {
+                return null;
+            }
+
+            var value = (string?)XDocument.Load(webConfig).Root?.Element("system.webServer")?.Element("security")
+                ?.Element("requestFiltering")?.Element("requestLimits")?.Attribute("maxAllowedContentLength");
+            return long.TryParse(value, out var bytes) && bytes > 0 ? bytes : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Yazar ve GERİ OKUYARAK doğrular; yazılamadıysa <c>false</c> (çağıran kullanıcıya bildirmek zorundadır).</summary>
+    public static bool TrySetMaxAllowedContentLength(string root, long bytes)
     {
         if (string.IsNullOrWhiteSpace(root) || bytes <= 0)
         {
-            return;
+            return true;
+        }
+
+        var expected = Math.Min(bytes, MaxAllowedContentLengthCeiling);
+        return SetMaxAllowedContentLength(root, bytes) && ReadMaxAllowedContentLength(root) == expected;
+    }
+
+    public static bool SetMaxAllowedContentLength(string root, long bytes)
+    {
+        if (string.IsNullOrWhiteSpace(root) || bytes <= 0)
+        {
+            return true;
         }
 
         EnsureSafePublishRoot(root);
@@ -163,10 +196,12 @@ internal static class WebAppPublisher
             var requestLimits = EnsureChild(EnsureChild(EnsureChild(EnsureChild(configuration, "system.webServer"), "security"), "requestFiltering"), "requestLimits");
             requestLimits.SetAttributeValue("maxAllowedContentLength", bytes.ToString());
             document.Save(webConfig);
+            return true;
         }
-        catch
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Xml.XmlException)
         {
-            // Best-effort: yazılamazsa varsayılan IIS limiti geçerli kalır.
+            // Yazılamadı: IIS limiti eski değerinde kalır. SESSİZ DEĞİL: çağıran false'u kullanıcıya bildirir.
+            return false;
         }
     }
 

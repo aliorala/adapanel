@@ -1,3 +1,4 @@
+using AdaPanel.Core.Common;
 using AdaPanel.Api.Security;
 using AdaPanel.Core.Dtos.Common;
 using AdaPanel.Core.Dtos.Sites;
@@ -131,6 +132,21 @@ public sealed class SiteHostingSettingsController(
         return Ok(ApiResponse<ComposerRunResultDto>.Ok(result, "node.completed"));
     }
 
+    /// <summary>
+    /// Genel WP-CLI ucundan YEDEKSİZ <c>search-replace</c> çalıştırılamaz (tüm tabloları yeniden yazar): yedek alan ve onay
+    /// isteyen <c>POST wordpress/{site}/search-replace</c> ucuna yönlendiren açık hata verilir. <c>--dry-run</c> serbesttir.
+    /// </summary>
+    internal static void EnsureSearchReplaceIsDryRun(string? command)
+    {
+        var tokens = (command ?? string.Empty).Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var first = tokens.Length > 0 && tokens[0].Equals("wp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        if (tokens.Length > first && tokens[first].Equals("search-replace", StringComparison.OrdinalIgnoreCase)
+            && !tokens.Any(token => token.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new AppException("wpcli.search_replace_use_toolkit", 400, 400);
+        }
+    }
+
     // panel WP Toolkit gibi: WP-CLI komutu (plugin/tema/çekirdek, search-replace, cache flush, user…).
     [HttpPost("wpcli-command")]
     [Authorize(Roles = "Administrator,Reseller")]
@@ -140,6 +156,7 @@ public sealed class SiteHostingSettingsController(
         CancellationToken cancellationToken)
     {
         await CustomerAccess.EnsureSiteAsync(customerScopes, User, siteName, cancellationToken);
+        EnsureSearchReplaceIsDryRun(request.Command);
         var result = await service.RunWpCliCommandAsync(siteName, request.Command, cancellationToken);
         await WriteAuditAsync("sites.wpcli.command", siteName, $"wp '{request.Command}' was run for '{siteName}' (exit code {result.ExitCode}).", cancellationToken);
         return Ok(ApiResponse<ComposerRunResultDto>.Ok(result, "wpcli.completed"));

@@ -121,7 +121,7 @@ public sealed class WordPressCloneIsolationTests : IDisposable
         });
         var database = Stub<IDatabaseService>((method, args) => method switch
         {
-            "GetEnginesAsync" => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new() { Engine = "mariadb", Installed = true }]),
+            "GetEnginesAsync" => Task.FromResult<IReadOnlyCollection<DatabaseEngineStatusDto>>([new() { Engine = "mariadb", Installed = true, Port = 3306 }]),
             "TransferDatabaseAsync" => Transfer((DatabaseTransferRequest)args[0]!),
             _ => throw new NotSupportedException(method)
         });
