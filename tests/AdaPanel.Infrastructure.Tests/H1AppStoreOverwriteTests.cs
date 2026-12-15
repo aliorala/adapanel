@@ -857,6 +857,58 @@ public sealed class H1AppStoreOverwriteTests : IDisposable
         Assert.True(File.Exists(Path.Combine(sideline, "b.txt")));
     }
 
+    [Fact]
+    public void Baglanti_ayrimi_saf_fonksiyonla_gercek_baglanti_atlanir_tekilleştirilmis_dosya_atlanmaz_belirsiz_klasor_girilmez()
+    {
+        const FileAttributes reparse = FileAttributes.ReparsePoint;
+        Assert.Equal(ContentSideline.EntryKind.Normal, ContentSideline.ClassifyEntry(FileAttributes.Normal, false, false));
+        Assert.Equal(ContentSideline.EntryKind.Link, ContentSideline.ClassifyEntry(reparse | FileAttributes.Directory, true, true));
+        Assert.Equal(ContentSideline.EntryKind.Link, ContentSideline.ClassifyEntry(reparse, false, true));
+        Assert.Equal(ContentSideline.EntryKind.Normal, ContentSideline.ClassifyEntry(reparse, false, false)); // veri tekilleştirme: LinkTarget null
+        Assert.Equal(ContentSideline.EntryKind.Unknown, ContentSideline.ClassifyEntry(reparse | FileAttributes.Directory, true, false));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    private static Microsoft.Win32.SafeHandles.SafeFileHandle HoldDirectoryExclusively(string directory)
+    {
+        // GENERIC_READ, paylaşım YOK, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (dizin açmak için)
+        var handle = CreateFile(directory, 0x80000000, 0, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        Assert.False(handle.IsInvalid, "dizin paylaşımsız açılamadı");
+        return handle;
+    }
+
+    [Fact]
+    public async Task Listelenemeyen_alt_klasor_yedegi_durdurur_kurulum_baslamaz_icerik_yerinde_yarim_zip_yok()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var target = Path.Combine(Path.GetTempPath(), "adapanel-h1-deny-" + Guid.NewGuid().ToString("N"), "site");
+        var locked = Path.Combine(target, "kilitli");
+        Directory.CreateDirectory(locked);
+        File.WriteAllText(Path.Combine(target, "musteri.php"), "ONEMLI");
+        File.WriteAllText(Path.Combine(locked, "gizli.txt"), "G");
+        // Bu makinede (yedekleme ayrıcalığı olan yönetici süreci) Deny ACL'si listelemeyi ENGELLEMİYOR (Deny FullControl ile de denendi).
+        // Listelenemeyen klasör, dizin tanıtıcısı PAYLAŞIMSIZ açılarak elde edilir: gerçek bir IOException (paylaşım ihlali).
+        using var exclusive = HoldDirectoryExclusively(locked);
+        try
+        {
+            var (service, _) = Kur();
+            var error = await Assert.ThrowsAsync<AppException>(() => service.InstallAsync(new InstallAppTemplateRequest { TemplateId = "plain-php", TargetPath = target, CleanInstall = true }));
+            Assert.Equal("store.backup_failed", error.MessageKey);
+            Assert.Equal("ONEMLI", File.ReadAllText(Path.Combine(target, "musteri.php")));
+            Assert.False(File.Exists(Path.Combine(target, "index.php")));
+            Assert.False(Directory.Exists(Path.Combine(kok, "app-install-previous")));
+            var zips = Directory.Exists(Path.Combine(kok, "app-install-backups")) ? Directory.GetFiles(Path.Combine(kok, "app-install-backups")) : [];
+            Assert.Empty(zips);
+        }
+        finally
+        {
+            exclusive.Dispose(); // "izni geri ver": tanıtıcıyı bırak
+            try { Directory.Delete(Path.GetDirectoryName(target)!, true); } catch { }
+        }
+    }
+
     private sealed class CapLogger : Microsoft.Extensions.Logging.ILogger
     {
         public List<string> Messages { get; } = [];

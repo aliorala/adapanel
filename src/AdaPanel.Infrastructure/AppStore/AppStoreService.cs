@@ -839,7 +839,8 @@ public sealed class AppStoreService(
     {
         using var stream = File.Create(zipPath);
         using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
-        foreach (var item in ContentSideline.WalkWithoutLinks(source))
+        // Listelenemeyen klasör IOException ile durdurur: eksik zip "tam yedek" sayılmasın (çağıran yarım zip'i siler).
+        foreach (var item in ContentSideline.WalkWithoutLinks(source, (failedPath, failure) => throw new IOException($"{failedPath}: {failure.Message}", failure)))
         {
             var relative = Path.GetRelativePath(source, item.FullName).Replace('\\', '/');
             if (item is DirectoryInfo)
@@ -859,15 +860,9 @@ public sealed class AppStoreService(
     /// <summary>Yedek yazılmadan ÖNCE: kaynak klasörün boyutu kadar (+%10, en az 64 MB) boş alan yoksa kurulum BAŞLAMAZ.</summary>
     private void EnsureFreeSpace(string sourceFolder, string targetFolder)
     {
-        long needed = 0;
-        try
-        {
-            needed = ContentSideline.WalkWithoutLinks(sourceFolder).OfType<FileInfo>().Sum(file => file.Length);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            logger.LogWarning(exception, "Yedek boyutu ölçülemedi: {Folder}", sourceFolder);
-        }
+        // Ölçülemeyen klasör hatayı yutmaz: IOException çağıranda store.backup_failed olur, kurulum başlamaz.
+        long needed = ContentSideline.WalkWithoutLinks(sourceFolder, (failedPath, failure) => throw new IOException($"{failedPath}: {failure.Message}", failure))
+            .OfType<FileInfo>().Sum(file => file.Length);
 
         needed += Math.Max(64L * 1024 * 1024, needed / 10);
         long free;

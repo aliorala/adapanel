@@ -200,6 +200,27 @@ public static class ContentSideline
     /// de döndürülmez (üzerinde işlem yapılmasın). Hidden/System dosyalar ATLANMAZ. Erişilemeyen klasör
     /// <paramref name="onError"/> ile bildirilir, gezinti devam eder.
     /// </summary>
+    public enum EntryKind { Normal, Link, Unknown }
+
+    /// <summary>
+    /// Saf ayrım: yeniden ayrıştırma noktası olup hedefi OLAN (junction/symlink) = Link; hedefi olmayan DOSYA (ör. veri tekilleştirme)
+    /// = Normal (atlanmaz); hedefi olmayan KLASÖR = Unknown (emin olunamaz, girilmez).
+    /// </summary>
+    public static EntryKind ClassifyEntry(FileAttributes attributes, bool isDirectory, bool hasLinkTarget)
+    {
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return EntryKind.Normal;
+        }
+
+        if (hasLinkTarget)
+        {
+            return EntryKind.Link;
+        }
+
+        return isDirectory ? EntryKind.Unknown : EntryKind.Normal;
+    }
+
     public static IEnumerable<FileSystemInfo> WalkWithoutLinks(string root, Action<string, Exception>? onError = null)
     {
         var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0, IgnoreInaccessible = false, ReturnSpecialDirectories = false };
@@ -221,9 +242,25 @@ public static class ContentSideline
 
             foreach (var child in children)
             {
-                if ((child.Attributes & FileAttributes.ReparsePoint) != 0)
+                bool hasTarget;
+                try { hasTarget = child.LinkTarget is not null; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    continue; // bağlantıya girme, dokunma
+                    onError?.Invoke(child.FullName, exception);
+                    continue;
+                }
+
+                var kind = ClassifyEntry(child.Attributes, child is DirectoryInfo, hasTarget);
+                if (kind == EntryKind.Link)
+                {
+                    continue; // gerçek bağlantı: girme, dokunma
+                }
+
+                if (kind == EntryKind.Unknown)
+                {
+                    // Hedefi okunamayan yeniden ayrıştırma noktalı KLASÖR: girmek güvenli mi bilinmiyor; çağıran hata sayar.
+                    onError?.Invoke(child.FullName, new IOException("Directory is a reparse point whose target could not be determined."));
+                    continue;
                 }
 
                 yield return child;
