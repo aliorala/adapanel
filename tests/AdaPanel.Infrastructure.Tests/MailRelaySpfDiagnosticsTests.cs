@@ -38,6 +38,21 @@ public sealed class MailRelaySpfDiagnosticsTests
         Assert.Equal("v=spf1 mx include:_spf.saglayici.com ~all", denetim.Found);   // kayıt olduğu gibi gösterilir, ezilmez
     }
 
+    [Theory]
+    [InlineData("v=spf1 mx a ip4:203.0.113.5 ip4:198.51.100.9 ~all")]   // röle IP'si ip4: ile eklenmiş olabilir
+    [InlineData("v=spf1 mx a a:relay.saglayici.com ~all")]
+    [InlineData("v=spf1 mx a ip4:203.0.113.5 ~all | v=spf1 include:x ~all")]   // birden çok kayıt
+    public void Yayindaki_SPF_panelinkinden_farkliysa_FAIL_denmez(string yayinda)
+        => Assert.Equal("unknown", MailDiagnosticsRunner.BuildRelaySpfCheck(Role(true), false, Teshis(yayinda))!.Status);
+
+    [Fact]
+    public void SPF_okunamadiysa_FAIL_denmez()
+    {
+        var teshis = Teshis("");
+        teshis.Checks[0].Status = "unknown";
+        Assert.Equal("unknown", MailDiagnosticsRunner.BuildRelaySpfCheck(Role(true), false, teshis)!.Status);
+    }
+
     [Fact]
     public void Role_durumu_okunamadiysa_unknown()
     {

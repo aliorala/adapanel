@@ -140,10 +140,13 @@ internal static class MailDiagnosticsRunner
             ? panelRecord[..allIndex] + " " + placeholder + panelRecord[allIndex..]
             : panelRecord + " " + placeholder;
 
-        // Yayındaki SPF bir include:/redirect= içeriyorsa kullanıcı muhtemelen sağlayıcıyı eklemiştir: ölçemeyiz → unknown.
-        // Hiçbiri yoksa yalnız sunucu sayılıyor demektir → fail.
-        var covered = found.Contains("include:", StringComparison.OrdinalIgnoreCase)
-            || found.Contains("redirect=", StringComparison.OrdinalIgnoreCase);
+        // YANLIŞ "fail" YOK: SPF okunamadıysa (DNS sorgusu başarısız) ya da yayındaki kayıt panelin ürettiğinden FARKLIYSA
+        // (include:/redirect=, ama ip4:/a:/mx: ile eklenmiş röle de olabilir, birden çok kayıt da) röle kapsanmış olabilir:
+        // ölçemeyiz → unknown. Yalnız yayındaki kayıt panelin yalnız-sunucu kaydıyla BİREBİR aynıysa ya da hiç SPF yoksa fail.
+        var unreadable = spf is null || spf.Status == "unknown";
+        var identical = !string.IsNullOrWhiteSpace(found) && !string.IsNullOrWhiteSpace(spf?.Expected)
+            && string.Equals(NormalizeSpaces(found), NormalizeSpaces(spf!.Expected), StringComparison.Ordinal);
+        var covered = unreadable || (!string.IsNullOrWhiteSpace(found) && !identical);
         return new MailDiagnosticCheckDto
         {
             Key = RelaySpfKey,

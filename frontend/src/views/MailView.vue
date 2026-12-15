@@ -1117,7 +1117,7 @@ import { usePagination } from "../composables/usePagination";
 import { extractApiDetails, extractApiMessage, useAuthStore } from "../stores/auth";
 import { useSitesStore } from "../stores/sites";
 import { copyToClipboard } from "../utils/clipboard";
-import { siteWebDomain } from "../utils/siteDomain";
+import { siteMailDomain } from "../utils/siteDomain";
 
 // Site bağlamından (Web Siteleri > site > Mail) gelindiğinde o sitenin alan adını
 // önceden seçmek için opsiyonel prop (profesyonel paneller gibi domain-içi Mail sekmesi).
@@ -1496,7 +1496,7 @@ const mailDomains = computed(() => {
       countMeasured: domain.accountCountMeasured === true && Number.isSafeInteger(domain.accountCount) && domain.accountCount >= 0, active: true });
   }
   for (const site of sitesStore.sites) {
-    const domain = siteWebDomain(site);
+    const domain = siteMailDomain(site);
     if (domain && !map.has(domain)) map.set(domain, { name: domain, accountCount: 0, countMeasured: false, active: false });
   }
 
