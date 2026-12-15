@@ -229,6 +229,37 @@ public sealed class SslYenilemeSonrasiBaglamaTests
         Assert.Equal(2, result.BindingsUpdatedCount);
     }
 
+    [Fact]
+    public async Task Duraklatma_varken_kimliksiz_kayitlar_da_yenilenir_duraklatilan_haric()
+    {
+        using var f = new Flow();
+        await f.Files.WriteAsync("config/ssl.json", new[] { new AdaPanel.Core.Dtos.Ssl.SslCertificateDto
+        {
+            HostName = "p.test", SiteName = "site", Thumbprint = NewA, Port = 443, NotAfterUtc = DateTime.UtcNow.AddDays(80),
+            ManagedRenewalId = "PAUSED", ManagedRenewalSiteId = 7, RenewalPaused = true
+        } });
+        var result = await f.Service.RenewAllAsync();
+        Assert.Contains(f.Commands, c => c.Contains("--id \"legacy\""));
+        Assert.Contains(f.Commands, c => c.Contains("--id \"A\""));
+        Assert.DoesNotContain(f.Commands, c => c.Contains("PAUSED"));
+        Assert.DoesNotContain(f.Commands, c => c == "--renew --baseuri https://acme-v02.api.letsencrypt.org/");
+        Assert.True(result.Measured);
+    }
+
+    [Fact]
+    public async Task Duraklatma_varken_kayitlar_okunamazsa_tur_basari_demez()
+    {
+        using var f = new Flow { RecordsThrow = true };
+        await f.Files.WriteAsync("config/ssl.json", new[] { new AdaPanel.Core.Dtos.Ssl.SslCertificateDto
+        {
+            HostName = "p.test", SiteName = "site", Thumbprint = NewA, Port = 443, NotAfterUtc = DateTime.UtcNow.AddDays(80),
+            ManagedRenewalId = "PAUSED", ManagedRenewalSiteId = 7, RenewalPaused = true
+        } });
+        var result = await f.Service.RenewAllAsync();
+        Assert.False(result.Measured);
+        Assert.Empty(f.Commands);
+    }
+
     private sealed class Flow : IDisposable
     {
         private readonly string root = Path.Combine(Path.GetTempPath(), "AdaPanelSslRebind-" + Guid.NewGuid().ToString("N"));
@@ -242,6 +273,7 @@ public sealed class SslYenilemeSonrasiBaglamaTests
         public bool RecordsThrow, RevokeAfterRenewal;
         public int RevokeAfterWrites = -1;
         public Action? OnRenewal;
+        public List<string> Commands { get; } = [];
         private bool renewed;
 
         public Flow()
@@ -279,7 +311,7 @@ public sealed class SslYenilemeSonrasiBaglamaTests
                 { SiteName = b.SiteName, BindingInformation = b.Information, Thumbprint = b.Thumbprint.ToLowerInvariant(), CertificateReadable = true, StoreName = b.StoreName }).ToArray()),
                 bindingRepair: repair)
             {
-                RenewalCommand = (_, _, _) => { renewed = true; OnRenewal?.Invoke(); return Task.FromResult(new CommandResult { ExitCode = 0 }); },
+                RenewalCommand = (_, args, _) => { Commands.Add(args); renewed = true; OnRenewal?.Invoke(); return Task.FromResult(new CommandResult { ExitCode = 0 }); },
                 RenewalRecordsAsync = (_, _, _) => RecordsThrow ? throw new IOException("unreadable") : Task.FromResult<IReadOnlyList<JsonElement>>(Records())
             };
         }
@@ -297,7 +329,8 @@ public sealed class SslYenilemeSonrasiBaglamaTests
                 [{"Id":"A","History":[
                   {"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{OldA2.ToUpperInvariant()}}"}]},
                   {"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{OldA.ToUpperInvariant()}}"}]},
-                  {"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{NewA.ToUpperInvariant()}}"}]}]}]
+                  {"Success":true,"OrderResults":[{"Success":true,"Thumbprint":"{{NewA.ToUpperInvariant()}}"}]}]},
+                 {"Id":"legacy","History":[]},{"Id":"PAUSED","History":[]}]
                 """);
             return doc.RootElement.EnumerateArray().Select(e => e.Clone()).ToArray();
         }
@@ -318,5 +351,94 @@ public sealed class SslYenilemeSonrasiBaglamaTests
         public Task<SiteDto> AddBindingAsync(string s, SiteBindingRequest r, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SiteDto> RemoveBindingAsync(string s, RemoveSiteBindingRequest r, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<IReadOnlyCollection<SiteDto>> ImportExistingSitesAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+}
+
+/// <summary>Onarim envanteri, ozeti bos BASKA baglar yuzunden tum sitelerde 502 vermemeli.</summary>
+public sealed class SslOnarimEnvanteriBosOzetTests
+{
+    private static async Task<(bool Success, string Out)> RunInventory(string bindings)
+    {
+        var script = SslBindingRepairService.InventoryScript.Replace("Import-Module WebAdministration -ErrorAction Stop", "");
+        var mock = "function Get-Website { @([pscustomobject]@{Name='s'; Bindings=[pscustomobject]@{Collection=@(" + bindings + ")}}) }\n";
+        var result = await ProcessRunner.RunPowerShellAsync(mock + script, default);
+        return (result.Success, result.StandardOutput);
+    }
+
+    private static string B(string info, string hash, string flags) =>
+        $"[pscustomobject]@{{protocol='https'; bindingInformation='{info}'; certificateHash={hash}; certificateStoreName='My'; sslFlags={flags}}}";
+
+    [Theory]
+    [InlineData("$null")]
+    [InlineData("''")]
+    public async Task Ozeti_bos_baska_bag_envanteri_durdurmaz_ve_sertifika_yok_olarak_gelir(string bosOzet)
+    {
+        var (ok, output) = await RunInventory(
+            B("*:443:ok.test", "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "1") + "," + B("*:443:bos.test", bosOzet, "1") + "," + B("*:444:ccs.test", bosOzet, "3"));
+        Assert.True(ok, output);
+        var rows = JsonSerializer.Deserialize<BindingSnapshot[]>(output, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(3, rows.Length);
+        Assert.Equal("", rows.Single(r => r.HostName == "bos.test").Thumbprint);
+        Assert.Equal("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", rows.Single(r => r.HostName == "ok.test").Thumbprint);
+    }
+
+    [Theory]
+    [InlineData("'zz'", "1")]
+    [InlineData("'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "$null")]
+    public async Task Bozuk_ozet_ya_da_okunamayan_bayrak_hala_durdurur(string hash, string flags)
+    {
+        var (ok, _) = await RunInventory(B("*:443:bozuk.test", hash, flags));
+        Assert.False(ok);
+    }
+
+    [Fact]
+    public void Hedef_bagin_kendisi_sertifikasizsa_onarim_engellenir()
+    {
+        var target = new BindingSnapshot("s", "bos.test", "*:443:bos.test", "*", 443, "", "", 1);
+        var candidate = new CertificateEvidence(new("n", "CN=x", DateTime.UtcNow.AddDays(50), true), "My", true, true);
+        Assert.NotEqual("", BlockReason(target, [target], candidate, null));
+    }
+}
+
+public sealed class SslUyariVeDuraklatmaTests
+{
+    private static AdaPanel.Core.Dtos.Ssl.SslCertificateDto Cert(bool? bound, DateTime? stamp) => new()
+    { HostName = "h.test", SiteName = "s", Thumbprint = new string('a', 40), NotAfterUtc = DateTime.UtcNow.AddDays(60), IsCertificateBound = bound, BindingCheckedAtUtc = stamp };
+
+    [Fact]
+    public void Taze_olculmus_sapma_uyari_uretir()
+    {
+        var now = DateTime.UtcNow;
+        var alert = Assert.Single(AdaPanel.Infrastructure.Automation.AutomationService.SslHealthAlerts([Cert(false, now.AddHours(-1))], "completed", now, "", now));
+        Assert.Equal("cert-binding:s:h.test", alert.Key);
+        Assert.Contains("Nginx", alert.Body);
+    }
+
+    [Theory]
+    [InlineData(true, 1)]      // bag dogru (otomatik tasima basarili)
+    [InlineData(null, 1)]      // olculemedi
+    [InlineData(false, 24 * 40)] // bayat olcum
+    public void Dogru_olculemedi_ya_da_bayat_baglama_uyari_uretmez(bool? bound, int ageHours)
+    {
+        var now = DateTime.UtcNow;
+        Assert.Empty(AdaPanel.Infrastructure.Automation.AutomationService.SslHealthAlerts([Cert(bound, now.AddHours(-ageHours))], "completed", now, "", now));
+    }
+
+    [Theory]
+    [InlineData("failed", true)]
+    [InlineData("completed_with_errors", true)]
+    [InlineData("completed", false)]
+    public void Yenileme_turu_hatasi_uyari_uretir_basari_uretmez(string status, bool expected)
+    {
+        var now = DateTime.UtcNow;
+        var alerts = AdaPanel.Infrastructure.Automation.AutomationService.SslHealthAlerts([], status, now.AddHours(-2), "x", now);
+        Assert.Equal(expected, alerts.Any(a => a.Key == "ssl-renewal-run"));
+    }
+
+    [Fact]
+    public void Eski_hata_durumu_artik_uyari_uretmez()
+    {
+        var now = DateTime.UtcNow;
+        Assert.Empty(AdaPanel.Infrastructure.Automation.AutomationService.SslHealthAlerts([], "failed", now.AddDays(-5), "x", now));
     }
 }

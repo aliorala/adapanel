@@ -304,7 +304,13 @@ public sealed class SslBindingRepairService(JsonFileStore files, IIisSiteService
             $ip=$matches[1]; $port=[int]$matches[2]; $hostName=$matches[3]
             $hash=$b.certificateHash
             if($hash -is [byte[]]){$hash=[BitConverter]::ToString($hash).Replace('-','')}
-            if($hash -isnot [string] -or $hash -notmatch '^[0-9a-fA-F]{40}$' -or $null -eq $b.sslFlags){throw 'Unreadable binding'}
+            # Ozeti BOS baglama (sertifikasiz ya da CCS) "sertifika yok"tur; digerlerinin onarimini engellemez.
+            # Hedef baglamanin kendisi icin BlockReason (no_rollback) yine durdurur. Bozuk (bos olmayan) ozet ya da
+            # okunamayan bayrak HALA envanteri durdurur.
+            if($null -eq $hash){$hash=''}
+            if($hash -isnot [string]){throw 'Unreadable binding'}
+            $hash=$hash.Trim()
+            if(($hash -ne '' -and $hash -notmatch '^[0-9a-fA-F]{40}$') -or $null -eq $b.sslFlags){throw 'Unreadable binding'}
             [pscustomobject]@{siteName=[string]$s.Name; hostName=$hostName; information=[string]$b.bindingInformation; ip=$ip;
               port=$port; thumbprint=$hash; storeName=[string]$b.certificateStoreName; flags=[int]$b.sslFlags}
           }

@@ -1369,6 +1369,32 @@ public sealed class AutomationService(
         }
     }
 
+    /// <summary>
+    /// Sertifika SAGLIGI uyarilari (bitis tarihinden bagimsiz): (1) TAZE olculmus baglama sapmasi
+    /// (<see cref="SslBindingDrift"/>), (2) son yenileme turunun hatasi. Yeni otomatik baglama adimi
+    /// basariliysa sapma kalmaz ve tur "completed" biter, yani uyari CIKMAZ.
+    /// </summary>
+    internal static IReadOnlyList<(string Key, string Subject, string Body)> SslHealthAlerts(
+        IEnumerable<SslCertificateDto> certs, string? lastStatus, DateTime? lastRunUtc, string? lastDetails, DateTime now)
+    {
+        var list = new List<(string, string, string)>();
+        foreach (var cert in certs)
+        {
+            if (Ssl.SslBindingDrift.Evaluate(cert.IsCertificateBound, cert.BindingCheckedAtUtc, now) != Ssl.SslBindingDrift.Verdict.Drifted) continue;
+            list.Add(($"cert-binding:{cert.SiteName}:{cert.HostName}",
+                $"AdaPanel uyari: {cert.HostName} IIS baglamasi eski sertifikada",
+                $"{cert.HostName} ({cert.SiteName}) icin IIS HTTPS baglamasi panelin kayitli (yenilenmis) sertifikasini sunmuyor; " +
+                "bu olcum IIS baglamasidir, onde ayri bir sunucu (ornegin Nginx) varsa ziyaretcinin gordugunu gostermez. " +
+                "Sertifika Danisman ekranindaki onarimla baglanabilir."));
+        }
+        if (lastStatus is "failed" or "completed_with_errors" && lastRunUtc is { } run && now - run.ToUniversalTime() <= TimeSpan.FromDays(2))
+        {
+            list.Add(("ssl-renewal-run", "AdaPanel uyari: SSL yenileme turu hatali bitti",
+                "Son otomatik SSL yenileme turu '" + lastStatus + "' ile bitti. Ayrinti: " + SecretRedactor.Redact(lastDetails ?? "")));
+        }
+        return list;
+    }
+
     private async Task RunAlertChecksAsync(CancellationToken cancellationToken)
     {
         var state = await LoadAsync(cancellationToken);
@@ -1430,6 +1456,11 @@ public sealed class AutomationService(
                         : $"{cert.HostName} ({cert.SiteName}) sertifikasinin bitisine {daysLeft:F0} gun kaldi."));
             }
         }
+
+        // Yenileme sonrasi baglama sapmasi ve yenileme turu hatasi: yukaridaki kontrol yalniz ssl.json'daki
+        // bitis tarihine bakar; yenileme o tarihi yeniye cekince IIS baglamasi eski sertifikada kalsa bile
+        // sessiz kaliyordu. Ayni cooldown (24 saat) ve ayni anahtar kurallari gecerli.
+        alerts.AddRange(SslHealthAlerts(certs, state.LastSslStatus, state.LastSslRunUtc, state.LastSslDetails, now));
 
         // Bilesen guncellemeleri: gunluk kontrol bekleyen guncelleme bulduysa haber ver. Eski surumde
         // kalmak en sik guvenlik acigi kaynagidir; cooldown 24 saat oldugu icin gunde bir hatirlatir.

@@ -659,14 +659,14 @@ public sealed class WinAcmeSslService(
         foreach (var line in updated) logger.LogWarning("{Line}", line);
         foreach (var failure in result.Failures) logger.LogWarning("{Failure}", failure);
         foreach (var note in result.Notes) logger.LogInformation("{Note}", note);
-        return new(result.Measured, updated, result.Failures.Count(f => !f.StartsWith("Baglama yeniden baglama olculemedi", StringComparison.Ordinal)),
+        return new(result.Measured, updated, result.Measured ? result.Failures.Count : 0,
             result.Failures.ToArray(), updated.Concat(result.Failures).Concat(result.Notes).ToArray());
     }
 
     /// <summary>
     /// Panel tetikli yenileme. Duraklatilmis kayit YOKSA eski davranis (tek <c>--renew</c> turu) aynen
-    /// korunur. Varsa win-acme'nin "bunu atla" bayragi olmadigi icin duraklatilmamis panel kayitlari
-    /// kimlikle (<c>--renew --id</c>) tek tek yenilenir ve cikti bunu acikca soyler.
+    /// korunur. Varsa win-acme'nin "bunu atla" bayragi olmadigi icin duraklatilmamis TUM uretim kayitlari
+    /// (kimliksiz/panel disi dahil) kimlikle (<c>--renew --id</c>) tek tek yenilenir ve cikti bunu acikca soyler.
     /// </summary>
     private async Task<CommandResult> RunRenewalAsync(string wacs, CancellationToken cancellationToken)
     {
@@ -677,7 +677,19 @@ public sealed class WinAcmeSslService(
             return await RenewalCommand(wacs, "--renew --baseuri " + baseUri, cancellationToken);
 
         var pausedIds = production.Where(item => item.RenewalPaused).Select(item => item.ManagedRenewalId!.Trim()).ToHashSet(StringComparer.Ordinal);
-        var ids = production.Select(item => item.ManagedRenewalId!.Trim()).Where(id => !pausedIds.Contains(id)).Distinct(StringComparer.Ordinal).ToArray();
+        // win-acme'nin "bunu atla" bayragi yok. Bu yuzden TUM uretim kayitlari (kimliksiz/panel disi dahil)
+        // win-acme kayit dosyalarindan okunur ve duraklatilanlar HARIC hepsi tek tek yenilenir. Kayitlar
+        // okunamazsa tur BASARI demez: kimliksiz kayitlarin atlandigini bilmeden "tamamlandi" yazilmaz.
+        IReadOnlyList<System.Text.Json.JsonElement> all;
+        try { all = await RenewalRecordsAsync(wacs, false, cancellationToken); }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger.LogWarning(error, "win-acme yenileme kayitlari okunamadi; duraklatma varken tur calistirilamadi.");
+            return new CommandResult { ExitCode = 1, StandardError = "win-acme yenileme kayitlari okunamadi; duraklatilmamis kayitlar yenilenemedi." };
+        }
+        var ids = all.Select(record => SslRenewalVerification.String(record, "Id")?.Trim())
+            .Concat(production.Select(item => item.ManagedRenewalId!.Trim()))
+            .Where(id => !string.IsNullOrEmpty(id) && !pausedIds.Contains(id!)).Select(id => id!).Distinct(StringComparer.Ordinal).ToArray();
         var output = new StringBuilder();
         var success = true;
         var errors = new StringBuilder();
@@ -688,7 +700,7 @@ public sealed class WinAcmeSslService(
             if (!string.IsNullOrWhiteSpace(one.StandardOutput)) output.AppendLine(one.StandardOutput);
             if (!string.IsNullOrWhiteSpace(one.StandardError)) errors.AppendLine(one.StandardError);
         }
-        output.AppendLine($"Panel duraklatilmis {pausedIds.Count} yenileme kaydini atladi; kimliksiz (panel disi) win-acme kayitlari bu turda yenilenmedi.");
+        output.AppendLine($"Panel duraklatilmis {pausedIds.Count} yenileme kaydini atladi; diger {ids.Length} kayit (kimliksiz/panel disi dahil) tek tek yenilendi.");
         return new CommandResult { ExitCode = success ? 0 : 1, StandardOutput = output.ToString(), StandardError = errors.ToString() };
     }
 
