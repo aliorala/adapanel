@@ -894,7 +894,7 @@ public sealed class AutomationService(
                     $"missing={result.MissingFromStoreCount}; unverified={result.UnverifiedCount}; " +
                     $"binding-drift={result.BindingDriftCount}; bindings-measured={(result.BindingsMeasured ? "true" : "false")}.";
                 state.LastSslDetails += $"\nBinding update: updated={result.BindingsUpdatedCount}; " +
-                    $"failed={result.BindingUpdateFailedCount}; measured={(result.BindingUpdateMeasured ? "true" : "false")}.";
+                    $"errors={result.BindingUpdateFailedCount}; measured={(result.BindingUpdateMeasured ? "true" : "false")}.";
                 // Denetim izi: otomatik tasinan her baglamanin eski ve yeni parmak izi gorunur.
                 foreach (var line in result.BindingUpdates) state.LastSslDetails += "\n" + line;
                 if (!string.IsNullOrWhiteSpace(result.FailureReason))

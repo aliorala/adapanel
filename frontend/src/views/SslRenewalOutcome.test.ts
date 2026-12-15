@@ -89,3 +89,11 @@ it.each(["site", "session", "unmount"])("does not publish a renewal into a repla
   const reads = vi.mocked(getSslWorkspace).mock.calls.length; pending.resolve(success()); await first;
   expect(state.notice).toBe(""); expect(getSslWorkspace).toHaveBeenCalledTimes(reads);
 });
+it("shows moved and failed IIS binding counts; a failed move is an error, a clean move is not", async () => {
+  vi.mocked(renewAllCertificates).mockResolvedValue({ ...success(), bindingsUpdatedCount: 2, bindingUpdateFailedCount: 0 });
+  let state = await mount(); await state.renew();
+  expect(state.notice).toContain('panel.ssl.renewalBindings {"updated":2,"failed":0}'); expect(state.noticeError).toBe(false);
+  vi.mocked(renewAllCertificates).mockResolvedValue({ ...success(), bindingsUpdatedCount: 1, bindingUpdateFailedCount: 1 });
+  state = await mount(); await state.renew();
+  expect(state.notice).toContain('panel.ssl.renewalBindings {"updated":1,"failed":1}'); expect(state.noticeError).toBe(true);
+});
