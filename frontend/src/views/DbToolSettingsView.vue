@@ -322,5 +322,4 @@ label:not(:where(.check-field, .checkbox-field, .checkbox-row)) { display: grid;
 .remote-block { margin-top: 12px; }
 .remote-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
 .remote-source { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.remote-confirm { margin-top: 12px; }
 </style>
