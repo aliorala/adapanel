@@ -662,6 +662,16 @@ public sealed partial class FtpService(
             homeConfigurationMayHaveChanged = true;
             await ConfigureUserHomeAsync(userName, homePath, cancellationToken);
 
+            // VAR OLAN HESABIN YENİ PAROLASI EN SON YEREL İŞLEMDİR (madde 38/39): izin ve ana dizin adımlarından biri
+            // başarısız olursa eski parola yerinde kalır. Yedekten geri yükleme (KeepExistingPassword) parolaya dokunmaz.
+            if (parolaSonradanUygulanacak)
+            {
+                await Approve(cancellationToken);
+                var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
+                if (!passwordResult.Success)
+                    throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
+            }
+
             var record = new FtpUserState
             {
                 UserName = userName,
@@ -695,16 +705,6 @@ public sealed partial class FtpService(
                     return liste.ToArray();
                 },
                 Approve, cancellationToken);
-            // VAR OLAN HESABIN YENİ PAROLASI EN SON ADIMDIR (madde 38/39): izin/ana dizin/kayıt adımlarından biri
-            // başarısız olursa eski parola yerinde kalır. Yedekten geri yükleme (KeepExistingPassword) parolaya dokunmaz.
-            if (parolaSonradanUygulanacak)
-            {
-                await Approve(cancellationToken);
-                var passwordResult = await RunCommandAsync("net.exe", $"user \"{userName}\" \"{request.Password}\" /y", cancellationToken: cancellationToken);
-                if (!passwordResult.Success)
-                    throw new AppException("ftp.password_change_failed", 500, 500, BuildCommandDetails(passwordResult));
-            }
-
             return new FtpUserDto
             {
                 UserName = record.UserName,
