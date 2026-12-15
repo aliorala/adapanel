@@ -872,6 +872,171 @@ public sealed class SiteHostingSettingsService(
         };
     }
 
+    // H1-16: WordPress otomatik güncelleme için SABİT komutlar. Genel WP-CLI ekranında "config" yasak KALIR; bu uç
+    // yalnız aşağıdaki üç komutu (bayrak yalnız true/false/enable/disable) çalıştırır, kullanıcı metni komuta girmez.
+    internal Func<string, CancellationToken, Task<ComposerRunResultDto>>? WpCliStepRunner { get; init; }
+
+    internal static (string Name, string Arguments)[] WpAutoUpdateSteps(bool enabled) =>
+    [
+        ("core", $"config set WP_AUTO_UPDATE_CORE {(enabled ? "true" : "false")} --raw"),
+        ("plugins", $"plugin auto-updates {(enabled ? "enable" : "disable")} --all"),
+        ("themes", $"theme auto-updates {(enabled ? "enable" : "disable")} --all")
+    ];
+
+    private async Task<string> PrepareWordPressWorkDirAsync(string siteName, CancellationToken cancellationToken)
+    {
+        var site = await iisSiteService.GetSiteAsync(siteName, cancellationToken);
+        var workDir = string.IsNullOrWhiteSpace(site.ApplicationRootPath) ? site.PhysicalPath : site.ApplicationRootPath;
+        if (!File.Exists(Path.Combine(workDir, "wp-load.php")) && !File.Exists(Path.Combine(workDir, "wp-config.php")))
+        {
+            throw new AppException("wpcli.not_wordpress", 409, 409);
+        }
+
+        // Genel WP-CLI yolundaki aynı koruma: wp-cli.yml ile keyfî dosya yükletilemez.
+        var configViolation = FindWpCliProjectConfigViolation(workDir);
+        if (configViolation is not null)
+        {
+            throw new AppException("wpcli.unsafe_config", 409, 409, configViolation);
+        }
+
+        return workDir;
+    }
+
+    private async Task<ComposerRunResultDto> RunFixedWpCliAsync(string workDir, string arguments, CancellationToken cancellationToken)
+    {
+        if (WpCliStepRunner is not null)
+        {
+            return await WpCliStepRunner(arguments, cancellationToken);
+        }
+
+        var phpPath = await ResolvePhpExecutableAsync(cancellationToken);
+        var wpCli = await EnsureWpCliAsync(cancellationToken);
+        var result = await LimitedIdentityRunner.RunAsync(
+            phpPath,
+            $"\"{wpCli}\" {arguments} --no-color",
+            workDir,
+            workDir,
+            TimeSpan.FromMinutes(10),
+            cancellationToken);
+        return new ComposerRunResultDto { ExitCode = result.ExitCode, Output = result.StandardOutput, Error = result.StandardError };
+    }
+
+    public async Task<WordPressAutoUpdateResultDto> SetWordPressAutoUpdatesAsync(string siteName, bool enabled, CancellationToken cancellationToken = default)
+    {
+        var workDir = await PrepareWordPressWorkDirAsync(siteName, cancellationToken);
+        var steps = new List<WordPressAutoUpdateStepDto>();
+        foreach (var (name, arguments) in WpAutoUpdateSteps(enabled))
+        {
+            try
+            {
+                var run = await RunFixedWpCliAsync(workDir, arguments, cancellationToken);
+                steps.Add(new WordPressAutoUpdateStepDto
+                {
+                    Name = name, ExitCode = run.ExitCode, Succeeded = run.ExitCode == 0, Output = run.Output, Error = run.Error
+                });
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // Bir adımın çalıştırılamaması diğerlerini DURDURMAZ ve başarı gibi görünmez: adım ayrı, başarısız raporlanır.
+                steps.Add(new WordPressAutoUpdateStepDto { Name = name, ExitCode = -1, Succeeded = false, Error = exception.Message });
+            }
+        }
+
+        var succeeded = steps.All(step => step.Succeeded);
+        var partial = !succeeded && steps.Any(step => step.Succeeded);
+        return new WordPressAutoUpdateResultDto
+        {
+            Enabled = enabled,
+            Steps = [.. steps],
+            Succeeded = succeeded,
+            PartiallyApplied = partial,
+            MessageKey = succeeded ? "wp.autoupdate_done" : partial ? "wp.autoupdate_partial" : "wp.autoupdate_failed"
+        };
+    }
+
+    public async Task<WordPressAutoUpdateStatusDto> GetWordPressAutoUpdatesAsync(string siteName, CancellationToken cancellationToken = default)
+    {
+        var workDir = await PrepareWordPressWorkDirAsync(siteName, cancellationToken);
+        var status = new WordPressAutoUpdateStatusDto();
+
+        try
+        {
+            var core = await RunFixedWpCliAsync(workDir, "config get WP_AUTO_UPDATE_CORE", cancellationToken);
+            if (core.ExitCode == 0)
+            {
+                status.CoreValue = core.Output.Trim().ToLowerInvariant();
+                status.CoreMeasured = status.CoreValue.Length > 0;
+            }
+            else if (core.Error.Contains("undefined", StringComparison.OrdinalIgnoreCase)
+                     || core.Output.Contains("undefined", StringComparison.OrdinalIgnoreCase))
+            {
+                status.CoreValue = "default";
+                status.CoreMeasured = true;
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException) { /* ölçülemedi: CoreMeasured=false */ }
+
+        (status.PluginsTotal, status.PluginsOn, status.PluginsMeasured) = await MeasureAutoUpdateListAsync(workDir, "plugin", cancellationToken);
+        (status.ThemesTotal, status.ThemesOn, status.ThemesMeasured) = await MeasureAutoUpdateListAsync(workDir, "theme", cancellationToken);
+
+        var measured = status.CoreMeasured && status.PluginsMeasured && status.ThemesMeasured;
+        status.AllEnabled = measured && status.CoreValue == "true" && status.PluginsOn == status.PluginsTotal && status.ThemesOn == status.ThemesTotal;
+        status.AllDisabled = measured && status.CoreValue is "false" or "default" or "minor" && status.PluginsOn == 0 && status.ThemesOn == 0;
+        return status;
+    }
+
+    private async Task<(int Total, int On, bool Measured)> MeasureAutoUpdateListAsync(string workDir, string kind, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var run = await RunFixedWpCliAsync(workDir, $"{kind} list --fields=name,auto_update --format=json", cancellationToken);
+            return run.ExitCode == 0 && TryParseAutoUpdateList(run.Output, out var total, out var on)
+                ? (total, on, true)
+                : (0, 0, false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return (0, 0, false);
+        }
+    }
+
+    /// <summary>"[{name,auto_update:on|off}]" çıktısını ayrıştırır; PHP bildirimi gibi öncül metni atlar.</summary>
+    internal static bool TryParseAutoUpdateList(string output, out int total, out int on)
+    {
+        total = 0;
+        on = 0;
+        var start = output.IndexOf('[');
+        if (start < 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(output[start..].Trim());
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                total++;
+                if (item.TryGetProperty("auto_update", out var value)
+                    && string.Equals(value.GetString(), "on", StringComparison.OrdinalIgnoreCase))
+                {
+                    on++;
+                }
+            }
+
+            return true;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
     // G24: WP-CLI alt komut beyaz listesi. Metakarakter engeli tek başına yetmez: `eval`/`eval-file`/`shell`
     // keyfî PHP, `--require`/`--exec` keyfî dosya/PHP yükler, `--path` başka dizine, `--ssh`/`--http`
     // uzak hedefe çıkar. İlk jeton (alt komut) listede olmalı; genel bayraklar alt komuttan ÖNCE verilemez.

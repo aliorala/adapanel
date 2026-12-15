@@ -31,6 +31,18 @@ public interface ISiteHostingSettingsService
     /// <summary>WP-CLI komutu çalıştırır (plugin/tema/çekirdek yönetimi, search-replace vb.). Site WordPress olmalı.</summary>
     Task<ComposerRunResultDto> RunWpCliCommandAsync(string siteName, string command, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// WordPress otomatik güncellemelerini (çekirdek sabiti + eklentiler + temalar) açar/kapatır. Genel WP-CLI ekranı
+    /// <c>config</c> komutunu YASAKLAR; bu uç yalnız bu işi yapan SABİT komutları çalıştırır (kullanıcı metni komuta girmez).
+    /// Her adımın sonucu ayrı döner.
+    /// </summary>
+    Task<WordPressAutoUpdateResultDto> SetWordPressAutoUpdatesAsync(string siteName, bool enabled, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Sitedeki gerçek otomatik güncelleme durumunu okur (salt okunur sabit komutlar).</summary>
+    Task<WordPressAutoUpdateStatusDto> GetWordPressAutoUpdatesAsync(string siteName, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
+
     /// <summary>Site göçü: arşiv URL'sinden (http/https/ftp .zip) dosyaları indirip hedef siteye açar.</summary>
     Task<SiteImportResultDto> ImportSiteArchiveAsync(string siteName, string archiveUrl, bool cleanFirst, CancellationToken cancellationToken = default);
 
